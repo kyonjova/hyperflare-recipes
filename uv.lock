@@ -401,12 +401,12 @@ wheels = [
 [[package]]
 name = "flare-heliopause"
 version = "0.1.0"
-source = { git = "https://github.com/NVIDIA/hyperflare-inference.git?subdirectory=heliopause&branch=main#60f01cb276c7ddaba8087793cd1f1c4dd4b84e6a" }
+source = { git = "https://github.com/NVIDIA/hyperflare-inference.git?subdirectory=heliopause&branch=main#6c4fef4076fb52045cd1395552bcf4d3b9256ed8" }
 
 [[package]]
 name = "flashinfer-python"
 version = "0.7.3"
-source = { git = "https://github.com/local-inference-lab/flashinfer.git?branch=main#36048656e1ba94e32ddc4fb8c7d52a1a678da2e2" }
+source = { git = "https://github.com/local-inference-lab/flashinfer.git?branch=main#1350807a0808dea317abb30d387a6503e893d401" }
 dependencies = [
     { name = "apache-tvm-ffi" },
     { name = "click" },
@@ -561,7 +561,7 @@ wheels = [
 [[package]]
 name = "ignition"
 version = "0.1.0"
-source = { git = "https://github.com/NVIDIA/hyperflare-inference.git?branch=main#60f01cb276c7ddaba8087793cd1f1c4dd4b84e6a" }
+source = { git = "https://github.com/NVIDIA/hyperflare-inference.git?branch=main#6c4fef4076fb52045cd1395552bcf4d3b9256ed8" }
 
 [package.optional-dependencies]
 prepare = [
