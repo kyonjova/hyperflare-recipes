@@ -332,6 +332,7 @@ class ShardAttentionInputs:
     request_ids: tuple[torch.Tensor, torch.Tensor] | None = None
     active_width_a: torch.Tensor | None = None
     requests: torch.Tensor | None = None
+    weights: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -2824,6 +2825,7 @@ class PreparedAttention:
     mla_fused_q_rope = False
     mla_fuses_mxfp8_wo = False
     fused_mxfp8_wo = False
+    dynamic_weights = False
     split_swa_h24 = False
     use_request_page_table = False
     external_tail = False
@@ -2854,12 +2856,15 @@ class PreparedAttention:
                  rank_row_splits=None, runtime_weights=False, policy: DeepSeek41TP3Policy | None = None,
                  index_side_stream=None, index_side_prefill=None, row_shard_index_overlap=None,
                  glue_pass2=None, pin_small_qproj=None, pin_mid_qkv_norm=None, a16_qkv=None,
-                 external_tail=False, staged_rebase_window=None):
+                 external_tail=False, staged_rebase_window=None, dynamic_weights=False):
+        self.dynamic_weights = dynamic_weights
+        if dynamic_weights and shard_tokens is None:
+            raise ValueError("gathered weights require row-sharded DMA attention")
         self.layer, self.weights, self.scratch, self.metadata = layer, weights, scratch, metadata
         self.pool, self.rotary, self.mode = pool, rotary, mode
         self.replay_start = replay_start
         self.dfly_target_layer = dfly_target_layer
-        self.runtime_weights = bool(runtime_weights)
+        self.runtime_weights = bool(runtime_weights or dynamic_weights)
         self.external_tail = bool(external_tail)
         self.policy = policy
 
@@ -3641,7 +3646,7 @@ class PreparedAttention:
             self.q_b_fused_rope = register_tc_gemv_rope(
                 q_b.plan, head_dim=512, rope_dim=64
             )
-        if (not self.q_b_fused_rope and not self.mla_fused_q_rope
+        if (not self.dynamic_weights and not self.q_b_fused_rope and not self.mla_fused_q_rope
                 and self.concurrent_query is None and self.angles is not None and self.angles.split
                 and _is_quantized_projection(q_b)):
             self.q_b_dense_rope = register_dense_gemm_rope(
@@ -3751,6 +3756,8 @@ class PreparedAttention:
         return tuple(plan for plan in result if plan is not None)
 
     def release_examples(self):
+        if self.dynamic_weights:
+            self.attention.sink = None
         self.scratch = self.metadata = self.replay_start = self.window_cache = None
         self.window_slots = self.window_indices = self.window_lengths = None
         self.lengths = self.active_width = self.index_lengths = self.page_table = None
@@ -4118,7 +4125,8 @@ class PreparedAttention:
         return win_idx, win_len, idx_sel, idx_len, pt_sh, req_sh
 
     def _run_mla_block(self, query_block, win_idx, win_len, *, idx_sel, idx_len, pt_sh, req_sh,
-                       window_cache, layer_angles, positions=None):
+                       window_cache, layer_angles, positions=None, sink=None):
+        sink_kw = {} if sink is None else {"sink": sink}
         if getattr(self, "fused_mxfp8_wo", False):
             pos = self.token_offsets[: query_block.shape[0]] if positions is None else positions
             return self.attention(
@@ -4126,7 +4134,7 @@ class PreparedAttention:
                 indexed_indices=idx_sel,
                 indexed_lengths=idx_len,
                 page_table=pt_sh,
-                window=window_cache,
+                window=window_cache, **sink_kw,
                 positions=pos,
                 cos_sin_cache=layer_angles,
             )
@@ -4137,7 +4145,7 @@ class PreparedAttention:
                 indexed_indices=idx_sel,
                 indexed_lengths=idx_len,
                 page_table=pt_sh,
-                window=window_cache,
+                window=window_cache, **sink_kw,
                 **({"request_ids": req_sh} if req_sh is not None else {}),
                 **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
                 wo_scratch=wo_scratch,
@@ -4149,7 +4157,7 @@ class PreparedAttention:
             indexed_indices=idx_sel,
             indexed_lengths=idx_len,
             page_table=pt_sh,
-            window=window_cache,
+            window=window_cache, **sink_kw,
             **({"request_ids": req_sh} if req_sh is not None else {}),
             **({"q_angles": layer_angles} if self.mla_fused_q_rope else {}),
         )
@@ -4170,6 +4178,7 @@ class PreparedAttention:
             idx_sel=idx_sel, idx_len=idx_len, pt_sh=pt_sh, req_sh=req_sh,
             window_cache=window_cache, layer_angles=layer_angles,
             positions=self.token_offsets[: self.shard_tokens],
+            **({"sink": shard_inputs.weights["sink_full"]} if self.dynamic_weights else {}),
         )
 
     def supports_split_wo_wait(self) -> bool:
