@@ -75,7 +75,7 @@ from ignition.components.state import gather_rows, save_hidden
 from ignition.components.state_transfer import PreparedStateTransfer, StateCommands
 from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
-from ignition.preparation.capture import capture_forwards
+from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from ignition.preparation.execution import GraphSignature
 from ignition.preparation.host_memory import release_unused
@@ -2287,10 +2287,10 @@ class _RankCleanup:
         self.tiered: TieredMoeAttachment | None = None
 
     def close(self) -> None:
-        if torch.cuda.is_available() and self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
-        for graph in self.graphs.values():
-            graph.reset()
+        drain_device = (
+            self.device if torch.cuda.is_available() and self.device.type == "cuda" else None
+        )
+        reset_captured_graphs(self.graphs, drain_device=drain_device)
         for decoder in dict.fromkeys(self.decoders):
             try:
                 decoder.close()

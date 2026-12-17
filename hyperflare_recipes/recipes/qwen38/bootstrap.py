@@ -54,7 +54,7 @@ from hyperflare_recipes.recipes.qwen38.checkpoint import (
     inspect_qwen38_checkpoint,
     serving_context,
 )
-from ignition.preparation.capture import capture_forwards
+from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from .contract import prepare as prepare_contract
 from ignition.preparation.contract import history_region
 from ignition.preparation.rebuild_manifest import declare_weights
@@ -1505,12 +1505,16 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                                     if runtime is not None and runtime is not collective),
                              *((vocabulary_collective, collective) if collective is not None else ())))
     except BaseException:
-        torch.cuda.synchronize(device)
-        for graph in graphs.values():
-            graph.reset()
-        tiered.close()
-        session.close()
-        if grammar_delivery is not None:
-            grammar_delivery.close()
-        export_table.close()
+        _close_failed_preparation(graphs, device=device, tiered=tiered, session=session,
+                                  grammar_delivery=grammar_delivery, export_table=export_table)
         raise
+
+
+def _close_failed_preparation(graphs, *, device, tiered, session, grammar_delivery, export_table):
+    # Work queued before capture still needs a drain when the graph catalog is empty.
+    reset_captured_graphs(graphs, drain_device=device)
+    tiered.close()
+    session.close()
+    if grammar_delivery is not None:
+        grammar_delivery.close()
+    export_table.close()
