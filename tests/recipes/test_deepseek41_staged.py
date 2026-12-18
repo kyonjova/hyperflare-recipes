@@ -2439,38 +2439,46 @@ class _SchedRebindStage:
         return self.sched(lengths, cu)
 
 
+_SEEN_SELECTOR_PLANS: list[list[int]] = []
+_SEEN_SCHEDULE_PLANS: list[list[int]] = []
+
+
+@torch.library.custom_op("test_ds41_staged::aux_indexed_stub", mutates_args=("q_out", "iq_out", "iw_out"))
+def _aux_indexed_stub(
+    q_out: torch.Tensor,
+    iq_out: torch.Tensor,
+    iw_out: torch.Tensor,
+    selector_handles: list[int],
+) -> None:
+    _SEEN_SELECTOR_PLANS.append(list(selector_handles))
+
+
+@_aux_indexed_stub.register_fake
+def _aux_indexed_stub_fake(q_out, iq_out, iw_out, selector_handles):
+    del q_out, iq_out, iw_out, selector_handles
+
+
+@torch.library.custom_op("test_ds41_staged::update_schedules_stub", mutates_args=("storage",))
+def _update_schedules_stub(storage: torch.Tensor, handles: list[int]) -> None:
+    _SEEN_SCHEDULE_PLANS.append(list(handles))
+
+
+@_update_schedules_stub.register_fake
+def _update_schedules_stub_fake(storage, handles):
+    del storage, handles
+
+
 def test_concurrent_attention_aux_and_paged_schedules_rebind_plans_in_aot(monkeypatch):
     """ConcurrentAttentionAux.plans and PreparedPagedSchedules.plans must rebind dynamically under aot_forward."""
     from hyperflare_recipes.components import paged_schedule, projection_overlap
 
-    seen_selector_plans: list[list[int]] = []
-    seen_schedule_plans: list[list[int]] = []
-
-    @torch.library.custom_op("test_ds41_staged::aux_indexed_stub", mutates_args=("q_out", "iq_out", "iw_out"))
-    def _aux_indexed_stub(
-        q_out: torch.Tensor,
-        iq_out: torch.Tensor,
-        iw_out: torch.Tensor,
-        selector_handles: list[int],
-    ) -> None:
-        seen_selector_plans.append(list(selector_handles))
-
-    @_aux_indexed_stub.register_fake
-    def _aux_indexed_stub_fake(q_out, iq_out, iw_out, selector_handles):
-        del q_out, iq_out, iw_out, selector_handles
+    _SEEN_SELECTOR_PLANS.clear()
+    _SEEN_SCHEDULE_PLANS.clear()
 
     def _patched_start_attn_aux_indexed(*args):
         q_out, iq_out, iw_out = args[20], args[21], args[22]
         selector_handles = args[25]
         _aux_indexed_stub(q_out, iq_out, iw_out, selector_handles)
-
-    @torch.library.custom_op("test_ds41_staged::update_schedules_stub", mutates_args=("storage",))
-    def _update_schedules_stub(storage: torch.Tensor, handles: list[int]) -> None:
-        seen_schedule_plans.append(list(handles))
-
-    @_update_schedules_stub.register_fake
-    def _update_schedules_stub_fake(storage, handles):
-        del storage, handles
 
     def _patched_update_schedules(lengths, cu, storage, handles):
         del lengths, cu
@@ -2524,7 +2532,7 @@ def test_concurrent_attention_aux_and_paged_schedules_rebind_plans_in_aot(monkey
     bound_aux.prepare_capture()
     bound_aux.run_for(stage_a, (q_low, src, ang))
     bound_aux.run_for(stage_b, (q_low, src, ang))
-    assert seen_selector_plans == [[18710], [29420]]
+    assert _SEEN_SELECTOR_PLANS == [[18710], [29420]]
 
     def _make_sched(plans: tuple[int, ...]):
         sched = object.__new__(paged_schedule.PreparedPagedSchedules)
@@ -2542,4 +2550,4 @@ def test_concurrent_attention_aux_and_paged_schedules_rebind_plans_in_aot(monkey
     bound_sched.prepare_capture()
     bound_sched.run_for(sched_a, (lengths, cu))
     bound_sched.run_for(sched_b, (lengths, cu))
-    assert seen_schedule_plans == [[101, 102], [201, 202]]
+    assert _SEEN_SCHEDULE_PLANS == [[101, 102], [201, 202]]

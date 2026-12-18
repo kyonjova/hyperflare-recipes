@@ -97,6 +97,7 @@ class PreparedPagedSchedules:
         return self
 
     def release_examples(self):
+        # Keep the ``plans`` attribute name so Ignition AOT's unbacked_sources regex rebinds handles dynamically.
         self.plans = tuple(component.plan.handle for component in self.components)
         for component in self.components:
             component.schedule_storage = None

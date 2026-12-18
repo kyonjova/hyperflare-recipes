@@ -1021,6 +1021,7 @@ class ConcurrentAttentionAux:
                     self.iq_owner.plan, head_dim=self.iq_head_dim, rope_dim=self.rope_dim, rope_split=True
                 )
             side_plans.extend((self.iq_owner.plan, self.iw_owner.plan))
+            # Keep the ``plans`` attribute name so Ignition AOT's unbacked_sources regex rebinds handles dynamically.
             self.plans = [sel.plan.handle for sel in self.selector_owners]
             self.selector_starts = [a for a, _ in self.selector_slices]
             self.selector_ends = [b for _, b in self.selector_slices]
