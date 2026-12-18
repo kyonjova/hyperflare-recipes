@@ -164,12 +164,26 @@ def record_routed_expert_tensors(experts) -> None:
                 lut_e4m3_value_table_resident,
             )
 
-            for lut in (
-                lut_e4m3_direct_table_resident(impl.device),
-                lut_e4m3_value_table_resident(impl.device),
-            ):
-                if lut is not None and not lut.is_meta:
-                    record_numeric_tensor(lut)
+            device = getattr(experts, "device", None)
+            if device is None:
+                device = getattr(impl, "device", None)
+            if device is None:
+                for tensor in (
+                    getattr(impl, "w1_fp4", None),
+                    getattr(impl, "w2_fp4", None),
+                    getattr(representation.value, "w13_scale", None),
+                    getattr(representation.value, "w2_scale", None),
+                ):
+                    if tensor is not None:
+                        device = tensor.device
+                        break
+            if device is not None and torch.device(device).type != "meta":
+                for lut in (
+                    lut_e4m3_direct_table_resident(device),
+                    lut_e4m3_value_table_resident(device),
+                ):
+                    if lut is not None and not lut.is_meta:
+                        record_numeric_tensor(lut)
     decoder = getattr(impl, "nvfp4_csf", None)
     if decoder is not None:
         for plane in (decoder.first, decoder.second):
@@ -432,6 +446,42 @@ def _supports_prequant_mxfp8_tuning(
     return mode == "a8"
 
 
+
+def resolve_moe_reserve_sms(
+    workspace: ScratchArena | torch.Tensor | None,
+    reserve_sms: int | None,
+    *,
+    exact_reserve_sms: bool = False,
+    allow_none: bool = False,
+) -> int:
+    """Resolve cooperative SM reservation for a routed-experts builder.
+
+    By default, inherits ``workspace.reserve_sms_floor`` (both arena-wide
+    ``min_reserve_sms`` and prior parallel overlaps). When
+    ``exact_reserve_sms=True``, callers with per-layer overlap schedules keep
+    their declared reservation above the arena-wide ``min_reserve_sms`` floor
+    (probing public ``min_reserve_sms`` before ``_min_reserve_sms``) without
+    inheriting unrelated layers' parallel overlaps; ``ScratchArena`` still
+    enforces bidirectional per-plan safety on ``register_cooperative_plan`` and
+    ``register_parallel``.
+    """
+    if reserve_sms is None and allow_none:
+        reserve_sms = 0
+    if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
+        raise ValueError("reserve_sms must be a non-negative integer")
+    if isinstance(workspace, ScratchArena):
+        if exact_reserve_sms and workspace.overlap:
+            for attr in ("min_reserve_sms", "_min_reserve_sms"):
+                if hasattr(workspace, attr):
+                    return max(reserve_sms, int(getattr(workspace, attr)))
+            raise AttributeError(
+                "ScratchArena exposes neither min_reserve_sms nor _min_reserve_sms; "
+                "cannot resolve exact_reserve_sms safely"
+            )
+        return workspace.resolve_reserve_sms(reserve_sms)
+    return reserve_sms
+
+
 class PreparedRoutedExperts:
     """Prepared native expert execution with fixed source and route storage.
 
@@ -465,8 +515,10 @@ class PreparedRoutedExperts:
                  workspace: ScratchArena | torch.Tensor | None = None, router_plan=None,
                  a4_prefill=False, a4_prefill_terms: int | None = None, routing=None, router=None,
                  route_output=None, activation_mode=None, a_scales=None, reserve_sms: int = 0,
+                 exact_reserve_sms: bool = False,
                  skip_zero_scatter: bool = False, async_csf_decode: bool = False,
-                 moe_asym_csf: bool = False, prequant_mxfp8: bool = False):
+                 moe_asym_csf: bool = False, prequant_mxfp8: bool = False,
+                 weight_pack: str | None = None):
         from b12x.moe.fused_moe import (
             materialize_scale_templates, prepared_moe_mxfp8_out, prepared_moe_out, prepared_moe_prequant_out,
         )
@@ -474,15 +526,34 @@ class PreparedRoutedExperts:
         if prequant_mxfp8 and a_scales is not None:
             raise ValueError("prequant_mxfp8 cannot be combined with prequantized a_scales")
 
-        if reserve_sms is None:
-            reserve_sms = 0
-        if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
-            raise ValueError("reserve_sms must be a non-negative integer")
+        from hyperflare_recipes.components.weights import (
+            W4A8_WEIGHT_PACK_STANDARD,
+            expert_w4a8_weight_pack,
+            normalize_w4a8_weight_pack,
+        )
+
+        actual_weight_pack = expert_w4a8_weight_pack(experts)
+        if weight_pack is not None:
+            expected_weight_pack = normalize_w4a8_weight_pack(weight_pack)
+            if actual_weight_pack is None:
+                if expected_weight_pack != W4A8_WEIGHT_PACK_STANDARD:
+                    raise ValueError(
+                        "PreparedRoutedExperts weight_pack='canonical_presplit' requires "
+                        "W4A8 QMMA-repacked prepared experts"
+                    )
+            elif actual_weight_pack != expected_weight_pack:
+                raise ValueError(
+                    f"PreparedRoutedExperts weight_pack={expected_weight_pack!r} does not match "
+                    f"prepared experts weight_pack={actual_weight_pack!r}"
+                )
+        self.w4a8_weight_pack = actual_weight_pack
+
+        reserve_sms = resolve_moe_reserve_sms(
+            workspace, reserve_sms, exact_reserve_sms=bool(exact_reserve_sms), allow_none=True
+        )
         # A16 experts prepared with A4 capability run large prefill calls with quantized activations.
         precision = {} if experts.plan.activation.outer_scale == "token" else {"a4_prefill": a4_prefill}
         validate_a4_prefill_terms(a4_prefill_terms, a4_prefill=bool(precision.get("a4_prefill")))
-        if isinstance(workspace, ScratchArena):
-            reserve_sms = workspace.resolve_reserve_sms(reserve_sms)
         self.reserve_sms = reserve_sms
         ec_params = inspect.signature(fused_moe.ExecutionCapacity).parameters
         self._op_accepts_preinit_kwargs = bool(
@@ -1104,5 +1175,179 @@ class PreparedRoutedExperts:
             )
         fused_moe.run(binding=self.binding)
         return self.output
+
+
+def supports_fused_moe_combine_norm(
+    device=None,
+    *,
+    hidden_size: int | None = None,
+    top_k: int | None = None,
+    norm_dtype: str | None = "fp32",
+) -> bool:
+    """True when b12x exposes SM120 single-launch MoE combine + residual + RMSNorm."""
+    try:
+        from b12x.moe import combine_norm
+    except ImportError:
+        return False
+    if not getattr(combine_norm, "SUPPORTS_FUSED_MOE_COMBINE_NORM", False):
+        return False
+    if device is not None:
+        from hyperflare_recipes.components import sm103
+
+        dev = torch.device(device)
+        if dev.type == "cuda" and sm103.is_sm103(dev):
+            return False
+        if dev.type == "cuda" and not combine_norm.is_supported(dev):
+            return False
+    if hidden_size is not None and not (0 < int(hidden_size) <= 16384):
+        return False
+    if top_k is not None and not (2 <= int(top_k) <= 16):
+        return False
+    if norm_dtype not in (None, "fp32", "fp64"):
+        return False
+    return True
+
+
+class PreparedMoeCombineNorm:
+    """Single-launch SM120 MoE weighted unpermute + optional shared expert + residual + RMSNorm.
+
+    Replaces separate expert unpermute/combine, shared-expert add, residual add,
+    and post-MoE RMSNorm launches with ``b12x.moe.combine_norm`` (PDL-enabled).
+    """
+
+    def __init__(
+        self,
+        expert_outputs: torch.Tensor,
+        unpermute_indices: torch.Tensor,
+        expert_weights: torch.Tensor,
+        output: torch.Tensor,
+        *,
+        session,
+        name: str,
+        shared_expert: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
+        norm_weight: torch.Tensor | None = None,
+        norm_dtype: str | None = "fp32",
+        eps: float = 1.0e-6,
+        use_pdl: bool = True,
+        fast_math: bool = False,
+    ) -> None:
+        from b12x.moe import combine_norm
+
+        if expert_outputs.ndim != 2 or unpermute_indices.ndim != 2:
+            raise ValueError("expert_outputs and unpermute_indices must be 2D tensors")
+        if norm_weight is not None:
+            record_numeric_tensor(norm_weight)
+        self.output = output
+        self.output_layout = (tuple(output.shape), output.stride(), output.dtype)
+        self.norm_weight = norm_weight
+        self.eps = float(eps)
+        self.has_shared_expert = shared_expert is not None
+        self.has_residual = residual is not None
+        self.norm_dtype = norm_dtype
+        self._bound_inputs = (
+            expert_outputs,
+            unpermute_indices,
+            expert_weights,
+            shared_expert,
+            residual,
+        )
+        self.plan = combine_norm.plan(
+            combine_norm.Caps(
+                device=expert_outputs.device,
+                hidden_size=int(expert_outputs.shape[1]),
+                top_k=int(unpermute_indices.shape[1]),
+                has_shared_expert=self.has_shared_expert,
+                has_residual=self.has_residual,
+                norm_dtype=norm_dtype,
+                norm_weight_dtype=norm_weight.dtype if norm_weight is not None else torch.bfloat16,
+                use_pdl=bool(use_pdl),
+                fast_math=bool(fast_math),
+            )
+        )
+        def _prepare_call(state):
+            num_rows = max(int(expert_outputs.shape[0]), 1)
+            safe_indices = (
+                torch.arange(
+                    unpermute_indices.numel(),
+                    dtype=unpermute_indices.dtype,
+                    device=unpermute_indices.device,
+                ).reshape(unpermute_indices.shape)
+                % num_rows
+            )
+            return PreparedCall(
+                run=lambda: state.run(
+                    expert_outputs,
+                    safe_indices,
+                    expert_weights,
+                    output,
+                    shared_expert=shared_expert,
+                    residual=residual,
+                    norm_weight=norm_weight,
+                    eps=self.eps,
+                ),
+                output=output,
+                priming_owners=(safe_indices,),
+            )
+
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=_prepare_call,
+                ),
+            ),
+        )
+
+    def functional(self):
+        """Release declaration buffers and accept inputs/outputs per forward invocation."""
+        self.output = None
+        self._bound_inputs = None
+        return self
+
+    def __call__(
+        self,
+        expert_outputs: torch.Tensor | None = None,
+        unpermute_indices: torch.Tensor | None = None,
+        expert_weights: torch.Tensor | None = None,
+        *,
+        shared_expert: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
+        norm_weight: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from b12x.moe import combine_norm
+
+        if self._bound_inputs is not None:
+            b_exp, b_idx, b_w, b_shared, b_res = self._bound_inputs
+            expert_outputs = b_exp if expert_outputs is None else expert_outputs
+            unpermute_indices = b_idx if unpermute_indices is None else unpermute_indices
+            expert_weights = b_w if expert_weights is None else expert_weights
+            shared_expert = b_shared if shared_expert is None else shared_expert
+            residual = b_res if residual is None else residual
+            out = self.output if output is None else output
+        else:
+            if expert_outputs is None or unpermute_indices is None or expert_weights is None:
+                raise ValueError(
+                    "functional PreparedMoeCombineNorm requires expert_outputs, unpermute_indices, and expert_weights"
+                )
+            if output is None:
+                shape, stride, dtype = self.output_layout
+                out = torch.empty_strided(shape, stride, dtype=dtype, device=expert_outputs.device)
+            else:
+                out = output
+        weight = self.norm_weight if norm_weight is None else norm_weight
+        return combine_norm.run(
+            self.plan,
+            expert_outputs,
+            unpermute_indices,
+            expert_weights,
+            out,
+            shared_expert=shared_expert,
+            residual=residual,
+            norm_weight=weight,
+            eps=self.eps,
+        )
 
 

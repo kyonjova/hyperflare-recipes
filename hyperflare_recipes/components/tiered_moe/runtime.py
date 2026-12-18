@@ -1675,9 +1675,6 @@ class TieredMoeAttachment:
             fields["tiered_moe_atom_bytes"] = str(int(layout.atom_bytes))
             fields["tiered_moe_sfb_bytes"] = str(int(layout.sfb_aligned_bytes))
             fields["tiered_moe_n64_repack"] = str(int(bool(layout.n64_repack)))
-            weight_pack = str(getattr(layout, "weight_pack", "standard"))
-            if weight_pack != "standard":
-                fields["tiered_moe_weight_pack"] = weight_pack
         else:
             trellis_layout = self.trellis_layout
             if trellis_layout is not None:
@@ -1686,6 +1683,16 @@ class TieredMoeAttachment:
                 if trellis_layout.lcm_shards > 1:
                     fields["tiered_moe_lcm_shards"] = str(int(trellis_layout.lcm_shards))
                 fields["tiered_moe_atoms_per_expert"] = str(int(trellis_layout.atoms_per_expert))
+        active_layout = layout or (None if self.packer is None else getattr(self.packer, "layout", None))
+        if active_layout is not None:
+            from hyperflare_recipes.components.weights import (
+                W4A8_WEIGHT_PACK_STANDARD,
+                normalize_w4a8_weight_pack,
+            )
+
+            weight_pack = normalize_w4a8_weight_pack(getattr(active_layout, "weight_pack", None))
+            if weight_pack != W4A8_WEIGHT_PACK_STANDARD:
+                fields["tiered_moe_weight_pack"] = weight_pack
         if self.packer is not None and self.packer.layout is not None and self.packer.layout.csf_resident_scales:
             fields["tiered_moe_csf_resident"] = "1"
             if int(self.packer.layout.csf_destination) != 0:

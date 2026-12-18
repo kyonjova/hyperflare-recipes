@@ -10,7 +10,10 @@ from b12x.norm import hyperconnection
 from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components.dense_epilogues import (
+    PreparedFusedActDown,
     PreparedFusedSwiGLUDown,
+    supports_fused_act_mxfp8_down,
+    supports_fused_act_nvfp4_down,
     supports_fused_swiglu_down,
 )
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
@@ -45,6 +48,9 @@ class PreparedMLP:
     hidden vector for sharded weights; the caller owns its collective reduction.
     All output and intermediate buffers must remain live through graph replay.
     """
+
+    fused_swiglu_down = None
+    fused_act_down = None
 
     def __init__(self, source, weights: MLPWeights, gate_up, intermediate, output, *,
                  session, name, workspace, swiglu_limit=float("inf"), round_silu=True,
@@ -82,6 +88,8 @@ class PreparedMLP:
             source, weights.gate_up, gate_up, "gate_up", gate_up_bias,
             preencoded=encoded, allow_strided_a=strided_a,
         )
+        self.fused_swiglu_down = None
+        self.fused_act_down = None
         if supports_fused_swiglu_down(
             intermediate, weights.down, output,
             activation_mode=activation_mode, down_bias=down_bias, session=session,
@@ -96,19 +104,45 @@ class PreparedMLP:
             self.down_projection = self.fused_swiglu_down
             self.activation_plan = None
         else:
-            self.fused_swiglu_down = None
-            self.down_projection = projection(intermediate, weights.down, output, "down", down_bias)
-            self.activation_plan = hyperconnection.plan(
-                hyperconnection.Caps(device=source.device, max_tokens=tokens, hidden_size=width),
-                invocation={"operation": "swiglu", "limit": swiglu_limit, "round_silu": round_silu,
-                            "clamp_after_silu": clamp_after_silu,
-                            "swiglu_alpha": swiglu_alpha, "swiglu_beta": swiglu_beta},
-            )
-            declare(session, (self.activation_plan.request(
-                name=f"{name}.swiglu", prepare_call=lambda state: PreparedCall(
-                    run=lambda: state.launch(gate_up, gate_up, intermediate),
-                ),
-            ),))
+            if swiglu_limit == float("inf") and swiglu_alpha == 1.0 and swiglu_beta == 0.0:
+                nvfp4_act = "silu_and_mul"
+                nvfp4_oai_kwargs = {}
+            elif swiglu_limit != float("inf") and swiglu_limit > 0.0 and not clamp_after_silu:
+                nvfp4_act = "swigluoai"
+                nvfp4_oai_kwargs = {
+                    "swiglu_limit": swiglu_limit,
+                    "swiglu_alpha": swiglu_alpha,
+                    "swiglu_beta": swiglu_beta,
+                }
+            else:
+                nvfp4_act = None
+                nvfp4_oai_kwargs = {}
+            if nvfp4_act is not None and supports_fused_act_nvfp4_down(
+                intermediate, weights.down, output,
+                activation=nvfp4_act, activation_mode=activation_mode,
+                down_bias=down_bias, session=session,
+                round_silu=round_silu, clamp_after_silu=clamp_after_silu,
+            ):
+                self.fused_act_down = PreparedFusedActDown(
+                    gate_up, weights.down, output,
+                    activation=nvfp4_act, session=session, name=f"{name}.down",
+                    workspace=workspace, **nvfp4_oai_kwargs,
+                )
+                self.down_projection = self.fused_act_down
+                self.activation_plan = None
+            else:
+                self.down_projection = projection(intermediate, weights.down, output, "down", down_bias)
+                self.activation_plan = hyperconnection.plan(
+                    hyperconnection.Caps(device=source.device, max_tokens=tokens, hidden_size=width),
+                    invocation={"operation": "swiglu", "limit": swiglu_limit, "round_silu": round_silu,
+                                "clamp_after_silu": clamp_after_silu,
+                                "swiglu_alpha": swiglu_alpha, "swiglu_beta": swiglu_beta},
+                )
+                declare(session, (self.activation_plan.request(
+                    name=f"{name}.swiglu", prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.launch(gate_up, gate_up, intermediate),
+                    ),
+                ),))
         self._functional_layout = None
 
     @property
@@ -130,12 +164,13 @@ class PreparedMLP:
 
     def __call__(self, source, *, encoded_bases=None, residual=None):
         up_kwargs = {} if encoded_bases is None else {"encoded_bases": encoded_bases}
-        if self.fused_swiglu_down is not None:
+        fused_down = self.fused_swiglu_down or self.fused_act_down
+        if fused_down is not None:
             if self._functional_layout is not None:
                 gate_up = self.up_projection(source, **up_kwargs)
-                return self.fused_swiglu_down(gate_up, residual=residual)
+                return fused_down(gate_up, residual=residual)
             self.up_projection(source, **up_kwargs)
-            return self.fused_swiglu_down(self.gate_up, residual=residual)
+            return fused_down(self.gate_up, residual=residual)
         if self._functional_layout is not None:
             _, _, _, intermediate_shape, intermediate_stride, intermediate_dtype, _, _, _ = self._functional_layout
             gate_up = self.up_projection(source, **up_kwargs)
@@ -156,6 +191,8 @@ class PreparedMLP:
 
 class PreparedUngatedMLP:
     """Two projections with a BF16 ReLU-squared or SiLU intermediate."""
+
+    fused_act_down = None
 
     def __init__(self, source, up_weight, down_weight, projected, intermediate, output, *,
                  activation, session, name, workspace, up_bias=None, down_bias=None,
@@ -186,12 +223,35 @@ class PreparedUngatedMLP:
         up_scale = activation_scale if up_activation_scale is None else up_activation_scale
         down_scale = activation_scale if down_activation_scale is None else down_activation_scale
         self.up_projection = projection(source, up_weight, projected, ".up", up_bias, up_scale)
-        self.down_projection = projection(intermediate, down_weight, output, ".down", down_bias, down_scale)
-        if activation == "relu2":
-            self.activation_plan = hyperconnection.plan(hyperconnection.Caps(device=source.device,
-                max_tokens=source.shape[0], hidden_size=projected.shape[1]), invocation={"operation": "relu2"})
-            declare(session, (self.activation_plan.request(name=name + ".relu2", prepare_call=lambda state:
-                PreparedCall(run=lambda: state.launch(projected, projected, intermediate))),))
+        self.fused_act_down = None
+        if activation == "relu2" and (
+            supports_fused_act_nvfp4_down(
+                intermediate, down_weight, output,
+                activation="relu2", activation_mode=activation_mode,
+                down_bias=down_bias, activation_scale=down_scale, session=session,
+            )
+            or supports_fused_act_mxfp8_down(
+                intermediate, down_weight, output,
+                activation="relu2", activation_mode=activation_mode,
+                down_bias=down_bias, activation_scale=down_scale, session=session,
+            )
+        ):
+            self.fused_act_down = PreparedFusedActDown(
+                projected, down_weight, output,
+                activation="relu2", session=session, name=name + ".down",
+                workspace=workspace, activation_scale=down_scale,
+            )
+            self.down_projection = self.fused_act_down
+            self.activation_plan = None
+        else:
+            self.down_projection = projection(intermediate, down_weight, output, ".down", down_bias, down_scale)
+            if activation == "relu2":
+                self.activation_plan = hyperconnection.plan(hyperconnection.Caps(device=source.device,
+                    max_tokens=source.shape[0], hidden_size=projected.shape[1]), invocation={"operation": "relu2"})
+                declare(session, (self.activation_plan.request(name=name + ".relu2", prepare_call=lambda state:
+                    PreparedCall(run=lambda: state.launch(projected, projected, intermediate))),))
+            else:
+                self.activation_plan = None
 
     def functional(self, *, session):
         """Keep the prepared arithmetic while allocating intermediate storage locally."""
@@ -205,6 +265,8 @@ class PreparedUngatedMLP:
 
     def __call__(self, source):
         value = self.up_projection(source)
+        if self.fused_act_down is not None:
+            return self.fused_act_down(value)
         intermediate = self.intermediate
         if intermediate is None:
             shape, stride, dtype = self.intermediate_layout

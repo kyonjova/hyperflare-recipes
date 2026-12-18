@@ -124,7 +124,7 @@ def system_prefix_requests(model_id, nonce):
 
 
 def metric_delta(before: dict, after: dict) -> dict:
-    return {name: after[name] - before[name] for name in before.keys() & after.keys() if "_total" in name}
+    return {name: after[name] - before.get(name, 0) for name in after if "_total" in name}
 
 
 def resource_totals(metrics: dict) -> dict:

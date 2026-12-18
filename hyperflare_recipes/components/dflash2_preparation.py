@@ -78,6 +78,18 @@ class DFlash2Preparation:
         self.examples.clear()
         self.examples = None
 
+    def __copy__(self):
+        clone = object.__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        return clone
+
+    def __getstate__(self):
+        # Forward tracing never reads catalog registries or constructor closures.
+        state = dict(self.__dict__)
+        state["owners"] = []
+        state["forwards"] = None
+        return state
+
 
 class PreparedContextAbsorption:
     """Absorb consumed target rows after a prefill forward."""

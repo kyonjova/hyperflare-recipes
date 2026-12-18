@@ -546,8 +546,8 @@ def run(args):
             all_observations.extend(observations)
             after = idle_metrics(args, folder, "after")
             summary = group_summary(group, observations)
-            summary["metric_deltas"] = {key: after[key] - before[key] for key in before.keys() & after.keys()
-                                        if after[key] is not None and before[key] is not None
+            summary["metric_deltas"] = {key: after[key] - before.get(key, 0) for key in after
+                                        if after[key] is not None and before.get(key, 0) is not None
                                         and "_total" in key}
             if args.backend == "flare":
                 expected = 4096 if group["kind"] == "prefix-hit" else 0

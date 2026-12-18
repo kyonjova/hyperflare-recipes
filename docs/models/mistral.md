@@ -1,0 +1,82 @@
+# Mistral 5 (`mistral5`)
+
+- **Checkpoint and topology:** `nemochonk-nano` / `mistral5` ->
+  `mistralai/NemoChonk-Nano-95B-A7B-Preview@9cd610c3` (58.9 GiB stored /
+  55.8 GiB sharded text and draft device bytes plus 3.11 GiB replicated vision
+  weights per rank; 1.75 GiB draft weights; declared TP1, TP2, or TP4;
+  1,048,576-token context; 64-token logical pages;
+  `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.005)`
+  verified from the model card). Default preparation targets concurrency 8 (max
+  16), 4,096-token prefill chunks, 4 image slots, and 3 causal MTP drafts
+  (rectangular shapes capped at 64 tokens).
+- **Backbone architecture and precision:** 72 sublayers (`n_layers=72`,
+  `dim=3072`) fused into 40 blocks combining 32 Gated DeltaProduct (GDP, 24
+  heads, `qk_head_dim=128`, `v_head_dim=64`, kernel size 4, 3 Householder
+  steps) mixers and 8 NoPE Sparse MQA (16 query heads, 1 KV head,
+  `head_dim=256`) mixers with Dynamic Sparse Attention (DSA, 4 indexer heads,
+  `head_dim=128`, `topk=2048`). 28 blocks carry Shortcut Latent MoE (512 packed
+  MXFP4 routed experts, 10 active per token, `expert_hidden_dim=4096`, 768-dim
+  latent projection with RMSNorm, 1 shared MXFP8 expert, normalized sigmoid
+  routing with load-balancing bias) and 4 blocks carry dense MXFP8 squared-ReLU
+  FFNs (tanh-clamped at 16.0); a 3-stream static-logit wide residual connects
+  sublayers. Target Sparse MQA KV caches use FP8 E4M3 with block-128 scales and
+  planar FP8 DSA index keys. Output logits accumulate in FP32
+  (`unemb_logits_in_fp32=true`). In default `auto` activation mode on SM120,
+  dense MXFP8 projections across the backbone and MTP drafter use A16 kernels
+  below 29 tokens and quantized MXFP8 activations at or above 29 tokens (or for
+  all batch sizes when `--native-dense-activations` is passed); wide-residual
+  FFN transitions omit redundant BF16 normalized writes whenever fused MXFP8
+  activations are emitted, while Sparse MQA transitions retain BF16 inputs for
+  the DSA indexer.
+- **Stream overlap and collectives:** By default (`stream_overlap=true`),
+  Shortcut MoE blocks launch routed experts on a dedicated side stream
+  concurrently with the paired mixer and shared-expert TP all-reduces, reserving
+  collective SMs and registering each concurrent collective/expert pair with
+  the shared MoE workspace. Pass `--no-stream-overlap` to serialize routed
+  experts on the main stream. On single-host tensor-parallel topologies, prefill
+  all-reduces at or above 1,024 tokens route over the copy-engine PCIe DMA ring,
+  while decode, speculative verification, validation, and smaller prefill chunks
+  use the right-sized one-shot PCIe all-reduce channel.
+- **Vision:** Replicated 30-layer Pixtral vision encoder (`hidden_size=2048`,
+  `intermediate_size=6144`, 16 heads, 14x14 patches, 2D interleaved rotary
+  embeddings, 1540x1540 maximum side) followed by a 2x2 patch merger and
+  vision-language adapter projecting into 3,072-dim text hidden states (up to
+  16,384 merged features per request slot). Pass `--language-model-only` to
+  omit vision weights and graphs.
+- **Speculation (MTP):** 1-layer Megatron-norm depth-3 Shortcut Latent MoE
+  drafter with BF16 Sparse MQA KV cache and FP8 DSA index cache (1-token
+  shifted draft page table). Prepared speculative graphs match each batch
+  capacity with a dedicated MTP decode lane and vocabulary all-gather, and
+  match each prefill chunk and speculative verification token count with a
+  cache-write absorption lane sharing offset-zero slices of the prefill
+  cache-write scratch; TP all-reduces and vocabulary all-gathers write directly
+  into disjoint destination buffers without post-collective copies. On
+  tensor-parallel topologies, speculative MTP draft proposals, target
+  verification (with `min_p`/`top_k`/`top_p` filtering and grammar masking),
+  and raw logprobs operate directly on rank-local FP32 vocabulary shards via
+  compact summary all-gathers instead of gathering full 262,144-wide FP32
+  logits. By default MTP reuses the target BF16 `lm_head`; passing
+  `--draft-head-quantization nvfp4` or `mxfp8` prepares a separate quantized
+  A16 vocabulary projection for MTP draft proposals while keeping exact
+  BF16-to-FP32 target verification logits. Continuation rows persist GDP
+  recurrent and convolution state, target
+  partial KV pages, and two trailing shifted MTP KV and index pages for prefix
+  snapshot and restore.
+- **Frontend and tokenizer:** `hyperflare_recipes/recipes/mistral5/tokenizer.py`
+  converts the checkpoint's Tekken v15 vocabulary (`tekken.json`, 262,144
+  tokens) offline into a standard `tokenizers` JSON asset.
+  `hyperflare_recipes/recipes/mistral5/frontend.py` bundles
+  `assets/chat_template.jinja` with `TEMPLATE_TOKEN_SEGMENTS` encoding,
+  `DELIMITED_ARGS_JSON` tool parsing (`[TOOL_CALLS]`, `[ARGS]`, `[CALL_ID]`),
+  `[THINK]`/`[/THINK]` reasoning markers, and `MAX_SIDE_PATCH_MERGE` plus
+  `ROW_BROKEN` image layout (`[IMG]`, `[IMG_BREAK]`, `[IMG_END]`).
+- **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
+  `--no-stream-overlap`, `--draft-head-quantization {nvfp4,mxfp8}`, plus
+  standard vision and speculation flags
+  (`--language-model-only`, `--image-concurrency`, `--no-mtp`,
+  `--mtp-draft-tokens`, `--speculative-token-capacity`).
+- **Qualification:** Presently qualified on single-host SM120 at TP1 and TP2
+  (text, Pixtral vision, and depth-3 MTP core export and live `flare run`
+  serving). TP4 export and serving, cross-node RoCE TP, and SM103/SM121
+  execution are declared but unqualified (tracked in
+  [`docs/TODO.txt`](../TODO.txt)).

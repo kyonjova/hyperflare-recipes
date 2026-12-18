@@ -86,8 +86,10 @@ class PreparedTieredRoutedExperts:
         activation_mode: Any = None,
         a_scales: Any = None,
         reserve_sms: int = 0,
+        exact_reserve_sms: bool = False,
         spec_width: int | None = None,
         prequant_mxfp8: bool = False,
+        weight_pack: str | None = None,
     ) -> PreparedTieredRoutedExperts:
         """Construct from ``OffloadedLayerScales`` via ``PreparedRoutedExperts.__new__``."""
         runtime = experts.runtime
@@ -118,8 +120,10 @@ class PreparedTieredRoutedExperts:
             a4_prefill=a4_prefill,
             a4_prefill_terms=a4_prefill_terms,
             reserve_sms=reserve_sms,
+            exact_reserve_sms=exact_reserve_sms,
             spec_width=effective_width,
             prequant_mxfp8=prequant_mxfp8,
+            weight_pack=weight_pack,
         )
 
     def __init__(
@@ -138,16 +142,20 @@ class PreparedTieredRoutedExperts:
         a4_prefill: bool = False,
         a4_prefill_terms: int | None = None,
         reserve_sms: int = 0,
+        exact_reserve_sms: bool = False,
         spec_width: int = 1,
         prequant_mxfp8: bool = False,
+        weight_pack: str | None = None,
     ) -> None:
-        from hyperflare_recipes.components.moe import validate_a4_prefill_terms
+        from hyperflare_recipes.components.moe import (
+            resolve_moe_reserve_sms,
+            validate_a4_prefill_terms,
+        )
 
-        if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
-            raise ValueError("reserve_sms must be a non-negative integer")
+        reserve_sms = resolve_moe_reserve_sms(
+            workspace, reserve_sms, exact_reserve_sms=bool(exact_reserve_sms)
+        )
         validate_a4_prefill_terms(a4_prefill_terms, a4_prefill=bool(a4_prefill))
-        if isinstance(workspace, ScratchArena):
-            reserve_sms = workspace.resolve_reserve_sms(reserve_sms)
         self.preparation_arena = workspace
         self.scratch: torch.Tensor | None = None
         self.workspace_nbytes: int | None = None
@@ -175,7 +183,23 @@ class PreparedTieredRoutedExperts:
         self._hidden_size = int(runtime.config.hidden_size)
         self._i_atom = int(getattr(runtime.layout, "i_atom", 0))
         self._n64_repack = int(bool(getattr(runtime.layout, "n64_repack", False)))
-        self._canonical_presplit = int(getattr(runtime.layout, "weight_pack", "standard") == "canonical_presplit")
+        from hyperflare_recipes.components.weights import (
+            W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+            normalize_w4a8_weight_pack,
+        )
+
+        actual_weight_pack = normalize_w4a8_weight_pack(
+            getattr(getattr(runtime, "layout", None), "weight_pack", None)
+        )
+        if weight_pack is not None:
+            expected_weight_pack = normalize_w4a8_weight_pack(weight_pack)
+            if actual_weight_pack != expected_weight_pack:
+                raise ValueError(
+                    f"PreparedTieredRoutedExperts weight_pack={expected_weight_pack!r} does not match "
+                    f"tiered MoE layout weight_pack={actual_weight_pack!r}"
+                )
+        self.w4a8_weight_pack = actual_weight_pack
+        self._canonical_presplit = int(actual_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT)
         self.spec_width = spec_width
         self.tokens = int(source.shape[0])
         self.top_k = int(ids.shape[1])
@@ -567,6 +591,7 @@ class PreparedTieredRoutedExperts:
                 a4_prefill=False if self._is_trellis_p8 else a4_prefill,
                 a4_prefill_terms=None if self._is_trellis_p8 else a4_prefill_terms,
                 reserve_sms=reserve_sms,
+                exact_reserve_sms=exact_reserve_sms,
                 prequant_mxfp8=False if self._is_trellis_p8 else prequant_mxfp8,
             )
             self.plan = self.staged.plan

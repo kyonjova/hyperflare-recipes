@@ -68,6 +68,8 @@ def _run_shared_expert(
     external_encoded=(),
     streamk_offset: int = 0,
     streamk_nbytes: int = 0,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
 ):
     from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace
 
@@ -164,7 +166,8 @@ def _run_shared_expert(
 
     gate_up, intermediate, projected = outputs[:3]
     fused_down = is_fused_swiglu_down_plan(plans[1])
-    if not fused_down and plans[-1] == 0:
+    fused_act_down = scale_kinds[1] in (4, 5)
+    if not fused_down and not fused_act_down and plans[-1] == 0:
         raise ValueError("missing shared-expert activation plan")
     with torch.cuda.stream(auxiliary):
         project(source, 0, gate_up)
@@ -183,6 +186,49 @@ def _run_shared_expert(
                 stream=auxiliary,
                 streamk_workspace=sk_ws,
             )
+        elif fused_act_down:
+            from b12x import gemm
+            from b12x.preparation.types import plan_from_handle
+
+            bases = encoded[encoding_offsets[1]:encoding_offsets[2]]
+            oai_kwargs = (
+                {
+                    "swiglu_limit": limit,
+                    "swiglu_alpha": swiglu_alpha,
+                    "swiglu_beta": swiglu_beta,
+                }
+                if (activation != "relu2" and limit != float("inf"))
+                else {}
+            )
+            if scale_kinds[1] == 4:
+                from b12x.quantization import nvfp4
+
+                nvfp4.run_fused_act(
+                    plan=plan_from_handle(quantizers[1]),
+                    x=gate_up,
+                    fp4_out=bases[0],
+                    scale_out=bases[1],
+                    global_scale=activation_scales[1],
+                    **oai_kwargs,
+                )
+                gemm.nvfp4_mm_bases(
+                    bases[0], bases[1], weights[1], scales[1], gains[1],
+                    projected, workspace, plan=plan_from_handle(plans[1]),
+                )
+            else:
+                from b12x.quantization import mxfp8
+
+                mxfp8.run_fused_act(
+                    plan=plan_from_handle(quantizers[1]),
+                    x=gate_up,
+                    q_out=bases[0],
+                    scale_out=bases[1],
+                    **oai_kwargs,
+                )
+                gemm.mxfp8_mm_bases(
+                    bases[0], bases[1], weights[1], scales[1],
+                    projected, workspace, plan=plan_from_handle(plans[1]),
+                )
         else:
             if activation == "relu2":
                 torch.ops.b12x.hyperconnection_relu2(gate_up, intermediate, plans[-1])
@@ -215,6 +261,8 @@ def _start_shared_expert(
     dependencies: list[torch.Tensor],
     streamk_offset: int = 0,
     streamk_nbytes: int = 0,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
 ) -> None:
     del dependencies
     main = torch.cuda.current_stream(source.device)
@@ -240,6 +288,8 @@ def _start_shared_expert(
             quantizers,
             streamk_offset=streamk_offset,
             streamk_nbytes=streamk_nbytes,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
         )
 
 
@@ -265,6 +315,8 @@ def _fake_start_shared_expert(
     dependencies,
     streamk_offset=0,
     streamk_nbytes=0,
+    swiglu_alpha=1.0,
+    swiglu_beta=0.0,
 ):
     pass
 
@@ -291,6 +343,8 @@ def _join_shared_expert(
     quantizers: list[int],
     streamk_offset: int = 0,
     streamk_nbytes: int = 0,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
 ) -> None:
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
@@ -314,6 +368,8 @@ def _join_shared_expert(
             quantizers,
             streamk_offset=streamk_offset,
             streamk_nbytes=streamk_nbytes,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
         )
     main.wait_stream(auxiliary)
 
@@ -340,6 +396,8 @@ def _fake_join_shared_expert(
     quantizers,
     streamk_offset=0,
     streamk_nbytes=0,
+    swiglu_alpha=1.0,
+    swiglu_beta=0.0,
 ):
     pass
 
@@ -367,6 +425,8 @@ def _start_shared_expert_preencoded(
     dependencies: list[torch.Tensor],
     streamk_offset: int = 0,
     streamk_nbytes: int = 0,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
 ) -> None:
     del dependencies
     main = torch.cuda.current_stream(source.device)
@@ -393,6 +453,8 @@ def _start_shared_expert_preencoded(
             external_encoded=external_encoded,
             streamk_offset=streamk_offset,
             streamk_nbytes=streamk_nbytes,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
         )
 
 
@@ -419,6 +481,8 @@ def _fake_start_shared_expert_preencoded(
     dependencies,
     streamk_offset=0,
     streamk_nbytes=0,
+    swiglu_alpha=1.0,
+    swiglu_beta=0.0,
 ):
     pass
 
@@ -446,6 +510,8 @@ def _join_shared_expert_preencoded(
     quantizers: list[int],
     streamk_offset: int = 0,
     streamk_nbytes: int = 0,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
 ) -> None:
     main = torch.cuda.current_stream(source.device)
     auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
@@ -470,6 +536,8 @@ def _join_shared_expert_preencoded(
             external_encoded=external_encoded,
             streamk_offset=streamk_offset,
             streamk_nbytes=streamk_nbytes,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
         )
     main.wait_stream(auxiliary)
 
@@ -497,6 +565,8 @@ def _fake_join_shared_expert_preencoded(
     quantizers,
     streamk_offset=0,
     streamk_nbytes=0,
+    swiglu_alpha=1.0,
+    swiglu_beta=0.0,
 ):
     pass
 
@@ -541,6 +611,8 @@ class ConcurrentSharedExpert:
 
     streamk_offset: int = 0
     streamk_nbytes: int = 0
+    swiglu_alpha: float = 1.0
+    swiglu_beta: float = 0.0
 
     def __init__(
         self,
@@ -565,6 +637,8 @@ class ConcurrentSharedExpert:
             raise ValueError("shared-expert overlap requires SwiGLU or ReLU-squared activation")
         self.limit = getattr(mlp, "swiglu_limit", float("inf"))
         self.round_silu = getattr(mlp, "round_silu", True)
+        self.swiglu_alpha = 1.0
+        self.swiglu_beta = 0.0
         self.mlp, self.parallel_plans, self.arena = mlp, tuple(parallel_plans), workspace
         self.defer_launch = bool(defer_launch)
         self.accept_external_encoded = bool(accept_external_encoded)
@@ -577,13 +651,38 @@ class ConcurrentSharedExpert:
         self.weights, self.scales, self.gains, self.activation_scales, self.scale_kinds = [], [], [], [], []
         self.bound_encoded = []
         self.encoding_offsets = [0]
-        for projection in self.projections:
+        self.quantizers = [0] * len(self.projections)
+        for index, projection in enumerate(self.projections):
             if projection.bias is not None:
                 raise ValueError("shared-expert overlap requires unbiased projections")
             if getattr(projection, "is_fused_swiglu_down", False):
                 values, scales = projection.parts[:2]
                 gain, activation_scale, kind = None, None, "none"
                 self.bound_encoded.extend(projection.encoded_bases)
+            elif getattr(projection, "is_fused_act_down", False):
+                if projection.activation == "swigluoai":
+                    if not self.round_silu:
+                        raise ValueError(
+                            "shared-expert overlap fused swigluoai requires round_silu=True"
+                        )
+                    self.swiglu_alpha = (
+                        1.702
+                        if projection.swiglu_alpha is None
+                        else float(projection.swiglu_alpha)
+                    )
+                    self.swiglu_beta = (
+                        1.0
+                        if projection.swiglu_beta is None
+                        else float(projection.swiglu_beta)
+                    )
+                    if projection.swiglu_limit is not None:
+                        self.limit = float(projection.swiglu_limit)
+                values, scales = projection.parts[:2]
+                gain = projection.alpha
+                activation_scale = projection.activation_scale
+                kind = "fused_act_nvfp4" if projection.recipe == "nvfp4" else "fused_act_mxfp8"
+                self.bound_encoded.extend(projection.encoded_bases)
+                self.quantizers[index] = projection.act_plan.handle
             elif isinstance(projection, QuantizedProjection):
                 values, scales, gain, fp4 = _weight_parts(projection.weight)
                 if scales.dtype == torch.float8_e8m0fnu:
@@ -602,7 +701,9 @@ class ConcurrentSharedExpert:
             self.scales.append(scales)
             self.gains.append(gain)
             self.activation_scales.append(activation_scale)
-            self.scale_kinds.append(("none", "multiplier", "reciprocal", "block_fp8").index(kind))
+            self.scale_kinds.append(
+                ("none", "multiplier", "reciprocal", "block_fp8", "fused_act_nvfp4", "fused_act_mxfp8").index(kind)
+            )
             self.encoding_offsets.append(len(self.bound_encoded))
             for main_plan in self.parallel_plans:
                 workspace.register_parallel(main_plan, projection.plan)
@@ -610,7 +711,6 @@ class ConcurrentSharedExpert:
         self.plans = [projection.plan.handle for projection in self.projections] + [activation_handle]
         self.stream = workspace.auxiliary_stream if stream is None else stream
         self.stream_handle = self.stream.cuda_stream
-        self.quantizers = [0] * len(self.projections)
         self.fused_down_layout = None
         self.streamk_offset = 0
         self.streamk_nbytes = 0
@@ -656,6 +756,13 @@ class ConcurrentSharedExpert:
                 self.streamk_offset = 0
                 self.streamk_nbytes = sk_nbytes
                 sizes.append(sk_nbytes)
+            elif getattr(projection, "is_fused_act_down", False):
+                self.encoded_layouts.extend(projection.encoded_layout)
+                self.quantizers[index] = projection.act_plan.handle
+                self.weights[index], self.scales[index] = projection.parts[:2]
+                self.gains[index] = projection.alpha
+                self.activation_scales[index] = projection.activation_scale
+                sizes.append(projection.plan.memory_requirements().scratch_nbytes)
             else:
                 layout = getattr(projection, "encoded_layout", None)
                 if layout is not None:
@@ -722,6 +829,8 @@ class ConcurrentSharedExpert:
                             fill_mtail=not supports_swiglu_quant_mtail_127(),
                         )
                     )
+                elif getattr(projection, "is_fused_act_down", False):
+                    refreshed.extend(projection.encoded_bases)
             if refreshed:
                 self.bound_encoded = refreshed
 
@@ -769,6 +878,8 @@ class ConcurrentSharedExpert:
             pending = PendingSharedExpert(source, outputs, workspace, encoded, ext_enc)
             sk_offset = int(getattr(self, "streamk_offset", 0))
             sk_nbytes = int(getattr(self, "streamk_nbytes", 0))
+            swiglu_alpha = float(getattr(self, "swiglu_alpha", 1.0))
+            swiglu_beta = float(getattr(self, "swiglu_beta", 0.0))
             if ext_enc:
                 _start_shared_expert_preencoded(
                     source,
@@ -792,6 +903,8 @@ class ConcurrentSharedExpert:
                     dep_list,
                     sk_offset,
                     sk_nbytes,
+                    swiglu_alpha,
+                    swiglu_beta,
                 )
             else:
                 _start_shared_expert(
@@ -815,6 +928,8 @@ class ConcurrentSharedExpert:
                     dep_list,
                     sk_offset,
                     sk_nbytes,
+                    swiglu_alpha,
+                    swiglu_beta,
                 )
             order_barrier(source, [outputs[2]])
             for anchor in anchors:
@@ -824,6 +939,8 @@ class ConcurrentSharedExpert:
             raise ValueError("shared-expert encoded_bases is only supported in functional mode")
         sk_offset = int(getattr(self, "streamk_offset", 0))
         sk_nbytes = int(getattr(self, "streamk_nbytes", 0))
+        swiglu_alpha = float(getattr(self, "swiglu_alpha", 1.0))
+        swiglu_beta = float(getattr(self, "swiglu_beta", 0.0))
         _start_shared_expert(
             source,
             self.weights,
@@ -845,6 +962,8 @@ class ConcurrentSharedExpert:
             dep_list,
             sk_offset,
             sk_nbytes,
+            swiglu_alpha,
+            swiglu_beta,
         )
         order_barrier(source, [self.outputs[2]])
         for anchor in anchors:
@@ -857,6 +976,8 @@ class ConcurrentSharedExpert:
             routed = routed.values
         sk_offset = int(getattr(self, "streamk_offset", 0))
         sk_nbytes = int(getattr(self, "streamk_nbytes", 0))
+        swiglu_alpha = float(getattr(self, "swiglu_alpha", 1.0))
+        swiglu_beta = float(getattr(self, "swiglu_beta", 0.0))
         if self.outputs is None:
             pending = source
             if pending.external_encoded:
@@ -882,6 +1003,8 @@ class ConcurrentSharedExpert:
                     self.quantizers,
                     sk_offset,
                     sk_nbytes,
+                    swiglu_alpha,
+                    swiglu_beta,
                 )
             else:
                 _join_shared_expert(
@@ -905,6 +1028,8 @@ class ConcurrentSharedExpert:
                     self.quantizers,
                     sk_offset,
                     sk_nbytes,
+                    swiglu_alpha,
+                    swiglu_beta,
                 )
             return pending.outputs[2]
         _join_shared_expert(
@@ -928,6 +1053,8 @@ class ConcurrentSharedExpert:
             self.quantizers,
             sk_offset,
             sk_nbytes,
+            swiglu_alpha,
+            swiglu_beta,
         )
         return self.mlp.down_projection.output
 

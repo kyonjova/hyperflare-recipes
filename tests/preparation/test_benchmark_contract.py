@@ -105,6 +105,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "PreparedVarlenGather": 1,
     },
     "components.compressed_mla": {"PreparedCompressedCacheWriter": 1},
+    "components.dense_epilogues": {"PreparedFusedActDown:self.act_plan": 1},
     "components.embedding": {"PreparedEmbedding": 1},
     "components.fp8_indexer": {"PreparedFP8Indexer:self.query_plan": 1},
     "components.gated_delta": {"PreparedGDN:self.fused_verify_plan": 1},
@@ -121,17 +122,29 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "MegaAttentionDecoder:op_plan": 1,
     },
     "components.megamoe": {"PreparedMegaMoe": 1},
-    "components.mhc": {"PreparedMHCPost": 1},
+    "components.mhc": {
+        "PreparedMHCCombineNormMXFP8": 1,
+        "PreparedMHCPost": 1,
+    },
     "components.mlp": {
         "PreparedMLP:self.activation_plan": 1,
         "PreparedUngatedMLP:self.activation_plan": 1,
     },
-    "components.moe": {"PreparedRouter": 1},
-    "components.paged_attention": {"PreparedPagedKVWriter": 1},
+    "components.moe": {
+        "PreparedMoeCombineNorm": 1,
+        "PreparedRouter": 1,
+    },
+    "components.paged_attention": {
+        "PreparedFusedRoPENVFP4KVWriter": 1,
+        "PreparedPagedKVWriter": 1,
+    },
     "components.paged_tma": {"PreparedTma": 1},
     "components.peer_record_gather": {"PreparedPeerRecordGather": 1},
     "components.rms_norm": {"PreparedTorchRMSNorm": 1},
-    "components.row_ownership": {"PreparedCandidateOwnerStage": 1},
+    "components.row_ownership": {
+        "PreparedCandidateOwnerStage": 1,
+        "PreparedOwnedRowAllGather": 1,
+    },
     "components.row_topk": {"PreparedRowTopK": 1},
     "components.sm103_mhc_overlap": {
         "FastRMSNormF8:op_plan": 1,
@@ -169,6 +182,7 @@ _REVIEWED: dict[str, dict[str, int]] = {
         "PreparedRouteGather:self.select_plan": 1,
     },
     "recipes.kimi31.local_slots": {"PreparedLocalSlots:plan": 1},
+    "recipes.mistral5.attention": {"PreparedSparseMQA:fp8_kv_plan": 1},  # Fixed Triton FP8 block-128 KV writer.
     "recipes.qwen38.attention": {"PreparedAttention:self.writer": 1},
     "recipes.qwen38.ple": {"PreparedPLE:plan": 1},
     "recipes.qwen38.qsa_sharded": {"PreparedShardedQSA:self.select_plan": 1},

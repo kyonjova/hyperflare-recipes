@@ -530,7 +530,7 @@ def test_cli_plan_resolves_recipe_configuration_and_flag_defaults(tmp_path, mode
         (4, 4096, 32) if model.recipe.name == "muse_spark" else
         (8, 8192, 64) if model.recipe.name == "inkling2_mini" else
         (8, 4096, 128) if model.recipe.name in ("inkling2", "ergo") else
-        (8, 4096, 64) if model.recipe.name == "ergo_parallax" else
+        (8, 4096, 64) if model.recipe.name in ("ergo_parallax", "mistral5") else
         (32, 8192, 256) if model.recipe.name == "inkling2_parallax" else (32, 4096, 128)
     )
     if expected is None:
@@ -1206,7 +1206,9 @@ def test_every_recipe_inherits_base_config_and_forwards_shared_plan_fields(monke
     from importlib import import_module
     from ignition.preparation.bootstrap import BasePreparationConfig
 
-    bootstrap_name = {"kimi31": "kimi3", "inkling2_mini": "inkling2", "qwen4_35b": "qwen38"}.get(recipe.name, recipe.name)
+    bootstrap_name = {
+        "kimi31": "kimi3", "inkling2_mini": "inkling2", "qwen4_35b": "qwen38", "qwen35_dense": "qwen38_dense",
+    }.get(recipe.name, recipe.name)
     bootstrap = import_module(f"hyperflare_recipes.recipes.{bootstrap_name}.bootstrap")
     assert issubclass(bootstrap.PreparationConfig, BasePreparationConfig)
 

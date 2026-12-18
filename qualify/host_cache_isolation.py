@@ -191,19 +191,43 @@ def inbound_latency(server: Server, run, model_id: str, args, label: str) -> dic
     capacity = resource_totals(before)["snapshots"]
     for index in range(capacity + 1):
         stream(server.url, body(model_id, [{"role": "user", "content": f"Filler {nonce} {index}. Reply with one word."}], 1), args.timeout)
-    wait_quiescent(run, f"{label}-inbound-evict-after", args.timeout)
+    probe_before = wait_quiescent(run, f"{label}-inbound-evict-after", args.timeout)
     restored = stream(server.url, body(model_id, messages, 1), args.timeout)
     after = wait_quiescent(run, f"{label}-inbound-after", args.timeout)
+    probe_delta = metric_delta(probe_before, after)
+    host_hits = probe_delta.get("flare_host_cache_hits_total", 0)
+    host_bytes_in = probe_delta.get("flare_host_cache_bytes_in_total", 0)
+    long_fillers = 0
+    # Under work-weighted (GDSF) GPU eviction, short 1-word fillers may fail to evict a long
+    # high-work prefix when free KV pages remain. Escalate to bounded long fillers so the target
+    # prefix is genuinely displaced from GPU cache before recording host restore latency.
+    if host_hits == 0 and not restored["errors"]:
+        for attempt in range(4):
+            long_fillers += 1
+            filler = [{"role": "user", "content": long_prompt(f"{nonce}-evict-long-{attempt}", args.prefill_sentences)}]
+            stream(server.url, body(model_id, filler, 1), args.timeout)
+            probe_before = wait_quiescent(run, f"{label}-inbound-evict-long-{attempt}", args.timeout)
+            restored = stream(server.url, body(model_id, messages, 1), args.timeout)
+            after = wait_quiescent(run, f"{label}-inbound-after-long-{attempt}", args.timeout)
+            probe_delta = metric_delta(probe_before, after)
+            host_hits = probe_delta.get("flare_host_cache_hits_total", 0)
+            host_bytes_in = probe_delta.get("flare_host_cache_bytes_in_total", 0)
+            if host_hits >= 1 or restored["errors"]:
+                break
     results["host"] = restored
     def ttft_ms(observation):
         if observation["core_ns"] and isinstance(observation["performance"].get("ingress_ns"), int):
             return (observation["core_ns"][0] - observation["performance"]["ingress_ns"]) / 1e6
         return None
+    errors = sum(len(results[name]["errors"]) for name in ("cold", "gpu", "host"))
     summary = {"prompt_tokens": cold["usage"].get("prompt_tokens"),
                "cold_ttft_ms": ttft_ms(cold), "gpu_hit_ttft_ms": ttft_ms(warm), "host_restore_ttft_ms": ttft_ms(restored),
                "reused": {name: results[name]["reused"] for name in results},
-               "host_hits": metric_delta(before, after).get("flare_host_cache_hits_total", 0),
-               "host_bytes_in": metric_delta(before, after).get("flare_host_cache_bytes_in_total", 0),
+               "errors": errors,
+               "host_hits": host_hits,
+               "host_restore_verified": host_hits >= 1 and errors == 0,
+               "eviction_long_fillers": long_fillers,
+               "host_bytes_in": host_bytes_in,
                "host_inbound_bytes_per_second": after.get("flare_host_cache_inbound_bytes_per_second", 0)}
     (args.artifacts / f"{label}-inbound.json").write_text(json.dumps({"summary": summary, "observations": results}, indent=1))
     return summary
@@ -241,6 +265,26 @@ def compare(baseline: dict, offload: dict) -> list[tuple[str, float, float, floa
     return rows
 
 
+def runs_passed(runs: list[dict]) -> bool:
+    """Return True only when every repeat has zero errors, verified host restore, and all metrics within 2%."""
+    if not runs:
+        return False
+    for run in runs:
+        comparison = run.get("comparison") or []
+        if not comparison or not all(row.get("within_2_percent") for row in comparison):
+            return False
+        for side in ("baseline", "offload"):
+            data = run.get(side) or {}
+            if (data.get("decode") or {}).get("errors", 0) != 0:
+                return False
+            if (data.get("prefill") or {}).get("errors", 0) != 0:
+                return False
+        inbound = (run.get("offload") or {}).get("inbound") or {}
+        if inbound.get("errors", 0) != 0 or not inbound.get("host_restore_verified", False):
+            return False
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--flare", type=Path, default=ROOT / "flare-cli/target/release/flare")
@@ -263,10 +307,12 @@ def main() -> int:
     parser.add_argument("--repeat", type=int, default=1,
                         help="alternate baseline and offload servers this many times; drift between repeats bounds the noise")
     args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat must be at least 1")
     if args.artifacts.exists() and any(args.artifacts.iterdir()):
         parser.error("the artifact directory must not contain a previous run")
     args.artifacts.mkdir(parents=True, exist_ok=True)
-    args.nonce = hashlib.sha256(f"isolation-{time.time_ns()}".encode()).hexdigest()[:8]
+    base_nonce = hashlib.sha256(f"isolation-{time.time_ns()}".encode()).hexdigest()[:8]
     common = [part for option in args.flare_option for part in option.split("=", 1)]
     offload = common + ["--prefix-cache-memory", args.memory]
     if args.disk is not None:
@@ -274,9 +320,10 @@ def main() -> int:
     runs = []
     for repeat in range(args.repeat):
         suffix = "" if args.repeat == 1 else f"-{repeat}"
+        args.nonce = base_nonce if args.repeat == 1 else f"{base_nonce}-r{repeat}"
         baseline = measure(args, f"baseline{suffix}", common + ["--prefix-cache-memory", "0"])
         measured = measure(args, f"offload{suffix}", offload)
-        runs.append({"baseline": baseline, "offload": measured, "comparison": [
+        runs.append({"nonce": args.nonce, "baseline": baseline, "offload": measured, "comparison": [
             {"metric": n, "baseline": b, "offload": v, "change": c, "within_2_percent": w} for n, b, v, c, w in compare(baseline, measured)]})
     report = {"configuration": {"core": str(args.core), "gpus": args.gpus, "memory": args.memory,
                                 "disk": str(args.disk) if args.disk else None, "disk_limit": args.disk_limit,
@@ -291,15 +338,16 @@ def main() -> int:
             row = next(r for r in run["comparison"] if r["metric"] == name)
             cells.append(f"{row['baseline']:10.1f} {row['offload']:10.1f} {row['change']:+8.2%}")
         print(f"{name:30} " + " ".join(cells))
-    rows = [(r["metric"], r["baseline"], r["offload"], r["change"], r["within_2_percent"]) for r in runs[-1]["comparison"]]
-    measured = runs[-1]["offload"]
-    inbound = measured.get("inbound", {})
-    print(f"inbound: prompt {inbound.get('prompt_tokens')} tokens, cold TTFT {inbound.get('cold_ttft_ms')} ms, "
-          f"GPU hit TTFT {inbound.get('gpu_hit_ttft_ms')} ms, host restore TTFT {inbound.get('host_restore_ttft_ms')} ms, "
-          f"host hits {inbound.get('host_hits')}, inbound {inbound.get('host_inbound_bytes_per_second', 0) / 1e9:.2f} GB/s")
-    print(f"copy-out during decode: {measured['decode']['host_stored']} records, {measured['decode']['host_bytes_out'] / 1e9:.2f} GB, "
-          f"{measured['decode']['host_store_skipped']} skipped")
-    return 0 if all(within for *_, within in rows) else 1
+    for idx, run_entry in enumerate(runs):
+        prefix = "" if len(runs) == 1 else f"[repeat {idx}] "
+        measured = run_entry["offload"]
+        inbound = measured.get("inbound", {})
+        print(f"{prefix}inbound: prompt {inbound.get('prompt_tokens')} tokens, cold TTFT {inbound.get('cold_ttft_ms')} ms, "
+              f"GPU hit TTFT {inbound.get('gpu_hit_ttft_ms')} ms, host restore TTFT {inbound.get('host_restore_ttft_ms')} ms, "
+              f"host hits {inbound.get('host_hits')}, inbound {inbound.get('host_inbound_bytes_per_second', 0) / 1e9:.2f} GB/s")
+        print(f"{prefix}copy-out during decode: {measured['decode']['host_stored']} records, {measured['decode']['host_bytes_out'] / 1e9:.2f} GB, "
+              f"{measured['decode']['host_store_skipped']} skipped")
+    return 0 if runs_passed(runs) else 1
 
 
 if __name__ == "__main__":

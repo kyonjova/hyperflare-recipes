@@ -1,0 +1,2581 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Prepare a Mistral 5 tensor-parallel rank before native Helios serving takes ownership."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+import torch
+
+from hyperflare_recipes.components import side_streams
+from hyperflare_recipes.components.collectives import (
+    DMA_PREFILL_TOKENS,
+    PreparedAllGather,
+    PreparedAllReduce,
+    create_all_gather_runtime,
+    create_all_reduce_runtime,
+    create_prefill_dma_all_reduce_runtime,
+    one_shot_all_reduce_tokens,
+    prepare_sampling_broadcast,
+)
+from hyperflare_recipes.components.draft_sampling import PreparedDraftDistribution
+from hyperflare_recipes.components.grammar_delivery import (
+    attach_recipe_grammar_delivery,
+    resolve_grammar_delivery,
+)
+from hyperflare_recipes.components.maintenance import PreparedMaintenance as StateMaintenance
+from hyperflare_recipes.components.paged_resume import PreparedResume
+from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.parallel_draft import prepare_sampling_broadcasts
+from hyperflare_recipes.components.speculation import (
+    DRAFT_RNG_DOMAIN,
+    PreparedSpeculativeCommit,
+    PreparedSpeculativeDistributions,
+    PreparedStochasticVerification,
+    SpeculativeRngState,
+)
+from hyperflare_recipes.components.token_state import PreparedTokenState
+from hyperflare_recipes.components.vocabulary_logprobs import PreparedVocabularyParallelLogprobs
+from hyperflare_recipes.components.vocabulary_sampling import (
+    NORM_STATS_WORDS,
+    PreparedVocabularyBlockVerification,
+    PreparedVocabularySoftmax,
+    sampling_policy_uses_filters,
+    verification_summary_words,
+)
+from hyperflare_recipes.components.weights import DirectWeightLoader, transient_storage_context
+from ignition.components.capacity import (
+    batch_capacities,
+    image_capacity,
+    prefill_capacities,
+    request_capacity,
+    serving_modes,
+    speculative_shapes,
+    speculative_token_capacity,
+)
+from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from ignition.components.grammar_delivery import (
+    publish_grammar_proposals,
+    publish_single_token_grammar_proposals,
+)
+from ignition.components.sampling import ERROR, RUNNING, AdmissionBuffers, DeviceRequestState, PreparedSampling
+from ignition.components.state import gather_rows, save_hidden
+from ignition.components.state_transfer import PreparedStateTransfer, StateCommands
+from ignition.components.vision_state import PrefillVisionInputs, VisionState
+from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
+from ignition.preparation.capture import capture_forwards
+from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
+from ignition.preparation.execution import GraphSignature
+from ignition.preparation.host_memory import release_unused
+from ignition.preparation.model import PreparedModel
+from ignition.preparation.disposable import storage_ranges
+from ignition.preparation.rank_group import minimum_across_ranks
+from ignition.preparation.rebuild_manifest import declare_weights
+from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
+from ignition.progress import phase
+
+from .config import Mistral5Config
+from .contract import prepare as prepare_contract
+from .decoder import DecoderScratch, DecoderWorkspaces, Mistral5Metadata, PreparedMistral5Decoder
+from .frontend import CONTROL_TOKEN_IDS, VOCABULARY, prepare as prepare_frontend_settings, runtime_assets
+from .gdp import GDPMultiLayerRecords
+from .mtp import MTPMetadata, MTPPool, PreparedMistral5MTP
+from .pool import PAGE_TOKENS, Mistral5StatePool, continuation_layout, page_bytes
+from .recipe import RECIPE, Mistral5Parameters
+from .speculative_state import ConvSpeculativeState
+from .tokenizer import convert_with_config
+from .vision import (
+    VISION_WEIGHT_PREFIXES,
+    PixtralVisionSpec,
+    PixtralVisionWeights,
+    PreparedPixtralVisionEncoder,
+    VisionMetadata,
+    VisionScratch,
+    build_pixtral_rotary_cache,
+)
+from .vision_state import FEATURES, HIDDEN, PATCH_CAPACITIES, PreparedVisionGeneration, VisionInputs
+from .weights import Mistral5Weights, inspect_mistral5_checkpoint, validate_checkpoint_inventory
+
+# Functional graph families compiled through ForwardCache; bound Mistral 5 backbone and MTP graphs
+# capture directly into CUDA graphs without TorchDynamo tracing.
+_COMPILED_KINDS = ("vision", "resume", "init", "restore", "snapshot")
+_SIDE_STREAM_PURPOSE = "mistral5-shortcut-moe"
+
+
+def _default_parameters() -> Mistral5Parameters:
+    return replace(RECIPE.parameters, max_concurrency=4)
+
+
+def _sample_rows(config: PreparationConfig, slots: int) -> int:
+    """Return max logit/sampling row count across decode, resume, and speculative rounds."""
+    if not config.mtp:
+        return slots
+    return max(slots, max((b * w for b, w in config.speculative_shapes), default=slots))
+
+
+def _max_absorb_tokens(config: PreparationConfig, slots: int) -> int:
+    """Return max accepted tokens absorbed by MTP in one speculative decode round."""
+    return max((b * w for b, w in config.speculative_shapes if w > 1), default=slots)
+
+
+def _decode_batch_capacities(config: PreparationConfig, slots: int) -> tuple[int, ...]:
+    """Return sorted distinct batch sizes that run MTP draft proposals."""
+    batches = sorted({b for b, w in config.speculative_shapes if w > 1})
+    return tuple(batches) if batches else (slots,)
+
+
+def _absorb_capacities(config: PreparationConfig, slots: int) -> tuple[int, ...]:
+    """Return sorted distinct token counts absorbed by MTP across prefill and speculative graphs."""
+    caps = set(config.prefill_capacities)
+    caps.update(b * w for b, w in config.speculative_shapes)
+    return tuple(sorted(caps)) if caps else (slots,)
+
+
+def _uses_vocabulary_parallel_sampling(config: PreparationConfig, world_size: int) -> bool:
+    """True when tensor-parallel speculative rounds sample directly from sharded FP32 logits."""
+    return bool(config.mtp and world_size > 1)
+
+
+def _vocabulary_gather_rows(config: PreparationConfig, slots: int, *, world_size: int) -> int:
+    """Return max rows gathered over the full-vocabulary channel (prefill/decode/resume vs speculative)."""
+    if _uses_vocabulary_parallel_sampling(config, world_size):
+        return slots
+    return _sample_rows(config, slots)
+
+
+def _sampling_summary_columns(world_size: int, max_width: int) -> int:
+    """Return BF16 column count for the sharded vocabulary softmax/verification summary channel."""
+    return 2 * verification_summary_words(max_width) * world_size
+
+
+def _logprob_summary_columns(world_size: int) -> int:
+    """Return BF16 column count for the sharded vocabulary parallel logprobs summary channel."""
+    return 512 * world_size
+
+
+def _speculative_sampling_collectives(
+    config: PreparationConfig,
+    *,
+    slots: int,
+    world_size: int,
+    group,
+    device: torch.device,
+    coordinator,
+    collective,
+    ipc,
+    cleanup: _RankCleanup | None = None,
+) -> tuple[object | None, object | None]:
+    """Allocate compact summary gather channels for sharded speculative sampling and logprobs."""
+    if group is None or not _uses_vocabulary_parallel_sampling(config, world_size):
+        return None, None
+    if coordinator is not None and coordinator.spans_hosts:
+        return collective, collective
+    sample_rows = _sample_rows(config, slots)
+    max_width = max((width for _, width in config.speculative_shapes), default=1)
+    sampling_collective = create_all_gather_runtime(
+        group,
+        device,
+        max_rows=sample_rows,
+        columns=_sampling_summary_columns(world_size, max_width),
+        ipc=ipc,
+    )
+    if cleanup is not None:
+        cleanup.collectives.append(sampling_collective)
+    logprob_collective = create_all_gather_runtime(
+        group,
+        device,
+        max_rows=sample_rows,
+        columns=_logprob_summary_columns(world_size),
+        ipc=ipc,
+    )
+    if cleanup is not None:
+        cleanup.collectives.append(logprob_collective)
+    return sampling_collective, logprob_collective
+
+
+def _uses_prefill_dma(config: PreparationConfig) -> bool:
+    """True when single-host prefill chunks reach the PCIe DMA all-reduce threshold."""
+    return config.prefill_chunk_size >= DMA_PREFILL_TOKENS
+
+
+def _one_shot_all_reduce_tokens(
+    config: PreparationConfig,
+    slots: int,
+    *,
+    uses_prefill_dma: bool,
+) -> int:
+    """Return the token bound for the one-shot all-reduce channel."""
+    sample_rows = _sample_rows(config, slots)
+    max_absorb_tokens = _max_absorb_tokens(config, slots)
+    if uses_prefill_dma:
+        return one_shot_all_reduce_tokens(
+            decode_tokens=sample_rows,
+            prefill_capacities=config.prefill_capacities,
+            dma_threshold=DMA_PREFILL_TOKENS,
+            draft_tokens=max_absorb_tokens,
+            extra_tokens=slots,
+        )
+    return max(config.prefill_chunk_size, sample_rows, max_absorb_tokens, slots)
+
+
+def _prefill_collective_runtime(tokens: int, collective, prefill_collective):
+    """Route ``>= DMA_PREFILL_TOKENS`` prefill reductions over ``prefill_collective`` when available."""
+    if prefill_collective is not None and tokens >= DMA_PREFILL_TOKENS:
+        return prefill_collective
+    return collective
+
+
+def _collective_runtimes(
+    config: PreparationConfig,
+    model_cfg: Mistral5Config,
+    *,
+    slots: int,
+    world_size: int,
+    group,
+    device: torch.device,
+    coordinator,
+    core_storage,
+    cleanup: _RankCleanup | None = None,
+) -> tuple[object | None, object | None, object | None]:
+    """Allocate hidden, prefill, and vocabulary collectives for one Mistral 5 rank."""
+    if group is None:
+        return None, None, None
+    ipc = None if core_storage is None else core_storage.peer_storage
+    sample_rows = _sample_rows(config, slots)
+    vocab_gather_rows = _vocabulary_gather_rows(config, slots, world_size=world_size)
+    max_tokens = max(config.prefill_chunk_size, sample_rows)
+    if coordinator is not None and coordinator.spans_hosts:
+        one_shot_tokens = _one_shot_all_reduce_tokens(config, slots, uses_prefill_dma=True)
+        gather_bytes = max(
+            vocab_gather_rows * (VOCABULARY // world_size) * 4,
+            sample_rows * 256 * 4,
+        )
+        runtime = create_roce_runtime(
+            group,
+            device,
+            max_tokens=one_shot_tokens,
+            pipe_tokens=max_tokens,
+            hidden_size=model_cfg.dim,
+            gather_bytes=gather_bytes,
+            ring=config.roce_ring,
+            ring_open=config.roce_chain,
+            core_storage=core_storage,
+        )
+        if cleanup is not None:
+            cleanup.collectives.append(runtime)
+        return runtime, runtime, runtime
+    prefill_collective = (
+        create_prefill_dma_all_reduce_runtime(
+            group,
+            device,
+            max_tokens=max_tokens,
+            hidden_size=model_cfg.dim,
+            ipc=ipc,
+        )
+        if _uses_prefill_dma(config)
+        else None
+    )
+    if cleanup is not None and prefill_collective is not None:
+        cleanup.collectives.append(prefill_collective)
+    one_shot_tokens = _one_shot_all_reduce_tokens(
+        config,
+        slots,
+        uses_prefill_dma=prefill_collective is not None,
+    )
+    collective = create_all_reduce_runtime(
+        group,
+        device,
+        max_tokens=one_shot_tokens,
+        hidden_size=model_cfg.dim,
+        ipc=ipc,
+    )
+    if cleanup is not None:
+        cleanup.collectives.append(collective)
+    # PreparedAllGather transports FP32 logits as two BF16 lanes per float32.
+    vocabulary_collective = create_all_gather_runtime(
+        group,
+        device,
+        max_rows=vocab_gather_rows,
+        columns=(2 if model_cfg.unemb_logits_in_fp32 else 1) * VOCABULARY,
+        ipc=ipc,
+    )
+    if cleanup is not None:
+        cleanup.collectives.append(vocabulary_collective)
+    return collective, prefill_collective, vocabulary_collective
+
+
+@dataclass(frozen=True)
+class PreparationConfig(BasePreparationConfig):
+    """Preparation settings for one Mistral 5 single-rank or tensor-parallel rank group."""
+
+    parameters: Mistral5Parameters = field(default_factory=_default_parameters)
+    devices: tuple[int, ...] = (0,)
+    hosts: tuple[str, ...] | None = None
+    pages: int | None = None
+    minimum_pages: int | None = None
+
+    @property
+    def native_dense_activations(self) -> bool:
+        return self.parameters.native_dense_activations.enabled
+
+    @property
+    def stream_overlap(self) -> bool:
+        return self.parameters.stream_overlap.enabled
+
+    @property
+    def draft_head_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_head_quantization
+
+    @property
+    def mtp(self) -> bool:
+        return (
+            self.parameters.speculation is not None
+            and max(self.speculative_widths, default=1) > 1
+        )
+
+    @property
+    def max_draft_tokens(self) -> int:
+        if not self.mtp:
+            return 0
+        return max(self.speculative_widths) - 1
+
+    @property
+    def speculative_shapes(self) -> tuple[tuple[int, int], ...]:
+        if not self.mtp:
+            return ()
+        return speculative_shapes(
+            self.max_active,
+            self.speculative_widths,
+            self.speculative_token_capacity,
+        )
+
+    @property
+    def prefill_capacities(self) -> tuple[int, ...]:
+        return prefill_capacities(self.prefill_chunk_size)
+
+    @property
+    def batch_capacities(self) -> tuple[int, ...]:
+        return tuple(reversed(batch_capacities(self.max_active)))
+
+    @property
+    def request_capacity(self) -> int:
+        return request_capacity(self.max_active)
+
+    @property
+    def page_tokens(self) -> int:
+        return PAGE_TOKENS
+
+    @property
+    def page_capacity(self) -> int:
+        if self.pages is not None:
+            return self.pages
+        return self.minimum_pages or (self.context // PAGE_TOKENS + int(self.mtp)) * self.max_active
+
+    @property
+    def preparation_pages(self) -> int:
+        return min(self.page_capacity, 2 * self.request_capacity)
+
+    @property
+    def completion_token_capacity(self) -> int:
+        return max((width for _, width in self.speculative_shapes), default=1) if self.mtp else 1
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.parameters, Mistral5Parameters):
+            raise TypeError("Mistral 5 PreparationConfig requires Mistral5Parameters")
+        if type(self.compile_decoder) is not bool or type(self.stream_overlap) is not bool:
+            raise TypeError("compile_decoder and stream_overlap must be booleans")
+        if self.mtp_only and (not self.mtp or self.speculative_fixed_width == 1):
+            raise ValueError("--mtp-only requires enabled MTP speculation with positive draft depth")
+        if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
+            raise ValueError(
+                f"draft_head_quantization must be None, 'nvfp4', or 'mxfp8', got {self.draft_head_quantization!r}"
+            )
+        if self.draft_head_quantization is not None and not self.mtp:
+            raise ValueError("--draft-head-quantization requires enabled MTP speculation with positive draft depth")
+        if self.mtp and max(self.speculative_widths) > 4:
+            raise ValueError("Mistral 5 MTP verification supports at most three draft tokens (width <= 4)")
+        if self.speculative_fixed_width is not None and (
+            type(self.speculative_fixed_width) is not int
+            or self.speculative_fixed_width not in self.speculative_widths
+        ):
+            raise ValueError("fixed speculative width must belong to the configured widths")
+        validate_host_topology(self.roce_ring, self.roce_chain, self.hosts)
+        placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
+        if (
+            not isinstance(self.devices, tuple)
+            or len(self.devices) not in (1, 2, 4)
+            or len(set(placements)) != len(self.devices)
+            or (
+                self.hosts is not None
+                and (not isinstance(self.hosts, tuple) or len(self.hosts) != len(self.devices))
+            )
+            or any(type(d) is not int or d < 0 for d in self.devices)
+        ):
+            raise ValueError("Mistral 5 requires one, two, or four distinct CUDA devices")
+        for name in ("context", "prefill_chunk_size", "max_active", "snapshot_budget_bytes", "headroom_bytes"):
+            if type(getattr(self, name)) is not int:
+                raise TypeError(f"{name} must be an integer")
+        if not PAGE_TOKENS <= self.context <= 1_048_576 or self.context % PAGE_TOKENS:
+            raise ValueError(f"Mistral 5 context must be {PAGE_TOKENS}-aligned in [{PAGE_TOKENS}, 1048576]")
+        if not PAGE_TOKENS <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % PAGE_TOKENS:
+            raise ValueError(f"prefill chunk size must be {PAGE_TOKENS}-aligned in [{PAGE_TOKENS}, context]")
+        request_capacity(self.max_active)
+        if type(self.language_model_only) is not bool:
+            raise TypeError("language_model_only must be a boolean")
+        if not self.language_model_only:
+            image_capacity(self.max_active, self.image_concurrency)
+        if self.pages is not None and (type(self.pages) is not int or not 0 < self.pages <= 2_147_483_647):
+            raise ValueError("page capacity must be a positive signed 32-bit integer")
+        if self.minimum_pages is not None and (
+            type(self.minimum_pages) is not int
+            or self.minimum_pages <= 0
+            or (self.pages is not None and self.minimum_pages > self.pages)
+        ):
+            raise ValueError("minimum page capacity must be positive and at most the fixed page capacity")
+        if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
+            raise ValueError("snapshot budget must be positive and headroom nonnegative")
+
+
+@dataclass(frozen=True)
+class BatchInputs:
+    """Fixed-address device upload buffers matching Helios text-forward input contracts."""
+
+    request_state_rows: torch.Tensor
+    row_slot_ids: torch.Tensor
+    row_generations: torch.Tensor
+    live_rows: torch.Tensor
+    query_lengths: torch.Tensor
+    token_ids: torch.Tensor
+    page_tables: torch.Tensor
+    sample_enabled: torch.Tensor
+
+    @classmethod
+    def allocate(cls, tokens: int, blocks: int, device: torch.device, *, capacity: int = 4) -> BatchInputs:
+        if any(type(v) is not int or v <= 0 for v in (tokens, blocks)):
+            raise ValueError("Mistral 5 upload capacities require positive token and page counts")
+        return cls(
+            torch.zeros((capacity, 8), dtype=torch.int64, device=device),
+            torch.full((capacity,), -1, dtype=torch.int32, device=device),
+            torch.zeros(capacity, dtype=torch.int64, device=device),
+            torch.zeros(1, dtype=torch.int32, device=device),
+            torch.zeros(capacity, dtype=torch.int32, device=device),
+            torch.zeros(tokens, dtype=torch.int64, device=device),
+            torch.full((capacity, blocks), -1, dtype=torch.int32, device=device),
+            torch.zeros(capacity, dtype=torch.int32, device=device),
+        )
+
+    def buffers(self) -> dict[str, torch.Tensor]:
+        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+
+
+@dataclass(frozen=True)
+class _ResumeWeights:
+    """Adapter exposing ``shard`` and ``head`` to shared ``PreparedResume``."""
+
+    shard: TensorParallelShard
+    head: torch.Tensor
+
+
+class _Mistral5Maintenance:
+    """Collective init, restore, and snapshot transitions with shifted MTP trailing pages."""
+
+    def __init__(
+        self,
+        mode: str,
+        requests: DeviceRequestState,
+        pool: Mistral5StatePool,
+        commands: StateCommands,
+        inputs: BatchInputs,
+        records: CompletionOutputs,
+        frame: torch.Tensor,
+        sequence: torch.Tensor,
+        *,
+        runtime,
+        coordinator,
+        session,
+        name: str,
+        capacity: int,
+        admission_buffers: AdmissionBuffers,
+        draft_tables: torch.Tensor | None = None,
+    ) -> None:
+        self.pool = pool
+        self.commands = commands
+        self.tables = inputs.page_tables
+        self.draft_tables = draft_tables
+        self.requests = requests
+        self.state_rows = inputs.request_state_rows
+        transfer = PreparedStateTransfer(
+            pool,
+            commands,
+            inputs.page_tables,
+            pages=pool.target_partial_pages(),
+            page_tokens=PAGE_TOKENS,
+            state_rows=inputs.request_state_rows,
+            requests=requests,
+            trailing_pages=() if draft_tables is None else pool.draft_pages(),
+            trailing_tables=draft_tables,
+            excluded_regions=tuple(
+                region.name
+                for region in pool.layout.regions
+                if draft_tables is None and region.name.startswith("mtp.")
+            ),
+        )
+        if mode == "snapshot":
+            slots, epochs, count = inputs.row_slot_ids, inputs.row_generations, inputs.live_rows
+        else:
+            slots = admission_buffers.admission_slots
+            epochs = admission_buffers.admission_generations
+            count = admission_buffers.admission_count
+        self.state = StateMaintenance(
+            mode,
+            requests,
+            transfer,
+            slots,
+            epochs,
+            count,
+            records,
+            frame,
+            sequence,
+            world_size=1 if runtime is None else runtime.world_size,
+            capacity=capacity,
+            admission_buffers=admission_buffers,
+        )
+        self.state.prepare()
+        self.validation = PreparedAllReduce(
+            self.state.validation_input,
+            self.state.validation_sum,
+            runtime=runtime,
+            coordinator=coordinator,
+            session=session,
+            name=f"{name}.validation",
+        )
+        self.state.functional()
+        self.validation.functional(session=session)
+
+    def __call__(self) -> None:
+        validation, admission_errors = self.state.validate()
+        totals = self.validation(validation)
+        self.state.apply(totals, admission_errors=admission_errors)
+
+
+class _Mistral5Batch:
+    """Validate packed request submissions and populate bound ``Mistral5Metadata`` on GPU."""
+
+    def __init__(
+        self,
+        inputs: BatchInputs,
+        requests: DeviceRequestState,
+        metadata: Mistral5Metadata,
+        *,
+        mode: str,
+        shard: TensorParallelShard,
+        pages: torch.Tensor,
+        validate_prefill=None,
+    ) -> None:
+        if mode not in ("prefill", "decode"):
+            raise ValueError(f"Mistral 5 batch mode must be 'prefill' or 'decode', got {mode!r}")
+        rows = int(metadata.gdp.state_slot_ids.numel())
+        tokens = int(metadata.token_ids.numel())
+        if mode == "prefill" and rows != 1:
+            raise ValueError("Mistral 5 prefill batches require exactly one sequence row")
+        if mode == "decode" and tokens != rows:
+            raise ValueError("Mistral 5 decode batches require one token per sequence row")
+        self.inputs = inputs
+        self.requests = requests
+        self.metadata = metadata
+        self.mode = mode
+        self.shard = shard
+        self.pages = pages
+        self.rows = rows
+        self.tokens = tokens
+        self.capacity = requests.capacity
+        self.blocks = int(inputs.page_tables.shape[1])
+        self.validate_prefill = validate_prefill
+        device = requests.generation.device
+        self.token_ids_i64 = torch.zeros((tokens,), dtype=torch.int64, device=device)
+        self.token_state = PreparedTokenState(
+            requests,
+            self.token_ids_i64,
+            metadata.gdp.query_start_loc,
+            inputs.row_slot_ids[:rows],
+            inputs.row_generations[:rows],
+            inputs.live_rows,
+        )
+        self.token_state.prepare()
+
+    def _resident_rows(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        b, r = self.inputs, self.requests
+        device = r.generation.device
+        slots = b.row_slot_ids[: self.rows].long()
+        safe_slots = slots.clamp(0, self.capacity - 1)
+        row_ids = torch.arange(self.rows, device=device)
+        resident = (row_ids < b.live_rows) & (slots >= 0) & (slots < self.capacity)
+        resident &= b.row_generations[: self.rows] == r.generation[safe_slots]
+        return slots, safe_slots, resident
+
+    def present_rows(self) -> torch.Tensor:
+        """Return per-row mask of resident RUNNING requests in the current submission."""
+        _, safe_slots, resident = self._resident_rows()
+        return resident & (self.requests.status[safe_slots] == RUNNING)
+
+    def validate(self, *, draft_tables: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        b, r = self.inputs, self.requests
+        device = r.generation.device
+        slots, safe_slots, resident = self._resident_rows()
+        slot_ids = torch.arange(self.capacity, device=device)
+        block_ids = torch.arange(self.blocks, device=device)
+        token_offsets = torch.arange(self.tokens, device=device)
+
+        duplicate = ((slots[:, None] == slots[None, :]) & resident[:, None] & resident[None, :]).sum(1) > 1
+        lengths = b.query_lengths[: self.rows] if self.mode == "prefill" else torch.ones_like(safe_slots)
+        positions = r.consumed_tokens[safe_slots]
+        ends = positions + lengths
+        valid = ~duplicate & (b.live_rows <= self.rows) & (lengths > 0) & (lengths <= self.tokens)
+        valid &= (positions >= 0) & (ends <= self.blocks * PAGE_TOKENS)
+        pages = b.page_tables[safe_slots]
+        valid &= (
+            ((pages >= 0) & (pages < self.pages))
+            | (block_ids >= (ends[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS)
+        ).all(1)
+        if draft_tables is not None and self.mode == "prefill":
+            skip = (positions == 0).long()
+            draft_length = (lengths - skip).clamp_min(0)
+            draft_start = (positions - 1).clamp_min(0)
+            draft_end = draft_start + draft_length
+            valid &= draft_end <= draft_tables.shape[1] * PAGE_TOKENS
+            draft_pages = draft_tables[safe_slots]
+            valid &= (
+                ((draft_pages >= 0) & (draft_pages < self.pages))
+                | (block_ids >= (draft_end[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS)
+            ).all(1)
+        pending = r.pending_token[safe_slots]
+        uploaded = b.token_ids[: self.tokens]
+        if self.mode == "prefill":
+            invalid_tokens = ((uploaded < 0) | (uploaded >= r.vocab_size)) & (token_offsets < lengths[0])
+            valid &= (pending < 0) & ~invalid_tokens.any()
+            if self.validate_prefill is not None:
+                valid &= self.validate_prefill(uploaded, lengths)
+        else:
+            valid &= (pending >= 0) & (pending < r.vocab_size)
+        present = resident & (r.status[safe_slots] == RUNNING)
+        bad = present & ~valid
+        bad_slots = ((slot_ids[:, None] == slots[None, :]) & bad[None, :]).any(1)
+        present_slots = ((slot_ids[:, None] == slots[None, :]) & present[None, :]).any(1)
+        validation_input = torch.zeros((1, max(8, 2 * self.capacity)), dtype=torch.bfloat16, device=device)
+        validation_input[0, : self.capacity].copy_(bad_slots)
+        validation_input[0, self.capacity : 2 * self.capacity].copy_(present_slots)
+        return validation_input, present_slots
+
+    def begin(
+        self,
+        validation_sum: torch.Tensor,
+        present: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Mark rejected slots and populate bound ``Mistral5Metadata``; returns ``(active, starts_pos, safe_slots)``."""
+        participants = validation_sum[0, self.capacity : 2 * self.capacity]
+        mismatch = (participants > 0) & (participants < self.shard.world_size)
+        bad_slots = present & ((validation_sum[0, : self.capacity] > 0) | mismatch)
+        self.requests.status.copy_(torch.where(bad_slots, ERROR, self.requests.status))
+        self.requests.error_code.copy_(torch.where(bad_slots, 32, self.requests.error_code))
+
+        self.token_state.gather()
+        pending_tokens = self.token_state.pending_tokens
+        positions = self.token_state.positions
+        active_rows = self.token_state.active
+        active = active_rows != 0
+        b = self.inputs
+        meta = self.metadata
+        device = positions.device
+        slots = b.row_slot_ids[: self.rows].long()
+        safe_slots = slots.clamp(0, self.capacity - 1)
+        state_rows = b.request_state_rows[safe_slots, 0]
+
+        if self.mode == "prefill":
+            length = torch.where(active, b.query_lengths[:1], 0).to(torch.int32)
+            start_pos = positions[0]
+            is_fresh = start_pos == 0
+            meta.gdp.query_start_loc[0].zero_()
+            meta.gdp.query_start_loc[1:].copy_(length)
+            meta.gdp.state_slot_ids.copy_(torch.where(active, state_rows, -1))
+            meta.gdp.state_is_fresh.copy_(is_fresh.view(1))
+            meta.gdp.num_accepted_tokens.fill_(1)
+            meta.gdp.initial_state_indices.copy_(torch.where(active & ~is_fresh.view(1), state_rows, 0))
+            meta.gdp.final_state_indices.copy_(torch.where(active, state_rows, 0))
+            meta.gdp.num_seqs.copy_(active.to(torch.int32))
+            meta.gdp.num_tokens.copy_(length)
+
+            meta.sparse_mqa.page_table.copy_(b.page_tables[safe_slots])
+            offsets = torch.arange(self.tokens, dtype=torch.int64, device=device)
+            live = offsets < length[0].long()
+            pos = start_pos + offsets
+            page_col = (pos // PAGE_TOKENS).clamp(0, self.blocks - 1)
+            phys_page = meta.sparse_mqa.page_table[0].index_select(0, page_col).to(torch.int64)
+            valid_pos = live & (phys_page >= 0)
+            meta.sparse_mqa.request_ids.zero_()
+            meta.sparse_mqa.positions.copy_(torch.where(valid_pos, pos, -1))
+            meta.sparse_mqa.slots.copy_(
+                torch.where(valid_pos, phys_page * PAGE_TOKENS + (pos % PAGE_TOKENS), -1)
+            )
+            meta.sparse_mqa.cache_lengths.copy_(torch.where(valid_pos, (pos + 1).to(torch.int32), 0))
+            tok_i64 = torch.where(live, b.token_ids[: self.tokens], 0)
+            self.token_ids_i64.copy_(tok_i64)
+            meta.token_ids.copy_(tok_i64.to(torch.int32))
+            if meta.logit_row_indices is not None:
+                meta.logit_row_indices.copy_((length.long() - 1).clamp_min(0))
+        else:
+            lengths = active.to(torch.int32)
+            ends = lengths.cumsum(0, dtype=torch.int32)
+            starts = ends - lengths
+            is_fresh = positions == 0
+            meta.gdp.query_start_loc[0].zero_()
+            meta.gdp.query_start_loc[1:].copy_(ends)
+            meta.gdp.state_slot_ids.copy_(torch.where(active, state_rows, -1))
+            meta.gdp.state_is_fresh.copy_(is_fresh)
+            meta.gdp.num_accepted_tokens.fill_(1)
+            meta.gdp.initial_state_indices.copy_(torch.where(active & ~is_fresh, state_rows, 0))
+            meta.gdp.final_state_indices.copy_(torch.where(active, state_rows, 0))
+            meta.gdp.num_seqs.copy_(b.live_rows.clamp(0, self.rows))
+            meta.gdp.num_tokens.copy_(ends[-1:])
+
+            meta.sparse_mqa.page_table.copy_(b.page_tables[safe_slots])
+            offsets = torch.arange(self.tokens, dtype=torch.int32, device=device)
+            row_idx = (offsets[:, None] >= ends[None, :]).sum(1).clamp_max(self.rows - 1)
+            live = offsets < ends[-1]
+            pos = positions[row_idx]
+            page_col = (pos // PAGE_TOKENS).clamp(0, self.blocks - 1)
+            phys_page = meta.sparse_mqa.page_table[row_idx, page_col].to(torch.int64)
+            valid_pos = live & (phys_page >= 0)
+            meta.sparse_mqa.token_page_table.copy_(meta.sparse_mqa.page_table[row_idx])
+            meta.sparse_mqa.request_ids.copy_(row_idx.to(torch.int32))
+            meta.sparse_mqa.positions.copy_(torch.where(valid_pos, pos, -1))
+            meta.sparse_mqa.slots.copy_(
+                torch.where(valid_pos, phys_page * PAGE_TOKENS + (pos % PAGE_TOKENS), -1)
+            )
+            meta.sparse_mqa.cache_lengths.copy_(torch.where(valid_pos, (pos + 1).to(torch.int32), 0))
+            tok_i64 = torch.where(valid_pos, pending_tokens[row_idx], 0)
+            self.token_ids_i64.copy_(tok_i64)
+            meta.token_ids.copy_(tok_i64.to(torch.int32))
+            if meta.logit_row_indices is not None:
+                meta.logit_row_indices.copy_(starts.long().clamp(0, self.tokens - 1))
+
+        return active, positions, safe_slots
+
+    def finish(self) -> None:
+        self.token_state.consume()
+
+
+class _PreparedTextGeneration:
+    """Execute validated Mistral 5 prefill or decode, commit token counters, and sample."""
+
+    def __init__(
+        self,
+        decoder: PreparedMistral5Decoder,
+        batch: _Mistral5Batch,
+        pool: Mistral5StatePool,
+        completion: CompletionOutputs,
+        frame: torch.Tensor,
+        sequence: torch.Tensor,
+        *,
+        runtime,
+        vocabulary_runtime,
+        coordinator,
+        session,
+        name: str,
+        vision_state: VisionState | None = None,
+        grammar_delivery=None,
+    ) -> None:
+        self.decoder = decoder
+        self.batch = batch
+        self.pool = pool
+        self.sequence = sequence
+        self.vision_state = vision_state
+        self.grammar_delivery = resolve_grammar_delivery(batch.requests, grammar_delivery)
+        device = batch.requests.generation.device
+        val_buf = torch.zeros((1, max(8, 2 * batch.capacity)), dtype=torch.bfloat16, device=device)
+        self.validation = PreparedAllReduce(
+            val_buf,
+            torch.empty_like(val_buf),
+            runtime=runtime,
+            coordinator=coordinator,
+            session=session,
+            name=f"{name}.validation",
+        )
+        self.validation.functional(session=session)
+        assert decoder.scratch.logits is not None
+        rows = batch.rows
+        self.sampling = PreparedSampling(
+            decoder.scratch.logits,
+            batch.requests,
+            batch.inputs.row_slot_ids[:rows],
+            batch.inputs.row_generations[:rows],
+            batch.inputs.live_rows,
+            completion,
+            frame,
+            sequence,
+            sample_enabled=batch.inputs.sample_enabled[:rows],
+            grammar_delivery=False if self.grammar_delivery is None else self.grammar_delivery,
+        )
+        self.sampling.prepare()
+        prepare_sampling_broadcast(
+            self.sampling,
+            runtime=vocabulary_runtime,
+            session=session,
+            coordinator=coordinator,
+            name=f"{name}.sampling",
+        )
+        self.sampling.functional(session=session)
+
+    def forward(
+        self,
+        *,
+        draft_tables: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run forward + sampling; returns ``(final_hidden, active, start_positions, safe_slots)``."""
+        validation_input, present = self.batch.validate(draft_tables=draft_tables)
+        totals = self.validation(validation_input)
+        active, start_positions, safe_slots = self.batch.begin(totals, present)
+        embed_out = self.decoder.embedding()
+        if self.vision_state is not None:
+            self.vision_state.inject(self.batch.metadata, embed_out)
+        logits, final_hidden = self.decoder.forward_embeddings(embed_out)
+        assert logits is not None
+        save_hidden(
+            self.decoder.scratch.selected_hidden,
+            self.pool.last_hidden,
+            self.batch.metadata.gdp.final_state_indices,
+            active.to(torch.int32),
+        )
+        self.batch.finish()
+        if self.grammar_delivery is not None:
+            publish_single_token_grammar_proposals(
+                self.batch.requests,
+                self.batch.inputs.row_slot_ids[: self.batch.rows],
+                self.batch.inputs.row_generations[: self.batch.rows],
+                self.batch.inputs.live_rows,
+                self.sequence,
+                grammar_delivery=self.grammar_delivery,
+            )
+        self.sampling.run(logits)
+        return final_hidden, active, start_positions, safe_slots
+
+    def __call__(self) -> None:
+        self.forward()
+
+
+class _PreparedMTPPrefill:
+    """Run Mistral 5 text prefill and absorb shifted ``(token[t+1], hidden[t])`` pairs into MTP."""
+
+    def __init__(
+        self,
+        generation: _PreparedTextGeneration,
+        mtp: PreparedMistral5MTP,
+        draft_tables: torch.Tensor,
+    ) -> None:
+        self.generation = generation
+        self.mtp = mtp
+        self.draft_tables = draft_tables
+        self.tokens = generation.batch.tokens
+        self.dim = generation.decoder.config.dim
+
+    def __call__(self) -> None:
+        g = self.generation
+        b = g.batch
+        device = b.requests.generation.device
+        slot = b.inputs.row_slot_ids[:1].long().clamp(0, b.capacity - 1)
+        previous = torch.empty((1, self.dim), dtype=torch.bfloat16, device=device)
+        gather_rows(g.pool.last_hidden, b.inputs.request_state_rows[slot, 0], previous)
+
+        final_hidden, active, start_positions, safe_slots = g.forward(draft_tables=self.draft_tables)
+        before = start_positions[0]
+        length = b.metadata.gdp.num_tokens[0].long()
+        skip = (before == 0).long()
+        draft_length = torch.where(active[0], (length - skip).clamp_min(0), 0)
+        draft_start = (before - 1).clamp_min(0)
+
+        rows_idx = torch.arange(self.tokens, dtype=torch.int64, device=device)
+        src_idx = (rows_idx + skip).clamp_max(self.tokens - 1)
+        shifted_tokens = b.token_ids_i64[src_idx]
+        shifted_hidden = final_hidden[(src_idx - 1).clamp_min(0)]
+        shifted_hidden = torch.where(((rows_idx == 0) & (before > 0))[:, None], previous, shifted_hidden)
+        self.mtp.absorb_batch(
+            shifted_tokens.unsqueeze(0),
+            shifted_hidden.unsqueeze(0),
+            start_positions=draft_start.view(1),
+            counts=draft_length.view(1).to(torch.int32),
+            page_tables=self.draft_tables[safe_slots],
+        )
+
+
+class _MTPCollectives:
+    """Dispatch MTP all-reduce and vocabulary all-gather calls per prepared graph row capacity."""
+
+    def __init__(
+        self,
+        *,
+        dim_row_counts: tuple[int, ...],
+        latent_row_counts: tuple[int, ...],
+        vocab_row_counts: tuple[int, ...],
+        dim: int,
+        latent_dim: int,
+        vocab_size: int,
+        local_vocab: int,
+        logits_dtype: torch.dtype,
+        device: torch.device,
+        runtime,
+        prefill_runtime=None,
+        vocabulary_runtime,
+        coordinator,
+        session,
+        name: str,
+        include_vocab_gather: bool = True,
+    ) -> None:
+        self._dim = dim
+        self._latent_dim = latent_dim
+        self._dim_ar: dict[int, PreparedAllReduce] = {}
+        self._latent_ar: dict[int, PreparedAllReduce] = {}
+        self._vocab_ag: dict[int, PreparedAllGather] = {}
+        if runtime is not None and getattr(runtime, "world_size", 1) > 1:
+            dim_rows = tuple(sorted(set(dim_row_counts)))
+            if dim_rows:
+                dim_src = torch.zeros((dim_rows[-1], dim), dtype=torch.bfloat16, device=device)
+                dim_dst = torch.empty_like(dim_src)
+                for rows in dim_rows:
+                    ar_d = PreparedAllReduce(
+                        dim_src[:rows],
+                        dim_dst[:rows],
+                        runtime=_prefill_collective_runtime(rows, runtime, prefill_runtime),
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.ar_dim_{rows}",
+                    )
+                    ar_d.functional(session=session)
+                    self._dim_ar[rows] = ar_d
+
+            latent_rows = tuple(sorted(set(latent_row_counts)))
+            if latent_rows:
+                lat_src = torch.zeros((latent_rows[-1], latent_dim), dtype=torch.bfloat16, device=device)
+                lat_dst = torch.empty_like(lat_src)
+                for rows in latent_rows:
+                    ar_l = PreparedAllReduce(
+                        lat_src[:rows],
+                        lat_dst[:rows],
+                        runtime=_prefill_collective_runtime(rows, runtime, prefill_runtime),
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.ar_latent_{rows}",
+                    )
+                    ar_l.functional(session=session)
+                    self._latent_ar[rows] = ar_l
+
+            if include_vocab_gather:
+                vocab_rows = tuple(sorted(set(vocab_row_counts)))
+                if vocab_rows:
+                    local_logits = torch.zeros((vocab_rows[-1], local_vocab), dtype=logits_dtype, device=device)
+                    full_logits = torch.zeros((vocab_rows[-1], vocab_size), dtype=logits_dtype, device=device)
+                    for rows in vocab_rows:
+                        ag = PreparedAllGather(
+                            local_logits[:rows],
+                            full_logits[:rows],
+                            runtime=vocabulary_runtime,
+                            coordinator=coordinator,
+                            session=session,
+                            name=f"{name}.vocab_ag_{rows}",
+                        )
+                        ag.functional(session=session)
+                        self._vocab_ag[rows] = ag
+
+    def all_reduce(self, tensor: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
+        rows, cols = int(tensor.shape[0]), int(tensor.shape[1])
+        table = self._dim_ar if cols == self._dim else self._latent_ar
+        op = table.get(rows)
+        if op is None:
+            raise KeyError(f"no prepared MTP all-reduce for shape {(rows, cols)}")
+        if out is not None:
+            return op(tensor, out)
+        reduced = op(tensor)
+        tensor.copy_(reduced)
+        return tensor
+
+    def vocab_all_gather(self, local_logits: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        rows = int(local_logits.shape[0])
+        op = self._vocab_ag.get(rows)
+        if op is None:
+            raise KeyError(f"no prepared MTP vocab all-gather for {rows} rows")
+        return op(local_logits, out)
+
+
+class _SpeculativeContext:
+    """Shared device state and prepared MTP drafter owned across speculative rounds."""
+
+    def __init__(
+        self,
+        weights: Mistral5Weights,
+        pool: Mistral5StatePool,
+        requests: DeviceRequestState,
+        inputs: BatchInputs,
+        *,
+        workspaces: DecoderWorkspaces,
+        completion: CompletionOutputs,
+        frame: torch.Tensor,
+        sequence: torch.Tensor,
+        session: RecordedPreparationSession,
+        runtime,
+        prefill_runtime=None,
+        vocabulary_runtime,
+        coordinator,
+        sampling_runtime=None,
+        logprob_runtime=None,
+        max_prefill_tokens: int,
+        decode_batch_capacities: tuple[int, ...],
+        absorb_capacities: tuple[int, ...],
+        max_draft_tokens: int,
+        stream_overlap: bool,
+    ) -> None:
+        device = pool.backing.device
+        blocks = int(inputs.page_tables.shape[1])
+        self.weights = weights
+        self.pool = pool
+        self.requests = requests
+        self.inputs = inputs
+        self.workspaces = workspaces
+        self.completion = completion
+        self.frame = frame
+        self.sequence = sequence
+        self.session = session
+        self.runtime = runtime
+        self.prefill_runtime = prefill_runtime
+        self.vocabulary_runtime = vocabulary_runtime
+        self.sampling_runtime = sampling_runtime
+        self.logprob_runtime = logprob_runtime
+        self.vocabulary_parallel = sampling_runtime is not None and weights.shard.world_size > 1
+        self.coordinator = coordinator
+        self.max_width = int(max_draft_tokens) + 1
+        self.stream_overlap = stream_overlap
+        self.collectives = dict(
+            runtime=runtime,
+            vocabulary_runtime=vocabulary_runtime,
+            coordinator=coordinator,
+        )
+        self.rng = SpeculativeRngState.allocate(device, capacity=requests.capacity)
+        self.draft_tables = torch.full_like(inputs.page_tables, -1)
+        self.draft_generation = torch.zeros_like(requests.generation)
+        self.draft_offset = torch.zeros_like(requests.generation)
+
+        mtp_view = pool.mtp()
+        assert mtp_view.index_k_cache is not None
+        self.mtp_pool = MTPPool.from_views(
+            mtp_view.key_cache,
+            mtp_view.value_cache,
+            mtp_view.index_k_cache,
+        )
+        decode_caps = tuple(sorted(set(decode_batch_capacities)))
+        absorb_caps = tuple(sorted(set(absorb_capacities)))
+        max_decode_batch = decode_caps[-1]
+        logits_dtype = torch.float32 if weights.config.unemb_logits_in_fp32 else torch.bfloat16
+        self.mtp_collectives = (
+            _MTPCollectives(
+                dim_row_counts=tuple(sorted({*decode_caps, *absorb_caps, max_prefill_tokens})),
+                latent_row_counts=decode_caps,
+                vocab_row_counts=decode_caps,
+                dim=weights.config.dim,
+                latent_dim=weights.config.moe.expert_latent_dim,
+                vocab_size=weights.config.vocab_size,
+                local_vocab=weights.config.local_vocab_size(weights.shard),
+                logits_dtype=logits_dtype,
+                device=device,
+                runtime=runtime,
+                prefill_runtime=prefill_runtime,
+                vocabulary_runtime=vocabulary_runtime,
+                coordinator=coordinator,
+                session=session,
+                name="mistral5.mtp",
+                include_vocab_gather=not self.vocabulary_parallel,
+            )
+            if weights.shard.world_size > 1
+            else None
+        )
+        assert weights.mtp is not None
+        draft_lm_head = weights.lm_head if weights.mtp.draft_head is None else weights.mtp.draft_head
+        self.mtp = PreparedMistral5MTP(
+            weights.config,
+            weights.mtp,
+            weights.embedding,
+            draft_lm_head,
+            self.mtp_pool,
+            max_batch_size=max_decode_batch,
+            max_prefill_tokens=max_prefill_tokens,
+            decode_batch_capacities=decode_caps,
+            absorb_capacities=absorb_caps,
+            prefill_cache_only=True,
+            max_pages_per_seq=blocks,
+            default_depth=max(1, max_draft_tokens),
+            shard=weights.shard,
+            session=session,
+            workspace=workspaces.main,
+            all_reduce=None if self.mtp_collectives is None else self.mtp_collectives.all_reduce,
+            vocab_all_gather=(
+                None
+                if self.mtp_collectives is None or self.vocabulary_parallel
+                else self.mtp_collectives.vocab_all_gather
+            ),
+            prefill_compute_logits=False,
+            name="mistral5.mtp",
+        )
+        self.conv_states_by_batch: dict[int, ConvSpeculativeState] = {}
+        self._gdp_conv_views = tuple(state.conv_state for state in pool.gdp_states())
+
+    def conv_state_for_batch(self, batch: int, max_width: int) -> ConvSpeculativeState:
+        existing = self.conv_states_by_batch.get(batch)
+        if existing is not None:
+            return existing
+        cfg = self.weights.config
+        conv_dim = cfg.gdp.conv_dim // self.weights.shard.world_size
+        state = ConvSpeculativeState(
+            num_layers=cfg.num_gdp_blocks,
+            max_seqs=batch,
+            conv_dim=conv_dim,
+            device=self.pool.backing.device,
+            max_width=max(max_width, self.max_width),
+            null_state_index=0,
+            allocate_verify_inputs=False,
+        )
+        state.bind_conv_states(self._gdp_conv_views, index_dtype=torch.int64)
+        self.conv_states_by_batch[batch] = state
+        return state
+
+
+class _PreparedSpeculativeRound:
+    """Propose up to ``width - 1`` MTP drafts, verify with target backbone, and commit exact hybrid state."""
+
+    def __init__(self, ctx: _SpeculativeContext, batch: int, width: int, name: str) -> None:
+        self.ctx = ctx
+        self.batch = batch
+        self.width = width
+        self.name = name
+        self.vocabulary_parallel = ctx.vocabulary_parallel
+        device = ctx.pool.backing.device
+        blocks = int(ctx.inputs.page_tables.shape[1])
+        vocab = ctx.requests.vocab_size
+        cfg = ctx.weights.config
+        self.local_vocab = cfg.local_vocab_size(ctx.weights.shard) if self.vocabulary_parallel else vocab
+
+        self.gdp_records = GDPMultiLayerRecords.allocate(
+            cfg.num_gdp_blocks,
+            batch,
+            cfg.local_gdp_v_heads(ctx.weights.shard),
+            width,
+            device,
+            num_householder=cfg.gdp.num_householder,
+            key_head_dim=cfg.gdp.qk_head_dim,
+            value_head_dim=cfg.gdp.v_head_dim,
+        )
+        self.verify_metadata = Mistral5Metadata.allocate(
+            batch * width,
+            batch,
+            blocks,
+            device,
+            logit_rows=batch * width,
+        )
+        self.verify_decoder = PreparedMistral5Decoder(
+            ctx.weights,
+            ctx.pool,
+            self.verify_metadata,
+            mode="verify",
+            session=ctx.session,
+            workspace=ctx.workspaces.main,
+            moe_workspace=ctx.workspaces.moe,
+            name=f"{name}.target",
+            stream_overlap=ctx.stream_overlap,
+            max_width=width,
+            gdp_records=self.gdp_records,
+            gather_logits=not self.vocabulary_parallel,
+            runtime=ctx.runtime,
+            vocabulary_runtime=ctx.vocabulary_runtime,
+            coordinator=ctx.coordinator,
+        )
+        self.conv_state = ctx.conv_state_for_batch(batch, width)
+        self.validate_meta = Mistral5Metadata.allocate(batch, batch, blocks, device)
+        self.validator = _Mistral5Batch(
+            ctx.inputs,
+            ctx.requests,
+            self.validate_meta,
+            mode="decode",
+            shard=ctx.weights.shard,
+            pages=ctx.pool.memory_capacity[1:],
+        )
+        val_buf = torch.zeros((1, max(8, 2 * ctx.requests.capacity)), dtype=torch.bfloat16, device=device)
+        self.validation = PreparedAllReduce(
+            val_buf,
+            torch.empty_like(val_buf),
+            runtime=ctx.runtime,
+            coordinator=ctx.coordinator,
+            session=ctx.session,
+            name=f"{name}.validation",
+        )
+        self.validation.functional(session=ctx.session)
+
+        drafts_example = torch.zeros((batch, width - 1), dtype=torch.int64, device=device)
+        candidates_example = torch.zeros((batch, width), dtype=torch.int64, device=device)
+        valid_example = torch.zeros((batch, width - 1), dtype=torch.bool, device=device)
+        seed_example = torch.zeros((batch,), dtype=torch.int64, device=device)
+        offset_example = torch.zeros((batch,), dtype=torch.int64, device=device)
+        row_args = (
+            ctx.requests,
+            ctx.inputs.row_slot_ids[:batch],
+            ctx.inputs.row_generations[:batch],
+            ctx.inputs.live_rows,
+        )
+        limits = ctx.inputs.query_lengths[:batch]
+
+        self.sharded_proposal: PreparedVocabularySoftmax | None = None
+        self.sharded_logprobs: PreparedVocabularyParallelLogprobs | None = None
+        self._has_raw_lse = False
+        if self.vocabulary_parallel:
+            self.sampling_layouts = {}
+            assert self.verify_decoder.scratch.local_logits is not None
+            local_vocab = self.local_vocab
+            start = ctx.weights.shard.rank * local_vocab
+            logits_bw = self.verify_decoder.scratch.local_logits.view(batch, width, local_vocab)
+            probs_example = torch.zeros((batch, width - 1, local_vocab), dtype=torch.float32, device=device)
+            draft_norm_stats_example = torch.zeros(
+                (batch, width - 1, NORM_STATS_WORDS), dtype=torch.float32, device=device
+            )
+            target_probs_example = torch.empty((batch, width, local_vocab), dtype=torch.float32, device=device)
+            target_valid_example = torch.empty((batch, width), dtype=torch.bool, device=device)
+            target_norm_stats_example = torch.empty(
+                (batch, width, NORM_STATS_WORDS), dtype=torch.float32, device=device
+            )
+            raw_lse_example = (
+                torch.empty((batch, width), dtype=torch.float32, device=device)
+                if ctx.completion.logprobs is not None
+                else None
+            )
+            self._has_raw_lse = raw_lse_example is not None
+            sharded_options = dict(
+                start=start,
+                runtime=ctx.sampling_runtime,
+                session=ctx.session,
+                coordinator=ctx.coordinator,
+                token_limits=limits,
+            )
+            self.proposals = ()
+            if width > 1:
+                assert ctx.mtp._decode.logits is not None
+                draft_logits_example = ctx.mtp._decode.logits[:batch, None, :].expand(batch, width - 1, -1)
+                self.sharded_proposal = PreparedVocabularySoftmax(
+                    draft_logits_example,
+                    probs_example,
+                    valid_example,
+                    *row_args,
+                    drafts_example,
+                    seeds=seed_example,
+                    offsets=offset_example,
+                    tokens=drafts_example,
+                    norm_stats=draft_norm_stats_example,
+                    name=f"{name}.proposal",
+                    **sharded_options,
+                )
+                self.sharded_proposal.prepare()
+            row_offsets = (
+                self.verify_metadata.gdp.query_start_loc[:batch]
+                if getattr(ctx.requests, "grammar_delivery", None) is not None
+                else None
+            )
+            self.target_dist = PreparedVocabularySoftmax(
+                logits_bw,
+                target_probs_example,
+                target_valid_example,
+                *row_args,
+                drafts_example,
+                apply_filters=sampling_policy_uses_filters(RECIPE.sampling_defaults),
+                norm_stats=target_norm_stats_example,
+                raw_lse=raw_lse_example,
+                logprob_requested=ctx.completion.requested if raw_lse_example is not None else None,
+                row_offsets=row_offsets,
+                name=f"{name}.target",
+                **sharded_options,
+            )
+            self.target_dist.prepare()
+            self.verify_op = PreparedVocabularyBlockVerification(
+                probs_example,
+                drafts_example,
+                target_probs_example,
+                *row_args,
+                rng=ctx.rng,
+                draft_valid=valid_example,
+                target_valid=target_valid_example,
+                draft_norm_stats=draft_norm_stats_example,
+                target_norm_stats=target_norm_stats_example,
+                name=f"{name}.verification",
+                **sharded_options,
+            )
+            self.verify_op.prepare()
+            self.sharded_logprobs = PreparedVocabularyParallelLogprobs(
+                logits_bw,
+                ctx.completion,
+                *row_args[1:],
+                ctx.frame,
+                vocabulary=vocab,
+                offset=start,
+                runtime=ctx.logprob_runtime,
+                session=ctx.session,
+                coordinator=ctx.coordinator,
+                name=f"{name}.logprobs",
+                raw_lse=raw_lse_example,
+            )
+            self.commit_op = PreparedSpeculativeCommit(
+                ctx.requests,
+                self.verify_op.output,
+                candidates_example,
+                *row_args[1:],
+                ctx.completion,
+                ctx.frame,
+                ctx.sequence,
+                logprobs=self.sharded_logprobs,
+                rng=ctx.rng,
+                token_limits=limits,
+            )
+            self.commit_op.prepare()
+            if self.sharded_proposal is not None:
+                self.sharded_proposal.functional(session=ctx.session)
+            self.target_dist.functional(session=ctx.session)
+            self.verify_op.functional(session=ctx.session)
+            self.commit_op.functional(session=ctx.session)
+        else:
+            self.sampling_layouts = {
+                "target": PreparedSpeculativeDistributions.scratch_layout(batch, width, vocab),
+                "verify": PreparedStochasticVerification.scratch_layout(batch, width, vocab),
+            }
+            if width > 1:
+                self.sampling_layouts["proposal"] = PreparedDraftDistribution.scratch_layout(batch, 1, vocab)
+
+            draft_logits_example = torch.zeros((batch, 1, vocab), dtype=torch.float32, device=device)
+            probs_example = torch.zeros((batch, width - 1, vocab), dtype=torch.float32, device=device)
+            sampled_example = torch.zeros((batch,), dtype=torch.int64, device=device)
+            sampling_scratch = self._sampling_scratch(device)
+
+            assert self.verify_decoder.scratch.logits is not None
+            logits_bw = self.verify_decoder.scratch.logits.view(batch, width, vocab)
+
+            self.target_dist = PreparedSpeculativeDistributions(
+                logits_bw,
+                *row_args,
+                drafts_example,
+                token_limits=limits,
+                row_offsets=self.verify_metadata.gdp.query_start_loc[:batch],
+                workspace=sampling_scratch["target"],
+            )
+            self.proposals = tuple(
+                PreparedDraftDistribution(
+                    draft_logits_example,
+                    *row_args,
+                    drafts_example,
+                    prefix_offset=step,
+                    seed=seed_example,
+                    offset=offset_example,
+                    sampled=sampled_example,
+                    workspace=sampling_scratch["proposal"],
+                )
+                for step in range(width - 1)
+            )
+            self.target_dist.prepare()
+            for proposal in self.proposals:
+                proposal.prepare()
+            self.verify_op = PreparedStochasticVerification(
+                probs_example,
+                drafts_example,
+                self.target_dist.probabilities,
+                *row_args,
+                rng=ctx.rng,
+                draft_valid=valid_example,
+                target_valid=self.target_dist.valid,
+                token_limits=limits,
+                workspace=sampling_scratch["verify"],
+            )
+            self.verify_op.prepare()
+            prepare_sampling_broadcasts(
+                self.proposals,
+                self.verify_op,
+                collectives=ctx.collectives,
+                session=ctx.session,
+                name=name,
+            )
+            self.commit_op = PreparedSpeculativeCommit(
+                ctx.requests,
+                self.verify_op.output,
+                candidates_example,
+                ctx.inputs.row_slot_ids[:batch],
+                ctx.inputs.row_generations[:batch],
+                ctx.inputs.live_rows,
+                ctx.completion,
+                ctx.frame,
+                ctx.sequence,
+                logits=logits_bw,
+                rng=ctx.rng,
+                token_limits=limits,
+            )
+            self.commit_op.prepare()
+
+            self.target_dist.functional(session=ctx.session)
+            for proposal in self.proposals:
+                proposal.functional(session=ctx.session)
+            self.verify_op.functional(session=ctx.session)
+            self.commit_op.functional(session=ctx.session)
+
+    def _sampling_scratch(self, device: torch.device) -> dict[str, dict[str, torch.Tensor]]:
+        return {
+            role: {
+                key: torch.empty(shape, dtype=dtype, device=device)
+                for key, (shape, dtype) in layout.items()
+            }
+            for role, layout in self.sampling_layouts.items()
+        }
+
+    def _run_mtp_draft_step(
+        self,
+        tokens: torch.Tensor,
+        hidden: torch.Tensor,
+        positions: torch.Tensor,
+        page_tables: torch.Tensor,
+        active_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one MTP decode step on the lane sized to ``self.batch`` without host syncs."""
+        mtp = self.ctx.mtp
+        b = self.batch
+        d = mtp.decode_lane(b)
+        src_pages = int(page_tables.shape[1])
+        meta = MTPMetadata.for_decode_batch(positions, page_tables, active_mask=active_mask)
+
+        d.token_ids[:b].copy_(tokens)
+        d.input_hidden[:b].copy_(hidden)
+        d.metadata.positions[:b].copy_(meta.positions)
+        d.metadata.slot_mapping[:b].copy_(meta.slot_mapping)
+        d.metadata.cache_lengths[:b].copy_(meta.cache_lengths)
+        d.metadata.page_table[:b, :src_pages].copy_(meta.page_table)
+        if src_pages < d.max_pages:
+            d.metadata.page_table[:b, src_pages:].fill_(-1)
+        if b < d.rows:
+            d.token_ids[b:].zero_()
+            d.input_hidden[b:].zero_()
+            d.metadata.positions[b:].fill_(-1)
+            d.metadata.slot_mapping[b:].fill_(-1)
+            d.metadata.cache_lengths[b:].zero_()
+            d.metadata.page_table[b:].fill_(-1)
+
+        d.run_full(compute_logits=True)
+        assert d.logits is not None
+        if not self.vocabulary_parallel and mtp.vocab_all_gather is not None:
+            full_logits = mtp.vocab_all_gather(d.logits, mtp.full_logits_buffer(d.rows))
+            return d.output_hidden[:b].clone(), full_logits[:b]
+        return d.output_hidden[:b].clone(), d.logits[:b]
+
+    def _populate_verify_metadata(
+        self,
+        safe_slots: torch.Tensor,
+        limits: torch.Tensor,
+        active: torch.Tensor,
+        before: torch.Tensor,
+        candidates: torch.Tensor,
+    ) -> None:
+        ctx = self.ctx
+        b, w = self.batch, self.width
+        blocks = int(ctx.inputs.page_tables.shape[1])
+        device = safe_slots.device
+        meta = self.verify_metadata
+
+        lengths = torch.where(active, limits, 0).to(torch.int32)
+        ends = lengths.cumsum(0, dtype=torch.int32)
+        starts = ends - lengths
+        state_rows = ctx.inputs.request_state_rows[safe_slots, 0]
+        is_fresh = before == 0
+
+        meta.gdp.query_start_loc[0].zero_()
+        meta.gdp.query_start_loc[1:].copy_(ends)
+        meta.gdp.state_slot_ids.copy_(torch.where(active, state_rows, -1))
+        meta.gdp.state_is_fresh.copy_(is_fresh)
+        meta.gdp.num_accepted_tokens.fill_(1)
+        meta.gdp.initial_state_indices.copy_(torch.where(active & ~is_fresh, state_rows, 0))
+        meta.gdp.final_state_indices.copy_(torch.where(active, state_rows, 0))
+        meta.gdp.num_seqs.copy_(ctx.inputs.live_rows.clamp(0, b))
+        meta.gdp.num_tokens.copy_(ends[-1:])
+
+        meta.sparse_mqa.page_table.copy_(ctx.inputs.page_tables[safe_slots])
+        offsets = torch.arange(b * w, dtype=torch.int32, device=device)
+        row_idx = (offsets[:, None] >= ends[None, :]).sum(1).clamp_max(b - 1)
+        col_idx = (offsets - starts[row_idx]).long()
+        live = offsets < ends[-1]
+        pos = before[row_idx] + col_idx
+        page_col = (pos // PAGE_TOKENS).clamp(0, blocks - 1)
+        phys_page = meta.sparse_mqa.page_table[row_idx, page_col].to(torch.int64)
+        valid_pos = live & (phys_page >= 0)
+
+        meta.sparse_mqa.token_page_table.copy_(meta.sparse_mqa.page_table[row_idx])
+        meta.sparse_mqa.request_ids.copy_(row_idx.to(torch.int32))
+        meta.sparse_mqa.positions.copy_(torch.where(valid_pos, pos, -1))
+        meta.sparse_mqa.slots.copy_(
+            torch.where(valid_pos, phys_page * PAGE_TOKENS + (pos % PAGE_TOKENS), -1)
+        )
+        meta.sparse_mqa.cache_lengths.copy_(torch.where(valid_pos, (pos + 1).to(torch.int32), 0))
+
+        flat_src = (row_idx.long() * w + col_idx).clamp(0, b * w - 1)
+        tok_i64 = torch.where(valid_pos, candidates.reshape(-1)[flat_src], 0)
+        meta.token_ids.copy_(tok_i64.to(torch.int32))
+        assert meta.logit_row_indices is not None
+        cols = torch.arange(w, dtype=torch.int64, device=device)
+        meta.logit_row_indices.copy_((starts[:, None].long() + cols).clamp(0, b * w - 1).reshape(-1))
+
+    def _validate_round(
+        self,
+        slots: torch.Tensor,
+        safe: torch.Tensor,
+        limits: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Validate speculative widths, target page tables, and shifted draft tables for active rows only."""
+        ctx = self.ctx
+        w = self.width
+        device = safe.device
+        validation, present = self.validator.validate()
+        present_row = self.validator.present_rows()
+        before_req = ctx.requests.consumed_tokens[safe]
+        end = before_req + limits
+        bad = (limits < 1) | (limits > w) | (end > ctx.inputs.page_tables.shape[1] * PAGE_TOKENS)
+        pages = ctx.inputs.page_tables[safe]
+        block_ids = torch.arange(pages.shape[1], device=device)
+        required = block_ids < (end[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS
+        bad |= (required & ((pages < 0) | (pages >= self.validator.pages))).any(1)
+        draft_start = (before_req - 1).clamp_min(0)
+        draft_end = draft_start + limits
+        bad |= draft_end > ctx.draft_tables.shape[1] * PAGE_TOKENS
+        draft_pages = ctx.draft_tables[safe]
+        draft_required = block_ids < (draft_end[:, None] + PAGE_TOKENS - 1) // PAGE_TOKENS
+        bad |= (draft_required & ((draft_pages < 0) | (draft_pages >= self.validator.pages))).any(1)
+        bad = present_row & bad
+        slot_ids = torch.arange(ctx.requests.capacity, device=device)
+        bad_slots = ((slot_ids[:, None] == slots[None, :]) & bad[None, :]).any(1)
+        validation[0, : ctx.requests.capacity].add_(bad_slots)
+        return validation, present
+
+    def __call__(self) -> None:
+        ctx = self.ctx
+        b, w = self.batch, self.width
+        dim = ctx.weights.config.dim
+        vocab = ctx.requests.vocab_size
+        device = ctx.inputs.token_ids.device
+
+        scratch = self._sampling_scratch(device)
+        slots = ctx.inputs.row_slot_ids[:b].long()
+        safe = slots.clamp(0, ctx.requests.capacity - 1)
+        limits = ctx.inputs.query_lengths[:b]
+        slot_ids = torch.arange(ctx.requests.capacity, device=device)
+
+        validation, present = self._validate_round(slots, safe, limits)
+
+        totals = self.validation(validation)
+        active, _, _ = self.validator.begin(totals, present)
+        before = ctx.requests.consumed_tokens[safe]
+        pending = ctx.requests.pending_token[safe]
+
+        previous = torch.empty((b, dim), dtype=torch.bfloat16, device=device)
+        state_rows = ctx.inputs.request_state_rows[safe, 0]
+        gather_rows(ctx.pool.last_hidden, state_rows, previous)
+
+        base_offset = torch.where(
+            ctx.draft_generation[safe] == ctx.requests.generation[safe],
+            ctx.draft_offset[safe],
+            0,
+        )
+        seed = ctx.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
+        drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=device)
+        probabilities = torch.zeros((b, w - 1, self.local_vocab), dtype=torch.float32, device=device)
+        valid = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
+        draft_norm_stats = (
+            torch.zeros((b, w - 1, NORM_STATS_WORDS), dtype=torch.float32, device=device)
+            if self.vocabulary_parallel
+            else None
+        )
+        gates = None
+        if self.vocabulary_parallel and self.sharded_proposal is not None:
+            gates = self.sharded_proposal.prepare_proposal_step_gates(limits, valid=valid, tokens=drafts)
+        else:
+            sampled = torch.zeros_like(before)
+
+        draft_hidden = previous
+        for step in range(w - 1):
+            proposing = active & (step < limits - 1)
+            raw_token = pending if step == 0 else drafts[:, step - 1]
+            token = torch.where(proposing, raw_token, 0)
+            draft_pos = before - 1 + step
+            draft_hidden, draft_logits = self._run_mtp_draft_step(
+                token,
+                draft_hidden,
+                draft_pos,
+                ctx.draft_tables[safe],
+                proposing,
+            )
+            if self.vocabulary_parallel:
+                assert self.sharded_proposal is not None
+                self.sharded_proposal.run_step(
+                    step,
+                    draft_logits[:, None, :].expand(b, w - 1, -1),
+                    drafts,
+                    seeds=seed,
+                    offsets=base_offset,
+                    tokens=drafts,
+                    probabilities=probabilities,
+                    valid=valid,
+                    norm_stats=draft_norm_stats,
+                    token_limits=limits,
+                    step_gates=gates,
+                )
+            else:
+                self.proposals[step].run(
+                    scratch["proposal"],
+                    draft_logits.view(b, 1, vocab),
+                    candidates=drafts,
+                    seed=seed,
+                    offset=base_offset + 4 * step,
+                    sampled=sampled,
+                )
+                probabilities[:, step].copy_(scratch["proposal"]["probabilities"][:, 0])
+                drafts[:, step].copy_(sampled)
+                valid[:, step].copy_(scratch["proposal"]["valid"][:, 0] & proposing)
+
+        match = active[None, :] & (slots[None, :] == slot_ids[:, None])
+        matched = match.any(1)
+        base = torch.where(match, base_offset[None, :], 0).sum(1)
+        ctx.draft_offset.copy_(torch.where(matched, base + 4 * (w - 1), ctx.draft_offset))
+        ctx.draft_generation.copy_(torch.where(matched, ctx.requests.generation, ctx.draft_generation))
+
+        candidates = torch.cat((pending[:, None], drafts), dim=1)
+        self._populate_verify_metadata(safe, limits, active, before, candidates)
+
+        gd = getattr(self.target_dist, "grammar_delivery", None)
+        cu_i32 = self.verify_metadata.gdp.query_start_loc[:b]
+        if gd is not None:
+            row_counts = self.verify_metadata.gdp.query_start_loc[1 : b + 1] - cu_i32
+            publish_grammar_proposals(
+                ctx.inputs.row_slot_ids[:b],
+                ctx.inputs.row_generations[:b],
+                cu_i32,
+                row_counts,
+                ctx.inputs.live_rows,
+                self.verify_metadata.gdp.num_tokens,
+                drafts,
+                ctx.requests.generation,
+                ctx.requests.status,
+                gd.last_commit_seq,
+                gd.last_emitted_count,
+                gd.last_emitted_tokens,
+                gd.mailbox.device_view,
+                ctx.sequence,
+            )
+
+        self.conv_state.snapshot_history(
+            self.verify_metadata.gdp.initial_state_indices,
+            self.verify_metadata.gdp.num_seqs,
+        )
+        verify_logits, _ = self.verify_decoder()
+        assert verify_logits is not None
+        if self.vocabulary_parallel:
+            logits_bw = verify_logits.view(b, w, self.local_vocab)
+            target_norm_stats = torch.empty((b, w, NORM_STATS_WORDS), dtype=torch.float32, device=device)
+            raw_lse = torch.empty((b, w), dtype=torch.float32, device=device) if self._has_raw_lse else None
+            target_probs, target_valid, _ = self.target_dist.run(
+                logits_bw,
+                drafts,
+                norm_stats=target_norm_stats,
+                token_limits=limits,
+                raw_lse=raw_lse,
+                **({"row_offsets": cu_i32} if gd is not None else {}),
+            )
+            acceptance = self.verify_op.run(
+                probabilities,
+                drafts,
+                target_probs,
+                valid,
+                target_valid,
+                token_limits=limits,
+                draft_norm_stats=draft_norm_stats,
+                target_norm_stats=target_norm_stats,
+            )
+            committed = self.commit_op(logits_bw, acceptance=acceptance, inputs=candidates, raw_lse=raw_lse)
+        else:
+            logits_bw = verify_logits.view(b, w, vocab)
+            self.target_dist.run(
+                scratch["target"],
+                logits_bw,
+                candidates=drafts,
+                **({"row_offsets": cu_i32} if gd is not None else {}),
+            )
+            acceptance = self.verify_op.run(
+                scratch["verify"],
+                probabilities,
+                scratch["target"]["probabilities"],
+                scratch["target"]["valid"],
+                drafts=drafts,
+                draft_valid=valid,
+            )
+            committed = self.commit_op(logits_bw, acceptance=acceptance, inputs=candidates)
+
+        emitted = committed.emitted_count.to(torch.int32)
+        self.verify_decoder.commit_gdp_speculation(
+            source_state_indices=self.verify_metadata.gdp.initial_state_indices,
+            accepted_lens=emitted,
+            num_seqs=self.verify_metadata.gdp.num_seqs,
+            final_state_indices=self.verify_metadata.gdp.final_state_indices,
+        )
+        self.conv_state.rollback_speculative_tail(
+            self.verify_metadata.gdp.initial_state_indices,
+            emitted,
+            self.verify_metadata.gdp.num_seqs,
+            final_state_indices=self.verify_metadata.gdp.final_state_indices,
+        )
+
+        hidden_bw = self.verify_decoder.scratch.selected_hidden.view(b, w, dim)
+        row_arange = torch.arange(b, device=device)
+        last_hidden = hidden_bw[row_arange, (emitted - 1).clamp_min(0).long()]
+        save_hidden(
+            last_hidden,
+            ctx.pool.last_hidden,
+            torch.where(emitted > 0, state_rows, 0),
+            (emitted > 0).to(torch.int32),
+        )
+
+        context_bw = torch.cat((previous[:, None, :], hidden_bw[:, :-1, :]), dim=1)
+        ctx.mtp.absorb_batch(
+            candidates,
+            context_bw,
+            start_positions=(before - 1).clamp_min(0),
+            counts=emitted,
+            page_tables=ctx.draft_tables[safe],
+        )
+
+
+def _decoder_scratch_tensors(scratch: DecoderScratch) -> list[torch.Tensor]:
+    """Collect distinct CUDA tensors owned by one ``DecoderScratch`` for zero-range export exclusion."""
+    tensors: list[torch.Tensor] = []
+    seen: set[int] = set()
+    pending: list[object] = [scratch]
+    while pending:
+        item = pending.pop()
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, torch.Tensor):
+            if item.is_cuda:
+                tensors.append(item)
+        elif isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+        elif hasattr(item, "__dataclass_fields__"):
+            pending.extend(vars(item).values())
+    return tensors
+
+
+@torch.no_grad()
+@with_autotune_effort
+def prepare_rank(
+    snapshot: Path,
+    config: PreparationConfig,
+    *,
+    rank: int,
+    group,
+    progress=None,
+    core_storage=None,
+) -> PreparedModel:
+    """Load, tune, and capture Mistral 5 vision and text graphs on one TP rank."""
+    snapshot = Path(snapshot).resolve()
+    shard = TensorParallelShard(rank, len(config.devices))
+    if (shard.world_size > 1) != (group is not None):
+        raise ValueError("a Mistral 5 rank group exists exactly when more than one rank prepares")
+    device_ordinal = config.devices[rank]
+    device = torch.device("cuda", device_ordinal)
+    torch.cuda.set_device(device)
+
+    with phase(progress, "Inspect checkpoint"):
+        manifest = inspect_mistral5_checkpoint(snapshot)
+        model_cfg: Mistral5Config = manifest.config
+        if config.context > model_cfg.max_position_embeddings:
+            raise ValueError(
+                f"Mistral 5 context {config.context} exceeds max_position_embeddings "
+                f"{model_cfg.max_position_embeddings}"
+            )
+        validate_checkpoint_inventory(
+            manifest,
+            include_mtp=config.mtp,
+            include_vision=not config.language_model_only,
+        )
+
+    with phase(progress, "Load model weights"), transient_storage_context(core_storage):
+        weights = Mistral5Weights.load(
+            manifest,
+            device,
+            shard=shard,
+            include_mtp=config.mtp,
+            prepare_b12x_moe=True,
+            draft_head_quantization=config.draft_head_quantization,
+            progress=progress,
+        )
+        if config.language_model_only:
+            vision_weights = None
+        else:
+            vision_spec = PixtralVisionSpec.from_config(snapshot / "params.json")
+            with DirectWeightLoader(
+                manifest,
+                device,
+                prefixes=VISION_WEIGHT_PREFIXES,
+                progress=progress,
+            ) as vision_loader:
+                vision_weights = PixtralVisionWeights.load(vision_loader, spec=vision_spec)
+    torch.cuda.empty_cache()
+
+    cleanup = _RankCleanup(device)
+    try:
+        return _prepare_rank_body(
+            snapshot,
+            config,
+            rank=rank,
+            group=group,
+            progress=progress,
+            core_storage=core_storage,
+            shard=shard,
+            device_ordinal=device_ordinal,
+            device=device,
+            manifest=manifest,
+            model_cfg=model_cfg,
+            weights=weights,
+            vision_weights=vision_weights,
+            cleanup=cleanup,
+        )
+    except BaseException:
+        cleanup.close()
+        raise
+
+
+class _RankCleanup:
+    """Track preparation-owned resources so partial ``prepare_rank`` failures release them cleanly."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.graphs: dict[str, object] = {}
+        self.decoders: list[PreparedMistral5Decoder] = []
+        self.session: RecordedPreparationSession | None = None
+        self.grammar_delivery: object | None = None
+        self.collectives: list[object] = []
+
+    def close(self) -> None:
+        if torch.cuda.is_available() and self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        for graph in self.graphs.values():
+            graph.reset()
+        for decoder in dict.fromkeys(self.decoders):
+            try:
+                decoder.close()
+            except Exception:
+                pass
+        if self.session is not None:
+            self.session.close()
+        if self.grammar_delivery is not None:
+            self.grammar_delivery.close()
+        for resource in dict.fromkeys(self.collectives):
+            if resource is not None:
+                resource.close()
+
+
+def _prepare_rank_body(
+    snapshot: Path,
+    config: PreparationConfig,
+    *,
+    rank: int,
+    group,
+    progress,
+    core_storage,
+    shard: TensorParallelShard,
+    device_ordinal: int,
+    device: torch.device,
+    manifest,
+    model_cfg: Mistral5Config,
+    weights: Mistral5Weights,
+    vision_weights,
+    cleanup: _RankCleanup,
+) -> PreparedModel:
+    with phase(progress, "Allocate model state and collectives"):
+        layout = continuation_layout(
+            model_cfg,
+            shard,
+            speculative_tokens=config.max_draft_tokens,
+            include_mtp=config.mtp,
+            mtp_trailing_pages=config.mtp,
+        )
+        bytes_per_page = page_bytes(model_cfg, shard, include_mtp=config.mtp)
+        snapshots = 1 if core_storage is not None else max(1, layout.snapshot_capacity(config.snapshot_budget_bytes))
+        slots = config.request_capacity
+        state_rows = snapshots + slots
+        pages = config.preparation_pages if core_storage is not None else config.page_capacity
+        blocks = config.context // PAGE_TOKENS
+        total_device_bytes = torch.cuda.mem_get_info(device)[1]
+        max_cache_pages = minimum_across_ranks(total_device_bytes // bytes_per_page, group)
+        max_state_rows = minimum_across_ranks(max(state_rows + 1, total_device_bytes // layout.row_bytes), group)
+        backed_slots = state_rows + 1 if core_storage is not None else None
+
+        pool = Mistral5StatePool.for_model(
+            model_cfg,
+            state_rows + 1,
+            pages,
+            device,
+            shard=shard,
+            speculative_tokens=config.max_draft_tokens,
+            include_mtp=config.mtp,
+            mtp_trailing_pages=config.mtp,
+            storage=core_storage,
+            maximum_pages=max_cache_pages,
+            maximum_rows=max_state_rows,
+            backed_slots=backed_slots,
+        )
+        requests = DeviceRequestState.allocate(device, vocab_size=VOCABULARY, capacity=slots)
+        inputs = BatchInputs.allocate(config.prefill_chunk_size, blocks, device, capacity=slots)
+        admission = AdmissionBuffers.allocate(device, vocab_size=VOCABULARY, capacity=slots)
+        commands = StateCommands.allocate(device, capacity=slots)
+        frame = torch.zeros(1, dtype=torch.int32, device=device)
+        sequence = torch.zeros(1, dtype=torch.int64, device=device)
+        completion = CompletionOutputs.allocate(
+            (2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity),
+            device=device,
+        )
+        grammar_delivery = attach_recipe_grammar_delivery(requests, config, completion, frame=frame, shard=shard)
+        cleanup.grammar_delivery = grammar_delivery
+
+        coordinator = CollectivePreparation(group) if group is not None else None
+        ipc = None if core_storage is None else core_storage.peer_storage
+        sample_rows = _sample_rows(config, slots)
+        collective, prefill_collective, vocabulary_collective = _collective_runtimes(
+            config,
+            model_cfg,
+            slots=slots,
+            world_size=shard.world_size,
+            group=group,
+            device=device,
+            coordinator=coordinator,
+            core_storage=core_storage,
+            cleanup=cleanup,
+        )
+        sampling_collective, logprob_collective = _speculative_sampling_collectives(
+            config,
+            slots=slots,
+            world_size=shard.world_size,
+            group=group,
+            device=device,
+            coordinator=coordinator,
+            collective=collective,
+            ipc=ipc,
+            cleanup=cleanup,
+        )
+
+        tuning_payload = {
+            "params": json.loads((snapshot / "params.json").read_text(encoding="utf-8")),
+            "headers": [s.header_sha256 for s in manifest.shards],
+            "world_size": shard.world_size,
+            "contract": "mistral5.graph-inputs.v1",
+            "vision": not config.language_model_only,
+            "mtp": config.mtp,
+        }
+        forward_namespace: dict[str, object] = {}
+        if config.draft_head_quantization is not None:
+            forward_namespace["draft_head_quantization"] = config.draft_head_quantization
+        tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
+        identity = hashlib.sha256(
+            json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
+        ).hexdigest()
+        session = RecordedPreparationSession(
+            compile_workers=config.compile_workers,
+            autotune_effort=config.autotune_effort,
+            tuning_replica=config.tuning_replica,
+            native_dense_activations=config.native_dense_activations,
+            lock_gpu_clocks=config.lock_gpu_clocks,
+            device=device,
+            checkpoint=tuning_identity,
+            forward_namespace=forward_namespace,
+            workload_schema="mistral5-hybrid-tp-v1",
+            numerical_policy="default",
+            coordinator=coordinator,
+            headroom_bytes=config.headroom_bytes,
+            benchmark_storage=core_storage,
+        )
+        session.__enter__()
+        cleanup.session = session
+        workspaces = DecoderWorkspaces.create(device, stream_overlap=config.stream_overlap, runtime=collective)
+        session.register_scratch(workspaces.main)
+        if config.stream_overlap:
+            session.add_auxiliary_streams(side_streams.side_stream(device, _SIDE_STREAM_PURPOSE))
+
+        buffers: dict[str, torch.Tensor] = dict(
+            inputs.buffers(),
+            **commands.buffers(),
+            **{name: getattr(admission, name) for name in admission.__dataclass_fields__},
+            state_pool=pool.backing,
+            memory_capacity=pool.memory_capacity,
+            sampling_grammar_mask=requests.grammar_mask,
+            request_pending_token=requests.pending_token,
+            frame_index=frame,
+            submission_sequence=sequence,
+            **completion.buffers(),
+        )
+
+        vision_state = vision_inputs = vision_prefill = vision_storage = vision_rotary = None
+        vision_owners: list[object] = []
+        if vision_weights is not None:
+            vision_inputs = VisionInputs.allocate(device)
+            vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
+            vision_state = VisionState(
+                inputs,
+                vision_prefill,
+                requests,
+                image_token=CONTROL_TOKEN_IDS["[IMG]"],
+                features=FEATURES,
+                hidden=HIDDEN,
+                image_slots=config.image_concurrency,
+            )
+            vision_storage = VisionScratch.allocate(max(PATCH_CAPACITIES), device, spec=vision_weights.spec)
+            vision_rotary = build_pixtral_rotary_cache(vision_weights.spec, device)
+            buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
+
+        spec_ctx: _SpeculativeContext | None = None
+        if config.mtp:
+            spec_ctx = _SpeculativeContext(
+                weights,
+                pool,
+                requests,
+                inputs,
+                workspaces=workspaces,
+                completion=completion,
+                frame=frame,
+                sequence=sequence,
+                session=session,
+                runtime=collective,
+                prefill_runtime=prefill_collective,
+                vocabulary_runtime=vocabulary_collective,
+                coordinator=coordinator,
+                sampling_runtime=sampling_collective,
+                logprob_runtime=logprob_collective,
+                max_prefill_tokens=max(config.prefill_chunk_size, sample_rows),
+                decode_batch_capacities=_decode_batch_capacities(config, slots),
+                absorb_capacities=_absorb_capacities(config, slots),
+                max_draft_tokens=config.max_draft_tokens,
+                stream_overlap=config.stream_overlap,
+            )
+            buffers["draft_page_tables"] = spec_ctx.draft_tables
+
+    forwards: dict[str, object] = {}
+    signatures: dict[str, GraphSignature] = {}
+    prefill_decoders: dict[int, tuple[PreparedMistral5Decoder, _Mistral5Batch, _PreparedTextGeneration]] = {}
+    decode_decoders: dict[int, PreparedMistral5Decoder] = {}
+    speculative_rounds: list[_PreparedSpeculativeRound] = []
+    zero_scratch_tensors: list[torch.Tensor] = []
+
+    graph_modes = serving_modes(config.mtp, config.mtp_only)
+    base_prefill_fields = (
+        "request_state_rows",
+        "row_slot_ids",
+        "row_generations",
+        "live_rows",
+        "query_lengths",
+        "token_ids",
+        "page_tables",
+        "sample_enabled",
+        "sampling_grammar_mask",
+    )
+    base_decode_fields = (
+        "request_state_rows",
+        "row_slot_ids",
+        "row_generations",
+        "live_rows",
+        "page_tables",
+        "sample_enabled",
+        "sampling_grammar_mask",
+    )
+    spec_fields = (
+        "request_state_rows",
+        "row_slot_ids",
+        "row_generations",
+        "live_rows",
+        "query_lengths",
+        "page_tables",
+        "sample_enabled",
+        "sampling_grammar_mask",
+        "draft_page_tables",
+    )
+    row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
+
+    graph_count = (
+        len(graph_modes) * (len(config.prefill_capacities) + 4 * len(config.batch_capacities))
+        + (len(config.batch_capacities) if False in graph_modes else 0)
+        + (len(config.speculative_shapes) if config.mtp else 0)
+        + (len(PATCH_CAPACITIES) if vision_state is not None else 0)
+    )
+
+    with phase(progress, "Construct graph catalog", total=graph_count) as stage:
+        def add(name: str, fn: object, kind: str, rows: int, tokens: int, fields, *, enabled=None) -> None:
+            forwards[name] = fn
+            signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields), speculation_enabled=enabled)
+            stage.update(advance=1)
+
+        if vision_state is not None and vision_weights is not None and vision_storage is not None:
+            assert vision_inputs is not None
+            for cap in reversed(PATCH_CAPACITIES):
+                name = f"vision{cap}"
+                v_meta = VisionMetadata.allocate(cap, 1, device)
+                encoder = PreparedPixtralVisionEncoder(
+                    vision_weights,
+                    vision_storage.rows(cap),
+                    v_meta,
+                    session=session,
+                    name=name,
+                    attention_workspace=workspaces.main,
+                    rotary_cache=vision_rotary,
+                ).functional(session=session)
+                v_fwd = PreparedVisionGeneration(encoder, vision_inputs, vision_state, completion, frame, sequence)
+                add(name, v_fwd, "vision", 1, cap, (*vision_inputs.buffers(), "vision_feature_slot"))
+                vision_owners.extend((v_meta, encoder, v_fwd))
+
+        # Construct one shared backbone decoder per prefill capacity, reused by both MTP and non-MTP modes.
+        for cap in reversed(config.prefill_capacities):
+            prefill_runtime = _prefill_collective_runtime(cap, collective, prefill_collective)
+            meta = Mistral5Metadata.allocate(
+                cap,
+                1,
+                blocks,
+                device,
+                shared_page_table=True,
+                logit_rows=1,
+            )
+            decoder = PreparedMistral5Decoder(
+                weights,
+                pool,
+                meta,
+                mode="prefill",
+                session=session,
+                workspace=workspaces.main,
+                moe_workspace=workspaces.moe,
+                name=f"prefill{cap}",
+                stream_overlap=config.stream_overlap,
+                runtime=prefill_runtime,
+                vocabulary_runtime=vocabulary_collective,
+                coordinator=coordinator,
+            )
+            cleanup.decoders.append(decoder)
+            zero_scratch_tensors.extend(_decoder_scratch_tensors(decoder.scratch))
+            batch = _Mistral5Batch(
+                inputs,
+                requests,
+                meta,
+                mode="prefill",
+                shard=shard,
+                pages=pool.memory_capacity[1:],
+                validate_prefill=None if vision_state is None else vision_state.validate_prefill,
+            )
+            generation = _PreparedTextGeneration(
+                decoder,
+                batch,
+                pool,
+                completion,
+                frame,
+                sequence,
+                runtime=collective,
+                vocabulary_runtime=vocabulary_collective,
+                coordinator=coordinator,
+                session=session,
+                name=f"prefill{cap}.gen",
+                vision_state=vision_state,
+                grammar_delivery=grammar_delivery,
+            )
+            prefill_decoders[cap] = (decoder, batch, generation)
+
+        for enabled in graph_modes:
+            suffix = "-no-mtp" if config.mtp and not enabled else ""
+            for cap in reversed(config.prefill_capacities):
+                _, _, generation = prefill_decoders[cap]
+                name = f"prefill{cap}" + suffix
+                fwd: object = generation
+                fields = list(base_prefill_fields)
+                if enabled:
+                    assert spec_ctx is not None
+                    fwd = _PreparedMTPPrefill(generation, spec_ctx.mtp, spec_ctx.draft_tables)
+                    fields.append("draft_page_tables")
+                if vision_state is not None:
+                    fields.extend(("vision_token_indices", "vision_feature_slot"))
+                add(name, fwd, "prefill", 1, cap, fields, enabled=enabled)
+
+            if not enabled:
+                for b_cap in config.batch_capacities:
+                    name = f"decode{b_cap}"
+                    meta = Mistral5Metadata.allocate(b_cap, b_cap, blocks, device, logit_rows=b_cap)
+                    decoder = PreparedMistral5Decoder(
+                        weights,
+                        pool,
+                        meta,
+                        mode="decode",
+                        session=session,
+                        workspace=workspaces.main,
+                        moe_workspace=workspaces.moe,
+                        name=name,
+                        stream_overlap=config.stream_overlap,
+                        runtime=collective,
+                        vocabulary_runtime=vocabulary_collective,
+                        coordinator=coordinator,
+                    )
+                    decode_decoders[b_cap] = decoder
+                    cleanup.decoders.append(decoder)
+                    zero_scratch_tensors.extend(_decoder_scratch_tensors(decoder.scratch))
+                    batch = _Mistral5Batch(
+                        inputs,
+                        requests,
+                        meta,
+                        mode="decode",
+                        shard=shard,
+                        pages=pool.memory_capacity[1:],
+                    )
+                    generation = _PreparedTextGeneration(
+                        decoder,
+                        batch,
+                        pool,
+                        completion,
+                        frame,
+                        sequence,
+                        runtime=collective,
+                        vocabulary_runtime=vocabulary_collective,
+                        coordinator=coordinator,
+                        session=session,
+                        name=f"{name}.gen",
+                        grammar_delivery=grammar_delivery,
+                    )
+                    add(name, generation, "decode", b_cap, 1, base_decode_fields, enabled=False)
+
+        if spec_ctx is not None:
+            for b_cap, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
+                name = f"speculative{b_cap}x{width}"
+                round_op = _PreparedSpeculativeRound(spec_ctx, b_cap, width, name)
+                speculative_rounds.append(round_op)
+                cleanup.decoders.append(round_op.verify_decoder)
+                zero_scratch_tensors.extend(_decoder_scratch_tensors(round_op.verify_decoder.scratch))
+                zero_scratch_tensors.extend(
+                    (
+                        round_op.gdp_records.delta_cache,
+                        round_op.gdp_records.k_cache,
+                        round_op.gdp_records.decay_cache,
+                    )
+                )
+                add(name, round_op, "speculative", b_cap, width, spec_fields, enabled=True)
+
+        resume_weights = _ResumeWeights(shard=weights.shard, head=weights.lm_head)
+        for enabled in graph_modes:
+            suffix = "-no-mtp" if config.mtp and not enabled else ""
+            for b_cap in config.batch_capacities:
+                name = f"resume{b_cap}" + suffix
+                resume_op = PreparedResume(
+                    resume_weights,
+                    requests,
+                    pool,
+                    inputs,
+                    completion,
+                    frame,
+                    sequence,
+                    rows=b_cap,
+                    runtime=collective,
+                    vocabulary_runtime=vocabulary_collective,
+                    coordinator=coordinator,
+                    session=session,
+                    name=name,
+                    logits_dtype=torch.float32 if model_cfg.unemb_logits_in_fp32 else torch.bfloat16,
+                    workspace=workspaces.main,
+                    grammar_delivery=grammar_delivery,
+                )
+                add(name, resume_op, "resume", b_cap, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                for mode in ("init", "restore", "snapshot"):
+                    m_name = f"{mode}{b_cap}" + suffix
+                    maint_op = _Mistral5Maintenance(
+                        mode,
+                        requests,
+                        pool,
+                        commands,
+                        inputs,
+                        completion,
+                        frame,
+                        sequence,
+                        runtime=collective,
+                        coordinator=coordinator,
+                        session=session,
+                        name=m_name,
+                        capacity=b_cap,
+                        admission_buffers=admission,
+                        draft_tables=spec_ctx.draft_tables if (enabled and spec_ctx is not None) else None,
+                    )
+                    m_fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
+                    add(
+                        m_name,
+                        maint_op,
+                        mode,
+                        b_cap,
+                        1,
+                        (*m_fields, "page_tables", *(("draft_page_tables",) if enabled else ()), *commands.buffers()),
+                        enabled=enabled,
+                    )
+
+        # Finalize the dedicated side-stream MoE scratch arena inside session.tune()'s retained storage scope.
+        if workspaces.moe is not workspaces.main:
+            def _finalize_moe_workspace() -> None:
+                moe_required = max(
+                    (
+                        req.plan.memory_requirements().scratch_nbytes
+                        for req_name, req in session._recorded_requests.items()
+                        if req_name.endswith(".experts")
+                    ),
+                    default=0,
+                )
+                workspaces.moe.tensor = torch.empty(0, dtype=torch.uint8, device=device)
+                if moe_required > 0:
+                    workspaces.moe.reserve(moe_required)
+                workspaces.moe.finalize(group=None if coordinator is None else coordinator.group)
+                workspaces.moe.freeze()
+
+            session.register_finalizer(_finalize_moe_workspace)
+
+    vision_storage = None
+    torch.cuda.empty_cache()
+
+    with phase(progress, "Prepare and tune kernels") as stage, transient_storage_context(core_storage):
+        tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
+
+    stream = torch.cuda.Stream(device=device)
+    graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id
+    workspaces.release_preparation()
+
+    def materialize() -> None:
+        if vision_inputs is not None:
+            vision_inputs.vision_slot.fill_(-1)
+        pool.clear_for_preparation()
+
+    graphs, compiled = capture_forwards(
+        forwards,
+        signatures,
+        session=session,
+        device=device,
+        stream=stream,
+        pool=graph_pool,
+        collective=collective,
+        coordinator=coordinator,
+        compile_decoder=config.compile_decoder,
+        progress=progress,
+        cache_root=config.kernel_cache,
+        retain_graphs=config.retain_graphs,
+        materialize=materialize,
+        warmup_storage=core_storage,
+        compile_kinds=_COMPILED_KINDS,
+    )
+    cleanup.graphs = graphs
+
+    session.freeze()
+    pool.clear_for_preparation()
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    release_unused()
+    if group is not None:
+        torch.distributed.barrier(group=group)
+
+    converted = convert_with_config(snapshot)
+    frontend_settings = prepare_frontend_settings(
+        snapshot,
+        language_model_only=config.language_model_only,
+        converted=converted,
+    )
+    assets = runtime_assets(snapshot, tokenizer=converted[0])
+    model_contract = prepare_contract(
+        signatures,
+        buffers,
+        pool,
+        image_slots=config.image_concurrency,
+        vocabulary=VOCABULARY,
+        draft_lag=1 if config.mtp else None,
+        include_vision=not config.language_model_only,
+        page_tokens=PAGE_TOKENS,
+    )
+    server_config: dict[str, object] = {
+        "identity": identity,
+        "model_id": snapshot.name,
+        "max_sequence_tokens": config.context,
+        "prefill_chunk_size": config.prefill_chunk_size,
+        "pages": pages,
+        "state_rows": state_rows,
+        "snapshots": snapshots,
+        "page_tokens": PAGE_TOKENS,
+        "frontend": frontend_settings,
+        "sampling_defaults": RECIPE.sampling_defaults.as_dict(),
+        "assets": assets,
+        "model_contract": model_contract,
+    }
+    if config.mtp:
+        server_config.update(
+            speculative_widths=tuple(sorted({width for _, width in config.speculative_shapes})),
+            speculative_token_capacity=speculative_token_capacity(
+                config.max_active,
+                max(config.speculative_widths),
+                config.speculative_token_capacity,
+            ),
+            speculative_fixed_width=config.speculative_fixed_width,
+        )
+
+    free, total = torch.cuda.mem_get_info(device)
+    weights_bytes = weights.allocated_bytes + (0 if vision_weights is None else vision_weights.allocated_bytes)
+    memory = {
+        "rank": rank,
+        "world_size": shard.world_size,
+        "device": device_ordinal,
+        "weights_bytes": weights_bytes,
+        "continuation_bytes": pool.backing.nbytes,
+        "state_rows": state_rows,
+        "state_row_bytes": layout.row_bytes,
+        "pages": pages,
+        "page_bytes": bytes_per_page,
+        "page_tokens": PAGE_TOKENS,
+        "kv_bytes": pages * bytes_per_page,
+        "completion_output_bytes": completion.nbytes,
+        "operator_scratch_bytes": workspaces.total_bytes,
+        "graphs": len(graphs),
+        "prefill_capacities": config.prefill_capacities,
+        "free_device_bytes": free,
+        "total_device_bytes": total,
+        "headroom_bytes": config.headroom_bytes,
+        "tuning": tuning,
+        "compiled_decoder": config.compile_decoder,
+    }
+
+    weight_roots: dict[str, object] = {"weights": weights}
+    weight_components: dict[str, str] = {
+        "weights.embedding": "embedding",
+        "weights.readout_logit": "readout",
+        "weights.norm": "norm",
+        "weights.lm_head": "lm_head",
+    }
+    if weights.mtp is not None:
+        weight_components["weights.mtp"] = "mtp"
+    if vision_weights is not None:
+        weight_roots["vision"] = vision_weights
+        weight_components["vision"] = "vision"
+    rebuild_weights = declare_weights(
+        weight_roots,
+        components=weight_components,
+        layers=("blocks",),
+    )
+
+    zero_tensors: list[torch.Tensor] = [
+        workspaces.main.tensor,
+        *([workspaces.moe.tensor] if workspaces.moe is not workspaces.main else ()),
+        *([vision_state.arena] if vision_state is not None else ()),
+        *zero_scratch_tensors,
+    ]
+    if spec_ctx is not None:
+        for conv_st in spec_ctx.conv_states_by_batch.values():
+            zero_tensors.append(conv_st.snapshot)
+        zero_tensors.extend(spec_ctx.mtp.disposable_tensors())
+
+    decoders = tuple(
+        dict.fromkeys(
+            (
+                *(dec for dec, _, _ in prefill_decoders.values()),
+                *decode_decoders.values(),
+                *(round_op.verify_decoder for round_op in speculative_rounds),
+            )
+        )
+    )
+    close_resources = tuple(
+        c
+        for c in dict.fromkeys(
+            (
+                *decoders,
+                prefill_collective,
+                sampling_collective,
+                logprob_collective,
+                vocabulary_collective,
+                collective,
+            )
+        )
+        if c is not None
+    )
+    return PreparedModel(
+        rebuild_weights=rebuild_weights,
+        device=device_ordinal,
+        graphs=graphs,
+        buffers=buffers,
+        signatures=signatures,
+        max_active=config.max_active,
+        grammar_delivery=grammar_delivery,
+        session=session,
+        server_config=server_config,
+        memory_report=memory,
+        close_resources=close_resources,
+        export_zero_ranges=(*storage_ranges(zero_tensors), *completion.zero_ranges()),
+        resources=(
+            weights,
+            vision_weights,
+            pool,
+            requests,
+            inputs,
+            admission,
+            commands,
+            workspaces,
+            forwards,
+            compiled,
+            stream,
+            graph_pool,
+            session,
+            coordinator,
+            collective,
+            prefill_collective,
+            vocabulary_collective,
+            sampling_collective,
+            logprob_collective,
+            spec_ctx,
+            vision_state,
+            vision_inputs,
+            vision_prefill,
+            vision_rotary,
+            vision_owners,
+            prefill_decoders,
+            decode_decoders,
+            speculative_rounds,
+        ),
+    )
+
+
+def prepare(
+    snapshot: Path,
+    config: PreparationConfig = PreparationConfig(),
+    *,
+    progress=None,
+    core_storage=None,
+) -> PreparedModel:
+    """Prepare a single-GPU Mistral 5 instance."""
+    if len(config.devices) != 1:
+        raise ValueError("single-rank Mistral 5 preparation requires one device")
+    return prepare_rank(
+        snapshot,
+        config,
+        rank=0,
+        group=None,
+        progress=progress,
+        core_storage=core_storage,
+    )
+
+
+__all__ = [
+    "BatchInputs",
+    "PreparationConfig",
+    "prepare",
+    "prepare_rank",
+]

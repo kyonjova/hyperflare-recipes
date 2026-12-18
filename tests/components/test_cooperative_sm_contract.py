@@ -940,3 +940,133 @@ def test_pc_combine_down_out_of_resources_and_prelaunch_fallback(monkeypatch):
     hc_comb._hc_combine_down_pc_splitn._init_fn(*call_args)
     assert pc_launches == [(96, 1, 1)]
     assert len(fallback_calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("stream_overlap", "world_size", "is_roce", "pipe_blocks", "expected_reserve"),
+    [
+        (False, 2, False, 4, 0),
+        (True, 1, False, 4, 0),
+        (True, 2, False, 4, 2),
+        (True, 4, True, 6, 6),
+    ],
+)
+def test_mistral5_overlapped_shortcut_moe_reserves_sms_and_registers_parallel(
+    monkeypatch, stream_overlap, world_size, is_roce, pipe_blocks, expected_reserve,
+):
+    from hyperflare_recipes.recipes.mistral5 import decoder as m5_decoder
+    from hyperflare_recipes.recipes.mistral5 import moe as m5_moe
+
+    monkeypatch.setattr(collectives, "_roce", lambda rt: getattr(rt, "is_roce", False))
+    runtime = (
+        SimpleNamespace(world_size=world_size, is_roce=is_roce, pipe_blocks=pipe_blocks)
+        if world_size > 1
+        else None
+    )
+
+    workspaces = m5_decoder.DecoderWorkspaces.create("cpu", stream_overlap=stream_overlap, runtime=runtime)
+    if stream_overlap:
+        assert workspaces.moe is not workspaces.main
+        assert workspaces.moe.reserve_sms_floor == expected_reserve
+    else:
+        assert workspaces.moe is workspaces.main
+        assert workspaces.moe.reserve_sms_floor == 0
+
+    # Verify PreparedLatentMoE forwards reserve_sms into PreparedRoutedExperts and fails closed when undersized.
+    seen_reserve: list[int] = []
+
+    def fake_plan_execution(*, experts, capacity, **kwargs):
+        seen_reserve.append(capacity.reserve_sms)
+        return SimpleNamespace(
+            capacity=capacity,
+            request=lambda **kw: SimpleNamespace(**kw),
+            scratch_specs=lambda: (),
+        )
+
+    monkeypatch.setattr(moe.fused_moe, "plan_execution", fake_plan_execution)
+    monkeypatch.setattr(moe, "declare", lambda session, requests: None)
+    monkeypatch.setattr(moe, "register_finalizer", lambda session, cb, **kwargs: None)
+    monkeypatch.setattr(moe, "record_numeric_tensor", lambda tensor: None)
+    monkeypatch.setattr(m5_moe, "record_numeric_tensor", lambda tensor: None)
+    monkeypatch.setattr(m5_moe, "UnquantizedProjection", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
+    monkeypatch.setattr(m5_moe, "PreparedRouter", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
+    monkeypatch.setattr(m5_moe, "PreparedTorchRMSNorm", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
+    monkeypatch.setattr(m5_moe, "PreparedUngatedMLP", lambda *a, **kw: SimpleNamespace(functional=lambda **f: None))
+    monkeypatch.setattr(
+        m5_moe,
+        "PreparedAllReduce",
+        lambda *a, runtime=None, **kw: SimpleNamespace(
+            single=runtime is None,
+            runtime=runtime,
+            plan=SimpleNamespace(name=kw.get("name", "ar")),
+            functional=lambda **f: None,
+        ),
+    )
+
+    moe_cfg = SimpleNamespace(
+        num_experts=8,
+        num_experts_per_tok=2,
+        expert_latent_dim=16,
+        shared_intermediate_dim=32,
+        routed_scale=1.0,
+        renorm_strategy="NORMALIZED_SIGMOID",
+        router_bias_space="score",
+        expert_latent_rms_norm=True,
+    )
+    experts = SimpleNamespace(
+        num_experts=8,
+        has_csf_blocks=False,
+        representation=None,
+        nvfp4_csf=None,
+        plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="tensor")),
+        w1_fp4=None,
+        w2_fp4=None,
+        w1_blockscale=None,
+        w2_blockscale=None,
+        w1_alphas=None,
+        w2_alphas=None,
+        a1_gscale=None,
+        a2_gscale=None,
+        _impl=SimpleNamespace(w1_fp4=None, w2_fp4=None),
+    )
+    weights = SimpleNamespace(
+        gate=torch.zeros((8, 32), dtype=torch.bfloat16),
+        router_biases=torch.zeros((8,), dtype=torch.float32),
+        routed_expert_down_proj=torch.zeros((16, 32), dtype=torch.bfloat16),
+        routed_expert_up_proj=torch.zeros((32, 16), dtype=torch.bfloat16),
+        routed_expert_norm=torch.ones((16,), dtype=torch.bfloat16),
+        experts=experts,
+        shared_experts=SimpleNamespace(
+            w1=torch.zeros((32 // world_size, 32), dtype=torch.bfloat16),
+            w2=torch.zeros((32, 32 // world_size), dtype=torch.bfloat16),
+        ),
+    )
+    scratch = m5_moe.LatentMoEScratch.allocate(4, 32, moe_cfg, "cpu", world_size=world_size)
+    src = torch.zeros((4, 32), dtype=torch.bfloat16)
+    layer = m5_moe.PreparedLatentMoE(
+        weights,
+        moe_cfg,
+        src,
+        src,
+        scratch,
+        session=SimpleNamespace(),
+        name="m5.block3.moe",
+        routed_workspace=workspaces.moe,
+        shared_workspace=workspaces.main,
+        reserve_sms=expected_reserve,
+        runtime=runtime,
+    )
+    assert seen_reserve[-1] == expected_reserve
+    if stream_overlap and world_size > 1:
+        assert layer.shared_all_reduce is not None
+        workspaces.moe.register_parallel(
+            layer.shared_all_reduce.plan,
+            layer.experts.plan,
+            reserve_sms=expected_reserve,
+        )
+        with pytest.raises(ValueError, match="requires at least"):
+            workspaces.moe.register_parallel(
+                SimpleNamespace(name="larger_roce"),
+                layer.experts.plan,
+                reserve_sms=expected_reserve + 2,
+            )

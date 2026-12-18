@@ -333,3 +333,17 @@ def test_absolute_deadline_failure_is_preserved_even_if_response_finishes(tmp_pa
     assert result["deadline_expired"]
     assert not result["analysis"]["passed"]
     assert "TimeoutError" in result["client_error"]
+
+
+def test_metric_delta_counts_newly_emitted_labeled_series_and_rejects_resets():
+    before = {"flare_requests_completed_total": 1}
+    after = {
+        "flare_requests_completed_total": 3,
+        'flare_speculative_rounds_total{batch="4",width="4"}': 42,
+    }
+    assert sb.metric_delta(before, after) == {
+        "flare_requests_completed_total": 2,
+        'flare_speculative_rounds_total{batch="4",width="4"}': 42,
+    }
+    with pytest.raises(ValueError, match="reset"):
+        sb.metric_delta(after, {"flare_requests_completed_total": 3})

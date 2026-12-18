@@ -10,8 +10,10 @@ from b12x.preparation import PreparedCall, plan_from_handle
 
 from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.scratch import prime_owners
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
+from . import sm103
 from .native_operator import resolve_scratch
 
 
@@ -697,6 +699,257 @@ class _FunctionalPagedKVWriter:
                        if self.caller_owned_placeholders else None)
         paged_kv_write.run(self.plan, key=key, value=value,
             slot_mapping=slots, dummy_scale=dummy_scale, **arguments)
+
+
+def supports_fused_rope_nvfp4_kv_write(
+    device=None,
+    *,
+    num_q_heads: int | None = None,
+    num_kv_heads: int | None = None,
+    head_dim: int | None = None,
+    rope_dim: int | None = None,
+    page_size: int | None = None,
+    rope_interleaved: bool = False,
+) -> bool:
+    """True when b12x exposes SM120 single-launch QK-Norm + RoPE + NVFP4 KV write for the geometry."""
+    try:
+        from b12x.attention import fused_rope_nvfp4_kv
+    except ImportError:
+        return False
+    if not getattr(fused_rope_nvfp4_kv, "SUPPORTS_FUSED_ROPE_NVFP4_KV", False):
+        return False
+    if device is not None:
+        dev = torch.device(device)
+        if dev.type == "cuda" and sm103.is_sm103(dev):
+            return False
+        if dev.type == "cuda" and not fused_rope_nvfp4_kv.is_supported(dev):
+            return False
+    if head_dim is not None and head_dim not in fused_rope_nvfp4_kv.SUPPORTED_HEAD_DIMS:
+        return False
+    if page_size is not None and page_size not in fused_rope_nvfp4_kv.SUPPORTED_PAGE_SIZES:
+        return False
+    if (
+        num_q_heads is not None
+        and num_kv_heads is not None
+        and head_dim is not None
+        and rope_dim is not None
+        and page_size is not None
+    ):
+        try:
+            fused_rope_nvfp4_kv.validate_geometry(
+                num_q_heads=int(num_q_heads),
+                num_kv_heads=int(num_kv_heads),
+                head_dim=int(head_dim),
+                rope_dim=int(rope_dim),
+                page_size=int(page_size),
+                rope_interleaved=bool(rope_interleaved),
+            )
+        except ValueError:
+            return False
+    return True
+
+
+class PreparedFusedRoPENVFP4KVWriter:
+    """Single-launch SM120 QK-RMSNorm + RoPE + block-16 NVFP4 paged KV cache write.
+
+    Replaces separate Q/K headwise RMSNorm, rotary embedding, and NVFP4 KV-cache
+    write launches with ``b12x.attention.fused_rope_nvfp4_kv`` (PDL-enabled).
+    """
+
+    def __init__(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        q_out: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        k_scales: torch.Tensor,
+        v_scales: torch.Tensor,
+        slots: torch.Tensor,
+        positions: torch.Tensor,
+        inv_freq: torch.Tensor,
+        *,
+        session,
+        name: str,
+        q_norm_weight: torch.Tensor | None = None,
+        k_norm_weight: torch.Tensor | None = None,
+        eps: float = 1e-6,
+        mscale: float = 1.0,
+        rope_interleaved: bool = False,
+        norm_unit_offset: bool = False,
+        kv_4o6_v: bool = False,
+        use_pdl: bool = True,
+    ) -> None:
+        from b12x.attention import fused_rope_nvfp4_kv
+
+        if (q_norm_weight is None) != (k_norm_weight is None):
+            raise ValueError("q_norm_weight and k_norm_weight must both be provided or both be None")
+        has_qk_norm = q_norm_weight is not None
+        if has_qk_norm:
+            if q_norm_weight.dtype not in (torch.bfloat16, torch.float32):
+                raise ValueError(
+                    f"q_norm_weight dtype must be bfloat16 or float32, got {q_norm_weight.dtype}"
+                )
+            if k_norm_weight.dtype != q_norm_weight.dtype:
+                raise ValueError(
+                    f"k_norm_weight dtype ({k_norm_weight.dtype}) must match "
+                    f"q_norm_weight dtype ({q_norm_weight.dtype})"
+                )
+        norm_weight_bf16 = bool(has_qk_norm and q_norm_weight.dtype == torch.bfloat16)
+        record_numeric_tensor(inv_freq)
+        if q_norm_weight is not None:
+            record_numeric_tensor(q_norm_weight)
+            record_numeric_tensor(k_norm_weight)
+
+        self.q_out_layout = (tuple(q_out.shape), q_out.stride(), q_out.dtype)
+        self.eps = float(eps)
+        self.mscale = float(mscale)
+        self.arguments = dict(
+            query=query,
+            key=key,
+            value=value,
+            q_out=q_out,
+            k_cache=key_cache,
+            k_scales=k_scales,
+            v_cache=value_cache,
+            v_scales=v_scales,
+            slot_mapping=slots,
+            positions=positions,
+            inv_freq=inv_freq,
+            q_norm_weight=q_norm_weight,
+            k_norm_weight=k_norm_weight,
+            eps=self.eps,
+            mscale=self.mscale,
+        )
+        self.plan = fused_rope_nvfp4_kv.plan(
+            fused_rope_nvfp4_kv.Caps(
+                device=query.device,
+                num_q_heads=int(query.shape[1]),
+                num_kv_heads=int(key.shape[1]),
+                head_dim=int(query.shape[2]),
+                rope_dim=int(inv_freq.shape[0]) * 2,
+                page_size=int(key_cache.shape[1]),
+                rope_interleaved=bool(rope_interleaved),
+                has_qk_norm=has_qk_norm,
+                norm_weight_bf16=norm_weight_bf16,
+                norm_unit_offset=bool(norm_unit_offset),
+                kv_4o6_v=bool(kv_4o6_v),
+                use_pdl=bool(use_pdl),
+            )
+        )
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=lambda state: PreparedCall(run=lambda: state.run(**self.arguments)),
+                ),
+            ),
+        )
+
+    def __call__(self) -> torch.Tensor:
+        from b12x.attention import fused_rope_nvfp4_kv
+
+        fused_rope_nvfp4_kv.run(self.plan, **self.arguments)
+        return self.arguments["q_out"]
+
+    def functional(
+        self,
+        *,
+        k_cache=_BOUND_OPERAND,
+        v_cache=_BOUND_OPERAND,
+        k_scales=_BOUND_OPERAND,
+        v_scales=_BOUND_OPERAND,
+        inv_freq=_BOUND_OPERAND,
+        q_norm_weight=_BOUND_OPERAND,
+        k_norm_weight=_BOUND_OPERAND,
+    ):
+        """Accept projected Q/K/V, slots, positions, and optional unbound caches/constants at invocation."""
+        operation = _FunctionalFusedRoPENVFP4KVWriter(self)
+        for name, value in (
+            ("k_cache", k_cache),
+            ("v_cache", v_cache),
+            ("k_scales", k_scales),
+            ("v_scales", v_scales),
+            ("inv_freq", inv_freq),
+            ("q_norm_weight", q_norm_weight),
+            ("k_norm_weight", k_norm_weight),
+        ):
+            if value is not _BOUND_OPERAND:
+                operation.arguments[name] = value
+        return operation
+
+
+class _FunctionalFusedRoPENVFP4KVWriter:
+    def __init__(self, prepared: PreparedFusedRoPENVFP4KVWriter) -> None:
+        self.plan = prepared.plan
+        self.q_out_layout = prepared.q_out_layout
+        self.eps = prepared.eps
+        self.mscale = prepared.mscale
+        self.arguments = {
+            name: value
+            for name, value in prepared.arguments.items()
+            if name not in ("query", "key", "value", "q_out", "slot_mapping", "positions", "eps", "mscale")
+        }
+
+    def __call__(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        slots: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        q_out: torch.Tensor | None = None,
+        k_cache: torch.Tensor | None = None,
+        v_cache: torch.Tensor | None = None,
+        k_scales: torch.Tensor | None = None,
+        v_scales: torch.Tensor | None = None,
+        inv_freq: torch.Tensor | None = None,
+        q_norm_weight: torch.Tensor | None = None,
+        k_norm_weight: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from b12x.attention import fused_rope_nvfp4_kv
+
+        arguments = dict(self.arguments)
+        for name, value_arg in (
+            ("k_cache", k_cache),
+            ("v_cache", v_cache),
+            ("k_scales", k_scales),
+            ("v_scales", v_scales),
+            ("inv_freq", inv_freq),
+            ("q_norm_weight", q_norm_weight),
+            ("k_norm_weight", k_norm_weight),
+        ):
+            if value_arg is not None:
+                arguments[name] = value_arg
+        if (
+            arguments.get("k_cache") is None
+            or arguments.get("v_cache") is None
+            or arguments.get("k_scales") is None
+            or arguments.get("v_scales") is None
+            or arguments.get("inv_freq") is None
+        ):
+            raise ValueError(
+                "functional fused QK-norm/RoPE/NVFP4 KV writer requires caches, scales, and inv_freq"
+            )
+        if q_out is None:
+            shape, stride, dtype = self.q_out_layout
+            q_out = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
+        fused_rope_nvfp4_kv.run(
+            self.plan,
+            query=query,
+            key=key,
+            value=value,
+            q_out=q_out,
+            slot_mapping=slots,
+            positions=positions,
+            eps=self.eps,
+            mscale=self.mscale,
+            **arguments,
+        )
+        return q_out
 
 
 class PagedAttentionMetadata:

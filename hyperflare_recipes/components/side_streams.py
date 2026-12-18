@@ -110,16 +110,23 @@ class Task:
             side_stream(device, purpose, low_priority=self.low_priority, high_priority=self.high_priority).cuda_stream
         )
         self.handle = next(_HANDLES)
+        self._closed = False
         _TASKS[self.handle] = self
+
+    def _require_open(self) -> None:
+        if getattr(self, "_closed", False) or self.handle not in _TASKS or self.run is None:
+            raise RuntimeError(f"side-stream task {self.handle} ({self.purpose}) is closed")
 
     def launch(self, anchor, inputs, outputs):
         """Traced: fork after ``anchor`` (read only) and the inputs' producers; run the task on the side stream."""
+        self._require_open()
         _check_disjoint(anchor, inputs, outputs, check_storage=not torch.compiler.is_compiling())
         _launch(anchor, list(inputs), list(outputs), self.handle, self.stream_handle)
         return outputs
 
     def join(self, dependency, inputs, outputs):
         """Traced: the main stream waits for this task; ``dependency`` (read only) pins the join after its producer."""
+        self._require_open()
         _check_disjoint(dependency, inputs, outputs, check_storage=not torch.compiler.is_compiling())
         _join(dependency, list(inputs), list(outputs), self.handle)
         return outputs
@@ -131,10 +138,27 @@ class Task:
         a trailing :meth:`join` to retire the in-flight event. Pass ``retire=True`` for a terminal
         handoff when no trailing ``join`` will follow.
         """
+        self._require_open()
         _validate_stream_handle(target_stream_handle, allow_symint=True)
         _check_disjoint(dependency, (), outputs, check_storage=not torch.compiler.is_compiling())
         _wait_on(dependency, list(outputs), self.handle, target_stream_handle, bool(retire))
         return outputs
+
+    def close(self) -> None:
+        """Deregister this task so its closure no longer pins device tensors in module globals.
+
+        Fails closed if a previous launch has not been joined or retired yet.
+        Standalone callers that retire a launch via cross-stream ``wait_on(..., retire=True)``
+        without a trailing ``join`` must synchronize the device before calling ``close``.
+        """
+        if self.handle in _EVENTS:
+            raise RuntimeError(
+                f"cannot close side-stream task {self.handle} ({self.purpose}) while a launch is still in flight; "
+                "join or retire the task before closing"
+            )
+        _TASKS.pop(self.handle, None)
+        self.run = None
+        self._closed = True
 
 
 def register(run, purpose, device, *, low_priority: bool = False, high_priority: bool = False):
@@ -224,7 +248,10 @@ def _check_disjoint(anchor, inputs, outputs, *, check_storage: bool = True):
 
 def _record(kind, handle):
     if TRACE is not None:
-        TRACE.append((kind, handle, _TASKS[handle].purpose))
+        task = _TASKS.get(handle)
+        if task is None:
+            raise RuntimeError(f"side-stream {kind} on closed or unregistered task {handle}")
+        TRACE.append((kind, handle, task.purpose))
 
 
 @torch.library.custom_op("flare::side_stream_launch", mutates_args=("outputs",))
@@ -235,8 +262,10 @@ def _launch(anchor: torch.Tensor, inputs: list[torch.Tensor], outputs: list[torc
         raise RuntimeError(
             f"side-stream launch while a previous launch of task {handle} ({purpose}) is still in flight"
         )
+    task = _TASKS.get(handle)
+    if task is None or task.run is None:
+        raise RuntimeError(f"side-stream launch on closed or unregistered task {handle}")
     device = anchor.device
-    task = _TASKS[handle]
     side = torch.cuda.ExternalStream(stream, device=device)
     side.wait_stream(torch.cuda.current_stream(device))
     _record("launch", handle)
@@ -254,6 +283,8 @@ def _fake_launch(anchor, inputs, outputs, handle, stream):
 
 @torch.library.custom_op("flare::side_stream_join", mutates_args=("outputs",))
 def _join(dependency: torch.Tensor, inputs: list[torch.Tensor], outputs: list[torch.Tensor], handle: int) -> None:
+    if handle not in _TASKS:
+        raise RuntimeError(f"side-stream join on closed or unregistered task {handle}")
     event = _EVENTS.get(handle)
     if event is None:
         raise RuntimeError("side-stream join without a preceding launch of the same task")
@@ -278,6 +309,8 @@ def _wait_on(
     _validate_stream_handle(target_stream, allow_symint=False)
     if not dependency.is_cuda:
         raise ValueError(f"side-stream wait_on requires a CUDA dependency tensor, got {dependency.device}")
+    if handle not in _TASKS:
+        raise RuntimeError(f"side-stream wait_on on closed or unregistered task {handle}")
     event = _EVENTS.get(handle)
     if event is None:
         raise RuntimeError("side-stream wait_on without a preceding launch of the same task")

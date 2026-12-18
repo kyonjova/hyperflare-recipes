@@ -390,8 +390,8 @@ def validate_arm(memory, arm):
 
 
 def metric_delta(before, after):
-    counters = {key: after[key] - value for key, value in before.items()
-                if "_total" in key and key in after}
+    counters = {key: value - before.get(key, 0) for key, value in after.items()
+                if "_total" in key}
     if any(value < 0 for value in counters.values()) or any(key not in after for key in before):
         raise ValueError("native counters reset or disappeared during group")
     return counters

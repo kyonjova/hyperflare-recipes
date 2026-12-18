@@ -116,6 +116,20 @@ class SpeculativePreparation:
         self.verification_residual = self.raw_backup = self.gdn_records = self.candidates = None
         self.sampling_workspace = None
 
+    def __copy__(self):
+        clone = object.__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        return clone
+
+    def __getstate__(self):
+        # Forward tracing never reads catalog registries; omit them so compiler
+        # serialization does not pull every sibling graph into each forward payload.
+        state = dict(self.__dict__)
+        state["owners"] = []
+        state["decoders"] = []
+        state["mtp_modules"] = []
+        return state
+
 
 class PreparedPrefillAbsorption:
     """Absorb exactly P-1 target-derived pairs before publishing a P-token prefix."""

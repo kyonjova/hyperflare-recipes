@@ -315,3 +315,8 @@ class SpeculativePreparation(DFlash2Preparation):
     def release_examples(self):
         super().release_examples()
         self.records = None
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        state["decoders"] = []
+        return state

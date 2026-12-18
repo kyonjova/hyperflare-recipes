@@ -276,3 +276,24 @@ def test_metrics_request_asks_for_text_and_parses_integer_and_float_gauges(
         and type(metrics["flare_free_kv_pages"]) is int
     )
     assert metrics["flare_first_response_median_seconds"] == 0.0123
+
+
+def test_metric_delta_includes_newly_emitted_labeled_counters():
+    from qualify.server import metric_delta
+
+    before = {
+        "flare_requests_completed_total": 2,
+        "flare_active_requests": 0,
+    }
+    after = {
+        "flare_requests_completed_total": 6,
+        "flare_active_requests": 0,
+        'flare_speculative_rounds_total{batch="4",width="4"}': 125,
+        'flare_speculative_gpu_nanoseconds_total{batch="4",width="4"}': 6_500_000_000,
+    }
+    delta = metric_delta(before, after)
+    assert delta == {
+        "flare_requests_completed_total": 4,
+        'flare_speculative_rounds_total{batch="4",width="4"}': 125,
+        'flare_speculative_gpu_nanoseconds_total{batch="4",width="4"}': 6_500_000_000,
+    }

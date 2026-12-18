@@ -114,10 +114,122 @@ def _retain_prepared_workspace(prepared):
     )
 
 
-def prepare_experts_weights(*, plan, weights, **kwargs):
+W4A8_WEIGHT_PACK_STANDARD = "standard"
+W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT = "canonical_presplit"
+VALID_W4A8_WEIGHT_PACKS: tuple[str, ...] = (
+    W4A8_WEIGHT_PACK_STANDARD,
+    W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+)
+
+
+def normalize_w4a8_weight_pack(weight_pack: str | None) -> str:
+    """Validate and normalize a b12x W4A8 weight pack name (defaulting to ``'standard'``)."""
+    if weight_pack is None:
+        return W4A8_WEIGHT_PACK_STANDARD
+    if not isinstance(weight_pack, str):
+        raise TypeError(f"weight_pack must be a str, got {type(weight_pack).__name__}")
+    normalized = weight_pack.strip().lower()
+    if normalized not in VALID_W4A8_WEIGHT_PACKS:
+        raise ValueError(
+            f"unsupported W4A8 weight_pack {weight_pack!r}; expected one of {VALID_W4A8_WEIGHT_PACKS}"
+        )
+    return normalized
+
+
+def expert_w4a8_weight_pack(experts) -> str | None:
+    """Return the normalized W4A8 weight pack on a prepared experts object or its ``_impl``."""
+    raw = getattr(experts, "w4a8_weight_pack", None)
+    if raw is None:
+        impl = getattr(experts, "_impl", None)
+        if impl is None:
+            impl = experts
+        raw = getattr(impl, "w4a8_weight_pack", None)
+        if raw is None:
+            rep = getattr(impl, "representation", None)
+            rep_val = None if rep is None else getattr(rep, "value", None)
+            raw = getattr(rep_val, "weight_pack", None)
+    return None if raw is None else normalize_w4a8_weight_pack(raw)
+
+
+def _accepts_explicit_kwarg(fn, name: str) -> bool:
+    import inspect
+
+    if fn is None:
+        return False
+    try:
+        param = inspect.signature(fn).parameters.get(name)
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _has_w4a8_canonical_presplit_constant() -> bool:
+    """Return True when the active b12x package defines ``W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT``."""
+    from importlib import import_module
+
+    for module_name in (
+        "b12x.moe._shared.kernels.w4a8",
+        "b12x.moe.fused_moe",
+        "b12x.moe.persistent",
+    ):
+        try:
+            module = import_module(module_name)
+        except ImportError:
+            continue
+        if hasattr(module, "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT"):
+            return True
+    return False
+
+
+def supports_w4a8_canonical_presplit() -> bool:
+    """Return True when active b12x fused_moe supports ``w4a8_weight_pack='canonical_presplit'``."""
+    if not _has_w4a8_canonical_presplit_constant():
+        return False
+    try:
+        from b12x.moe.fused_moe import api as fused_api, planning as fused_planning
+    except ImportError:
+        return False
+    # Check the canonical helpers rather than fused_moe.prepare_weights(**kwargs).
+    return _accepts_explicit_kwarg(
+        getattr(fused_api, "_canonical_prepare_weights", None), "w4a8_weight_pack"
+    ) and _accepts_explicit_kwarg(
+        getattr(fused_planning, "prepare_weights", None), "w4a8_weight_pack"
+    )
+
+
+def _plan_uses_w4a8_qmma(plan) -> bool:
+    inner = getattr(plan, "_impl", plan)
+    transforms = getattr(inner, "transforms", None)
+    if transforms is None:
+        return False
+    try:
+        return any(getattr(t, "value", t) == "w4a8_qmma" for t in transforms)
+    except TypeError:
+        return False
+
+
+def prepare_experts_weights(*, plan, weights, w4a8_weight_pack: str | None = None, **kwargs):
     """Prepare b12x MoE weights and route any retained CUDA launch workspaces into retained storage."""
     from b12x.moe import fused_moe as moe
 
+    if w4a8_weight_pack is None:
+        resolved_pack = (
+            W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
+            if (_plan_uses_w4a8_qmma(plan) and supports_w4a8_canonical_presplit())
+            else W4A8_WEIGHT_PACK_STANDARD
+        )
+    else:
+        resolved_pack = normalize_w4a8_weight_pack(w4a8_weight_pack)
+    if resolved_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT:
+        if not supports_w4a8_canonical_presplit():
+            raise ValueError(
+                "W4A8 weight_pack='canonical_presplit' requires FlashInfer/b12x with "
+                "W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT and prepare_weights(..., w4a8_weight_pack=...) support"
+            )
+        kwargs["w4a8_weight_pack"] = resolved_pack
     return _retain_prepared_workspace(moe.prepare_weights(plan=plan, weights=weights, **kwargs))
 
 
@@ -542,6 +654,16 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
     if flipped:
         first_name, second_name = second_name, first_name
 
+    qmma_weight_pack = (
+        (expert_w4a8_weight_pack(prepared) or W4A8_WEIGHT_PACK_STANDARD)
+        if 'w4a8_qmma' in transforms
+        else None
+    )
+    qmma_piece_encoding = (
+        'w4a8_qmma_n256_k128_v1'
+        if qmma_weight_pack in (None, W4A8_WEIGHT_PACK_STANDARD)
+        else f'w4a8_qmma_{qmma_weight_pack}_n256_k128_v1'
+    )
     if 'w4a16_packed' in transforms:
         layout = 'w4a16_mma_packed'
     elif 'w4a8_qmma' in transforms:
@@ -556,9 +678,13 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
         rotation = local if str(w13_layout).lower() in ('w13', 'up_gate') else 0
         w13_parameters['row_rotation'] = rotation
         s13_parameters['row_rotation'] = rotation
-    elif not ungated and 'w4a8_qmma' in transforms:
-        rotation = local if str(w13_layout).lower() in ('w31', 'gate_up') else 0
-        w13_parameters['row_rotation'] = rotation
+    elif 'w4a8_qmma' in transforms:
+        if not ungated:
+            rotation = local if str(w13_layout).lower() in ('w31', 'gate_up') else 0
+            w13_parameters['row_rotation'] = rotation
+        if qmma_weight_pack != W4A8_WEIGHT_PACK_STANDARD:
+            w13_parameters['weight_pack'] = qmma_weight_pack
+            w2_parameters['weight_pack'] = qmma_weight_pack
 
     w13_native = (w13_ok and w13_stable
                   and tuple(w13.shape) == (count, w1_rows, half)
@@ -613,7 +739,7 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
                     k_tiles = hidden_size // 128
                     n_tiles = local // 256
                     qmma_half = ((1 - offset) if gate_first else offset) * n_tiles
-                    entry['piece_encoding'] = 'w4a8_qmma_n256_k128_v1'
+                    entry['piece_encoding'] = qmma_piece_encoding
                     entry['pieces'] = (dict(
                         source_offset=(first // 256) * k_tiles * 16384,
                         destination_offset=index * w13.stride(0) * 4 + (
@@ -657,7 +783,7 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
                 full_ktiles = _source_shape(source)[1] * 2 // 128
                 n_tiles = hidden_size // 256
                 k_tiles = local // 128
-                entry['piece_encoding'] = 'w4a8_qmma_n256_k128_v1'
+                entry['piece_encoding'] = qmma_piece_encoding
                 entry['pieces'] = (dict(
                     source_offset=(first // 128) * 16384,
                     destination_offset=index * w2.stride(0) * 4,
@@ -1846,7 +1972,8 @@ class DirectWeightLoader:
                          weight_name="weight", activation="silu", w13_layout="w13", shared_columns=None,
                          global_scale_name="weight_scale_2", global_scale_kind="multiplier",
                          input_scale_name=None, activation_outer_scale="expert",
-                         swiglu_alpha=None, swiglu_beta=None, a4_prefill=None, a16_max_tokens=0):
+                         swiglu_alpha=None, swiglu_beta=None, a4_prefill=None, a16_max_tokens=0,
+                         weight_pack: str | None = None):
         """Prepare NVFP4 or MXFP4 experts, optionally compressing their block scales.
 
         The first two projection names fill the first and second w13 halves in that
@@ -1868,8 +1995,11 @@ class DirectWeightLoader:
         from ignition.preparation.tensor_metadata import record_numeric_tensor
 
         self._require_open()
+        resolved_weight_pack = None if weight_pack is None else normalize_w4a8_weight_pack(weight_pack)
         prefixes = tuple(prefixes)
         sm103 = is_sm103(self.device)
+        if sm103 and resolved_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT:
+            raise ValueError("SM103 FP4 experts do not support W4A8 canonical_presplit weight packing")
         if type(a16_max_tokens) is not int or a16_max_tokens < 0:
             raise ValueError("a16_max_tokens must be a nonnegative integer")
         if a16_max_tokens and sm103:
@@ -2103,7 +2233,10 @@ class DirectWeightLoader:
             w13=w13, w2=w2,
             w13_block_scales=w13_block_scales, w2_block_scales=w2_block_scales, **gains)
         del s13, s2, blocks
-        prepared = prepare_experts_weights(plan=plan, weights=packed, scale_scratch=scale_scratch, allocate=persistent_empty)
+        pack_kwargs = {} if resolved_weight_pack is None else {"w4a8_weight_pack": resolved_weight_pack}
+        prepared = prepare_experts_weights(
+            plan=plan, weights=packed, scale_scratch=scale_scratch, allocate=persistent_empty, **pack_kwargs,
+        )
         source_metadata = _snapshot_fp4_sources(self._sources, tuple(
             f'{prefix}.{projection}.{name}'
             for prefix in prefixes for projection in projection_names
@@ -2171,7 +2304,7 @@ class DirectWeightLoader:
         self, prefixes, *, hidden_size, intermediate_size, scale_scratch,
         intermediate_range=None, swiglu_limit=None, scale_compression=None,
         projection_names=("up_proj", "gate_proj", "down_proj"), scale_name="weight_scale",
-        shared_columns=None,
+        shared_columns=None, weight_pack: str | None = None,
     ):
         """Load MXFP4 storage, optionally compressing native scales losslessly.
 
@@ -2184,6 +2317,8 @@ class DirectWeightLoader:
         import torch
 
         self._require_open()
+        resolved_weight_pack = None if weight_pack is None else normalize_w4a8_weight_pack(weight_pack)
+        pack_kwargs = {} if resolved_weight_pack is None else {"weight_pack": resolved_weight_pack}
         if scale_compression not in (None, "csf"):
             raise ValueError("MXFP4 expert scale compression must be None or 'csf'")
         prefixes = tuple(prefixes)
@@ -2204,7 +2339,8 @@ class DirectWeightLoader:
                         scale_name=scale_name)
         if not any(encoded) and scale_compression is None:
             return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
-                                         projection_names=projection_names, shared_columns=shared_columns)
+                                         projection_names=projection_names, shared_columns=shared_columns,
+                                         **pack_kwargs)
         if any(encoded) and not all(encoded):
             raise ValueError("each routed expert group must use one complete MXFP4 scale encoding")
         first, last = _aligned_range(intermediate_range, intermediate_size, 32)
@@ -2219,16 +2355,17 @@ class DirectWeightLoader:
         if not any(encoded):
             return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
                 projection_names=projection_names, scale_compression=scale_compression,
-                scale_scratch=scale_scratch[key], shared_columns=shared_columns)
+                scale_scratch=scale_scratch[key], shared_columns=shared_columns, **pack_kwargs)
         up, gate, down = projection_names
         return self.load_mxfp4_csf_experts(prefixes, **geometry,
-            scale_scratch=scale_scratch[key], projection_names=(gate, up, down))
+            scale_scratch=scale_scratch[key], projection_names=(gate, up, down), **pack_kwargs)
 
     def load_mxfp4_csf_experts(
         self, prefixes, *, hidden_size, intermediate_size, scale_scratch=None,
         intermediate_range=None, swiglu_limit=None,
         projection_names=("gate_proj", "up_proj", "down_proj"), scale_name="weight_scale",
         weight_name="weight", activation="silu", activation_mode="a8",
+        weight_pack: str | None = None,
     ):
         """Load MXFP4-CSF experts, keeping scales compressed or expanding once at load.
 
@@ -2241,8 +2378,13 @@ class DirectWeightLoader:
         """
         import torch
         from b12x.moe import fused_moe as moe
+        from .sm103 import is_sm103
 
         self._require_open()
+        resolved_weight_pack = None if weight_pack is None else normalize_w4a8_weight_pack(weight_pack)
+        if is_sm103(self.device) and resolved_weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT:
+            raise ValueError("SM103 MXFP4-CSF experts do not support W4A8 canonical_presplit weight packing")
+        pack_kwargs = {} if resolved_weight_pack is None else {"w4a8_weight_pack": resolved_weight_pack}
         prefixes = tuple(prefixes)
         if not prefixes or hidden_size <= 0 or hidden_size % 128:
             raise ValueError("MXFP4-CSF experts require nonempty prefixes and 128-aligned hidden width")
@@ -2318,11 +2460,12 @@ class DirectWeightLoader:
                 w13_global_scales=ones13, w2_global_scales=ones2,
             )
             del expanded
-            prepared = prepare_experts_weights(plan=plan, weights=packed, allocate=persistent_empty)
+            prepared = prepare_experts_weights(plan=plan, weights=packed, allocate=persistent_empty, **pack_kwargs)
         else:
             prepared = prepare_experts_weights(plan=plan, weights=moe.Mxfp4CsfWeights(
                 w13=w13, w2=w2, w13_scales=scales13, w2_scales=scales2,
-                w13_scale_scratch=scale_scratch[0], w2_scale_scratch=scale_scratch[1]), allocate=persistent_empty)
+                w13_scale_scratch=scale_scratch[0], w2_scale_scratch=scale_scratch[1]),
+                allocate=persistent_empty, **pack_kwargs)
         # Checkpoint source scales are CSF planes rather than bare `{scale_name}` tensors, so
         # scale-owner provenance is skipped even when expanded to native E8M0 at load time.
         _record_fp4_expert_owner_provenance(

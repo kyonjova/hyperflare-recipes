@@ -14,6 +14,7 @@ from b12x.preparation.types import require_prepared
 from hyperflare_recipes.components import mhc_sm103, sm103
 from hyperflare_recipes.fixtures.resources import candidate_inputs
 from ignition.preparation.scratch import planned_scratch, prime_owners
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 
 POST_PRE_INPLACE_MIN_TOKENS = 128
@@ -734,3 +735,217 @@ class PreparedMHCHead:
         inverse = torch.rsqrt(residual.float().flatten(1).square().mean(-1, keepdim=True) + self.rms_eps)
         mixing = (mixes * inverse * self.weights["scale"] + self.weights["base"]).sigmoid() + self.hc_eps
         return (residual.float() * mixing[:, :, None]).sum(1).to(residual.dtype)
+
+
+def supports_combine_norm_mxfp8(
+    device=None,
+    *,
+    num_tokens: int | None = None,
+    hidden_size: int | None = None,
+    scale_layout: str = "swizzled_128x4",
+    norm_precision: str = "fp32",
+) -> bool:
+    """True when b12x exposes SM120 single-launch 4-stream mHC combine + RMSNorm + MXFP8."""
+    if not getattr(mhc, "SUPPORTS_FUSED_MHC_COMBINE_NORM_MXFP8", False):
+        return False
+    if device is not None:
+        dev = torch.device(device)
+        if dev.type == "cuda" and sm103.is_sm103(dev):
+            return False
+        if dev.type == "cuda" and not mhc.is_supported(dev):
+            return False
+    if hidden_size is not None:
+        return bool(
+            mhc.fused_mhc_combine_norm_mxfp8_supported(
+                num_tokens=1 if num_tokens is None else int(num_tokens),
+                hidden_size=int(hidden_size),
+                norm_precision=norm_precision,
+                scale_layout=scale_layout,
+            )
+        )
+    return True
+
+
+class PreparedMHCCombineNormMXFP8:
+    """Single-launch SM120 4-stream mHC collapse + RMSNorm + block-32 MXFP8 quantization.
+
+    Replaces separate ``mhc.run_collapse``, RMSNorm, and ``mxfp8.quantize_rows``
+    launches with ``b12x.norm.mhc.plan_combine_norm_mxfp8`` (PDL-enabled),
+    writing canonical ``swizzled_128x4`` or ``linear`` MXFP8 outputs directly
+    consumable by ``QuantizedProjection`` / ``mxfp8_mm_bases``.
+    """
+
+    def __init__(
+        self,
+        state: torch.Tensor,
+        norm_weight: torch.Tensor,
+        *,
+        session,
+        name: str,
+        pre_mix: torch.Tensor | None = None,
+        eps: float = 1e-6,
+        weight_offset: float = 0.0,
+        norm_precision: str = "fp32",
+        scale_layout: str = "swizzled_128x4",
+        round_combined: bool = True,
+        eps_outside_sqrt: bool = False,
+        emit_norm_bf16: bool = False,
+        emit_combined_bf16: bool = False,
+        min_amax: float = 0.0,
+        use_pdl: bool = True,
+    ) -> None:
+        if state.ndim != 3 or state.shape[1] != 4 or state.dtype != torch.bfloat16:
+            raise ValueError("mHC combine+norm+MXFP8 requires BF16 [tokens, 4, hidden] state")
+        tokens, _, hidden = (int(dim) for dim in state.shape)
+        record_numeric_tensor(norm_weight)
+        self.tokens = tokens
+        self.hidden = hidden
+        self.norm_weight = norm_weight
+        self.eps = float(eps)
+        self.weight_offset = float(weight_offset)
+        self.scale_layout = str(scale_layout)
+        self.emit_norm_bf16 = bool(emit_norm_bf16)
+        self.emit_combined_bf16 = bool(emit_combined_bf16)
+        self.has_pre_mix = pre_mix is not None
+        device = state.device
+
+        if self.scale_layout == "swizzled_128x4":
+            self.fp8_shape, self.scale_shape = mxfp8_dense_shapes(tokens, hidden)
+        elif self.scale_layout == "linear":
+            self.fp8_shape = (tokens, hidden)
+            self.scale_shape = (tokens, hidden // 32)
+        else:
+            raise ValueError(f"unsupported MXFP8 scale_layout: {self.scale_layout!r}")
+
+        self._bound_state = state
+        self._bound_pre_mix = pre_mix
+        self._is_functional = False
+        self._bound_outputs = None
+
+        self.plan = mhc.plan_combine_norm_mxfp8(
+            mhc.FusedMhcCombineNormMxfp8Caps(
+                device=device,
+                max_tokens=tokens,
+                hidden_size=hidden,
+                has_pre_mix=self.has_pre_mix,
+                pre_mix_dtype=pre_mix.dtype if pre_mix is not None else torch.float32,
+                weight_dtype=norm_weight.dtype,
+                norm_precision=norm_precision,
+                scale_layout=self.scale_layout,
+                round_combined=bool(round_combined),
+                eps_outside_sqrt=bool(eps_outside_sqrt),
+                emit_norm_bf16=self.emit_norm_bf16,
+                emit_combined_bf16=self.emit_combined_bf16,
+                min_amax=float(min_amax),
+                use_pdl=bool(use_pdl),
+            )
+        )
+
+        def _prepare_call(st):
+            fp8_prime, scale_prime, norm_prime, comb_prime = self._allocate_outputs(device)
+            return PreparedCall(
+                run=lambda: st.run(
+                    state,
+                    norm_weight,
+                    fp8_prime,
+                    scale_prime,
+                    pre_mix=pre_mix,
+                    norm_out=norm_prime,
+                    combined_out=comb_prime,
+                    eps=self.eps,
+                    weight_offset=self.weight_offset,
+                ),
+                priming_owners=(
+                    fp8_prime,
+                    scale_prime,
+                    *((norm_prime,) if norm_prime is not None else ()),
+                    *((comb_prime,) if comb_prime is not None else ()),
+                ),
+            )
+
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=_prepare_call,
+                ),
+            ),
+        )
+
+        def _finalize_preparation() -> None:
+            if not self._is_functional and self._bound_outputs is None:
+                self._bound_outputs = self._allocate_outputs(device)
+
+        register_finalizer(session, _finalize_preparation)
+
+    def _allocate_outputs(
+        self, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        fp8_out = torch.empty(self.fp8_shape, dtype=torch.float8_e4m3fn, device=device)
+        scale_out = torch.empty(self.scale_shape, dtype=torch.uint8, device=device)
+        norm_out = (
+            torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
+            if self.emit_norm_bf16
+            else None
+        )
+        comb_out = (
+            torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
+            if self.emit_combined_bf16
+            else None
+        )
+        return fp8_out, scale_out, norm_out, comb_out
+
+    def functional(self):
+        """Release declaration buffers and allocate invocation-local outputs per call."""
+        self._is_functional = True
+        self._bound_state = None
+        self._bound_pre_mix = None
+        self._bound_outputs = None
+        return self
+
+    def __call__(
+        self,
+        state: torch.Tensor | None = None,
+        *,
+        pre_mix: torch.Tensor | None = None,
+        fp8_out: torch.Tensor | None = None,
+        scale_out: torch.Tensor | None = None,
+        norm_out: torch.Tensor | None = None,
+        combined_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        if not self._is_functional:
+            if self._bound_outputs is None:
+                self._bound_outputs = self._allocate_outputs(self._bound_state.device)
+            state = self._bound_state if state is None else state
+            pre_mix = self._bound_pre_mix if pre_mix is None else pre_mix
+            b_fp8, b_scale, b_norm, b_comb = self._bound_outputs
+            fp8_out = b_fp8 if fp8_out is None else fp8_out
+            scale_out = b_scale if scale_out is None else scale_out
+            norm_out = b_norm if norm_out is None else norm_out
+            combined_out = b_comb if combined_out is None else combined_out
+        else:
+            if state is None:
+                raise ValueError("functional PreparedMHCCombineNormMXFP8 requires state")
+            device = state.device
+            if fp8_out is None:
+                fp8_out = torch.empty(self.fp8_shape, dtype=torch.float8_e4m3fn, device=device)
+            if scale_out is None:
+                scale_out = torch.empty(self.scale_shape, dtype=torch.uint8, device=device)
+            if self.emit_norm_bf16 and norm_out is None:
+                norm_out = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
+            if self.emit_combined_bf16 and combined_out is None:
+                combined_out = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
+        mhc.run_combine_norm_mxfp8(
+            plan=self.plan,
+            state=state,
+            norm_weight=self.norm_weight,
+            fp8_out=fp8_out,
+            scale_out=scale_out,
+            pre_mix=pre_mix,
+            norm_out=norm_out,
+            combined_out=combined_out,
+            eps=self.eps,
+            weight_offset=self.weight_offset,
+        )
+        return fp8_out, scale_out, norm_out, combined_out

@@ -2610,3 +2610,147 @@ def test_tp3_main_projection_and_vocabulary_padded_partition():
         assert start < vocab and world * local_vocab >= vocab
         valid_rows = min(local_vocab, vocab - start)
         assert valid_rows == (43136 if rank < 2 else 43008)
+
+
+@pytest.mark.parametrize("world", [2, 3, 4])
+def test_prepared_layer_roce_row_shard_passes_two_tuple_to_prepared_engram(monkeypatch, world):
+    """PreparedLayer with row_shard_roce=True must pass a 2-tuple (rank, shard_tokens) to PreparedEngram."""
+    from hyperflare_recipes.components import collectives as recipe_collectives
+
+    monkeypatch.setattr(recipe_collectives, "_roce", lambda rt: isinstance(rt, _FakeRoceRuntime))
+    monkeypatch.setattr(
+        recipe_collectives,
+        "row_shard_surfaces",
+        lambda rt: isinstance(rt, _FakeRoceRuntime)
+        and hasattr(rt, "should_reduce_scatter")
+        and hasattr(rt, "should_gather_shards"),
+    )
+    monkeypatch.setattr(ds_engram, "row_shard_surfaces", recipe_collectives.row_shard_surfaces)
+
+    class _StopAfterEngram(Exception):
+        pass
+
+    class FakeLookup:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    class FakeGatherShards:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    class FakeChunkedAllReduce:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    class FakeQuantizedProjection:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def functional(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(ds_engram, "PreparedEngramLookup", FakeLookup)
+    monkeypatch.setattr(ds_engram, "PreparedGatherShards", FakeGatherShards)
+    monkeypatch.setattr(ds_engram, "PreparedChunkedAllReduce", FakeChunkedAllReduce)
+    monkeypatch.setattr(ds_engram, "QuantizedProjection", FakeQuantizedProjection)
+    monkeypatch.setattr(
+        ds_engram.hyperconnection,
+        "plan",
+        lambda caps, *, invocation: SimpleNamespace(request=lambda **kwargs: SimpleNamespace(**kwargs)),
+    )
+    monkeypatch.setattr(ds_engram, "declare", lambda session, reqs: None)
+
+    captured_engram = {}
+    orig_prepared_engram = decoder.PreparedEngram
+
+    def spy_engram(*args, **kwargs):
+        inst = orig_prepared_engram(*args, **kwargs)
+        captured_engram["instance"] = inst
+        captured_engram["row_shard"] = kwargs.get("row_shard")
+        raise _StopAfterEngram()
+
+    monkeypatch.setattr(decoder, "PreparedEngram", spy_engram)
+
+    tokens = 768
+    shard_tokens = tokens // world
+    pool = SimpleNamespace(
+        config=SimpleNamespace(
+            text={
+                "rms_norm_eps": 1e-6,
+                "hc_eps": 1e-6,
+                "hc_sinkhorn_iters": 4,
+                "scoring_func": "sigmoid",
+                "norm_topk_prob": True,
+                "routed_scaling_factor": 1.0,
+                "swiglu_limit": 10.0,
+                "compress_ratios": [0, 0],
+            }
+        )
+    )
+    scratch = SimpleNamespace(
+        attention=SimpleNamespace(output=torch.zeros((tokens, 5120), dtype=torch.bfloat16)),
+        residual=torch.zeros((tokens, 4, 5120), dtype=torch.bfloat16),
+        engram_residual=torch.zeros((tokens, 4, 5120), dtype=torch.bfloat16),
+        engram=ds_engram.EngramScratch.allocate(tokens, "cpu", world=world),
+    )
+    engram_weights = {
+        "projection_full": "proj_full_w",
+        "projection": "proj_sharded_w",
+        "weight": torch.ones(5120, dtype=torch.bfloat16),
+    }
+    weights = SimpleNamespace(
+        engram=engram_weights,
+        attention={},
+        residual={},
+        experts=SimpleNamespace(vision_correction=None),
+    )
+    meta = Metadata.allocate(tokens, 1, 10, "cpu")
+    roce_rt = _FakeRoceRuntime(world_size=world, pipe_bytes=80 << 20)
+
+    local_cols = 6144 // world
+    for rank in range(world):
+        captured_engram.clear()
+        tables = SimpleNamespace(
+            columns=torch.arange(0, local_cols, dtype=torch.int64),
+            shard=TensorParallelShard(rank, world),
+            inputs={1: SimpleNamespace(hashes=torch.zeros((tokens, 24), dtype=torch.int64))},
+            token_map=(0, 1),
+            geometry=object(),
+            readiness_runtime=None,
+        )
+        with pytest.raises(_StopAfterEngram):
+            decoder.PreparedLayer(
+                1,
+                weights,
+                tables,
+                scratch,
+                meta,
+                pool,
+                None,
+                shard=TensorParallelShard(rank, world),
+                mode="prefill",
+                runtime=roce_rt,
+                coordinator=None,
+                session=SimpleNamespace(record=lambda *a, **kw: None),
+                name="layer1",
+                workspace=SimpleNamespace(overlap=False),
+                carry=False,
+                defer_post=False,
+                row_shard_roce=True,
+            )
+        inst = captured_engram["instance"]
+        assert captured_engram["row_shard"] == (rank, shard_tokens)
+        assert inst.row_shard is True
+        assert inst.half_tokens == 0
+        assert inst.shard_rows == shard_tokens
+        expected_idx = torch.arange(rank * shard_tokens, (rank + 1) * shard_tokens, dtype=torch.int64)
+        assert torch.equal(inst.row_shard_indices, expected_idx)
