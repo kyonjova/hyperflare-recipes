@@ -54,3 +54,11 @@ def test_mixed_native_and_encoded_experts_are_rejected():
                       if not name.startswith("experts.1.down_proj.")}
     with pytest.raises(ValueError, match="one complete MXFP4 scale encoding"):
         load(owner)
+
+
+def test_explicit_scale_encoding_must_match_source_planes():
+    owner = loader("csf32")
+    scale_prefix = f"{PREFIXES[0]}.up_proj.weight_scale"
+    with pytest.raises(ValueError, match="source scales are 'csf_32x2_v1'"):
+        owner._queue_csf_sources([scale_prefix], rows=128, columns=8, quantization="nvfp4",
+                                 encoding="csf")

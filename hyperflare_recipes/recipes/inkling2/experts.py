@@ -43,6 +43,7 @@ def load_experts(loader, layer_index, *, shard, a16_max_tokens=64, scale_compres
     if type(layer_index) is not int or not 0 <= layer_index < 48:
         raise ValueError("Inkling2 expert layer index must be in [0, 48)")
     prefixes = tuple(f"model.language_model.layers.{layer_index}.mlp.experts.{expert}" for expert in range(384))
+    weight_scale_encoding = getattr(loader, "expert_scale_encoding", None)
     return loader.load_fp4_experts(
         prefixes, hidden_size=4608, intermediate_size=2304,
         intermediate_range=shard.partition(2304, alignment=64),
@@ -50,6 +51,7 @@ def load_experts(loader, layer_index, *, shard, a16_max_tokens=64, scale_compres
         a16_max_tokens=a16_max_tokens,
         scale_compression=scale_compression,
         scale_scratch=scale_scratch,
+        weight_scale_encoding=weight_scale_encoding,
         scale_vectors=_expert_scale_vectors(loader._sources, prefixes),
         input_scale_name="input_scale",
     )

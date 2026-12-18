@@ -21,6 +21,14 @@
     depth-2 vs default 7-draft throughput for both `inkling2` and
     `inkling2_mini` via matched `ignition export` + `flare run` A-B-A.
 
+[ ] Qualify an `inkling2` TP4 export from
+    `local-inference-lab/Inkling-2-Small-NVFP4-CSF` on four DGX Sparks:
+    export with `--roce-chain`, load the pre-encoded `csf_32x2_v1` scales with
+    and without `--expert-scale-compression csf`, and compare native serving
+    against the same core over a switched fabric, `--roce-ring` hardware
+    hairpin, and `--roce-ring --roce-proxy`. Close when each transport loads
+    and serves with matched outputs and measured latency.
+
 [ ] Qualify Inkling 2 numerical agreement at long contexts and on fully
     populated large vision graphs. Canonical vision comparisons cover at most
     256 live patches.

@@ -64,6 +64,58 @@ def test_mxfp4_csf_loader_preserves_packed_partitions_and_activation(
 
 
 @pytest.mark.parametrize("compression", [None, "csf"])
+def test_preencoded_nvfp4_csf_scales_expand_into_native_owner(monkeypatch, compression):
+    import torch
+    from b12x import quantization
+    from b12x.moe import fused_moe as moe
+
+    loader = DirectWeightLoader(SimpleNamespace(), "cpu")
+    loader._session = SimpleNamespace(flush=lambda: None)
+    prefixes = ("expert0", "expert1")
+    for prefix in prefixes:
+        for projection in ("up_proj", "gate_proj", "down_proj"):
+            loader._sources[f"{prefix}.{projection}.weight"] = torch.zeros((128, 64), dtype=torch.uint8)
+            loader._sources[f"{prefix}.{projection}.weight_scale_2"] = torch.tensor(.25)
+            loader._sources[f"{prefix}.{projection}.input_scale"] = torch.tensor(.5)
+    monkeypatch.setattr(loader, "_copy", lambda destination, source: destination.copy_(source))
+    queued = []
+
+    def queue(names, **selection):
+        queued.append((names, selection))
+        return SimpleNamespace(names=names, selection=selection)
+
+    monkeypatch.setattr(loader, "_queue_csf_sources", queue)
+    monkeypatch.setattr(
+        moe, "plan_weights",
+        lambda **kwargs: SimpleNamespace(
+            prepared_format=SimpleNamespace(packing=SimpleNamespace(value="source_native"))),
+    )
+    monkeypatch.setattr(moe, "prepare_weights", lambda **kwargs: SimpleNamespace(**kwargs))
+    monkeypatch.setattr(quantization, "swizzle_block_scale", lambda value, *, allocate=None: value)
+    monkeypatch.setattr(quantization, "validate_csf_source", lambda source: None)
+    expanded = []
+    monkeypatch.setattr(
+        quantization, "expand_source_scales",
+        lambda source, destination, *, swizzled: expanded.append(
+            (source, tuple(destination.shape), destination.dtype, swizzled)),
+    )
+    result = loader.load_fp4_experts(
+        prefixes, hidden_size=128, intermediate_size=128,
+        format="nvfp4", activation_mode="a4", activation="situ", w13_layout="w13",
+        a16_max_tokens=64, scale_compression=compression,
+        scale_vectors=tuple(torch.full((2,), 1.0) for _ in range(4)),
+        input_scale_name="input_scale", weight_scale_encoding="csf_32x2_v1",
+    )
+    assert tuple(result.weights.w13.shape) == (2, 256, 64)
+    assert tuple(result.weights.w2.shape) == (2, 128, 64)
+    assert [selection["encoding"] for _, selection in queued] == ["csf_32x2_v1"] * 2
+    assert queued[0][1]["join"] == 2 and queued[0][1]["row_range"] == (0, 128)
+    assert queued[1][1]["column_range"] == (0, 8)
+    assert [shape for _, shape, _, _ in expanded] == [(2, 256, 8), (2, 128, 8)]
+    assert all(dtype == torch.float8_e4m3fn and swizzled for _, _, dtype, swizzled in expanded)
+
+
+@pytest.mark.parametrize("compression", [None, "csf"])
 def test_mxfp4_storage_selection_preserves_projection_order_and_shared_scale_lifetime(monkeypatch, compression):
     names = [f"layer{layer}.expert{expert}" for layer in (0, 1) for expert in (0, 1)]
     compressed = {f"{name}.{projection}.scale" for name in names for projection in ("w1", "w3", "w2")}

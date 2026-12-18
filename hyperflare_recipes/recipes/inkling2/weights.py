@@ -227,6 +227,13 @@ class InklingWeightLoader(DirectWeightLoader):
         self.attention_codec = attention_codec
         self.expert_scale_compression = expert_scale_compression
 
+    @property
+    def expert_scale_encoding(self):
+        encoding = self.config.quantization.get("weight_scale_encoding")
+        if encoding not in (None, "csf", "csf_32x2_v1"):
+            raise ValueError(f"Inkling 2 does not support expert weight scale encoding {encoding!r}")
+        return encoding
+
     @cached_property
     def scale_scratch(self):
         if self.expert_scale_compression is None or self.config.text.loop is not None:

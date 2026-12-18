@@ -133,3 +133,52 @@ def test_checkpoint_tp4_experts_share_a4_a16_storage_and_replay():
                       f"cosine={float(cosine):.8f} max_abs={float((actual - expected).abs().max()):.8f}")
                 assert relative < (.035 if mode == "a4" else .015), (mode, factor, float(relative))
                 assert cosine >= .9975, (mode, factor, float(cosine))
+
+
+@torch.no_grad()
+def test_preencoded_csf_checkpoint_experts_match_source_planes():
+    from b12x.moe._shared.kernels.w4a16.host import unswizzle_block_scale
+    from ignition import runtime_patches
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.inkling2.experts import load_experts
+    from hyperflare_recipes.recipes.inkling2.weights import InklingWeightLoader
+    from hyperflare_recipes.reference.qwen38_quant import CheckpointTensors, read_nvfp4_projection
+
+    snapshot = Path(os.getenv("FLARE_INKLING2_CSF_SNAPSHOT",
+                              "/data/checkpoints/Inkling-2-Small-NVFP4-CSF"))
+    if not snapshot.is_dir():
+        pytest.skip("requires FLARE_INKLING2_CSF_SNAPSHOT")
+    runtime_patches.apply()
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    manifest = inspect_indexed_checkpoint(snapshot)
+    shard = TensorParallelShard(0, 4)
+    root = "model.language_model.layers.0.mlp.experts"
+    loader = InklingWeightLoader(manifest, device, shard=shard, vision=False)
+    loader.prefixes = (root + ".",)
+    with loader:
+        assert loader.expert_scale_encoding == "csf_32x2_v1"
+        experts = load_experts(loader, 0, shard=shard, scale_compression=None)
+        assert loader._session.torch_copy_bytes == 0
+    assert experts.plan._impl.quant_modes == {"nvfp4", "w4a16"}
+    selected = (0, 7, 99, 255, 383)
+    with CheckpointTensors(manifest, byte_budget=512 << 20) as reader:
+        for expert in selected:
+            canonical_scales = (
+                unswizzle_block_scale(experts._impl.w1_blockscale[expert].cpu(), 1152, 288),
+                unswizzle_block_scale(experts._impl.w2_blockscale[expert].cpu(), 4608, 36),
+            )
+            for projection in ("up_proj", "gate_proj", "down_proj"):
+                source = read_nvfp4_projection(reader, f"{root}.{expert}.{projection}")
+                if projection == "down_proj":
+                    packed, scales = source.packed[:, :288], source.scales[:, :36]
+                    expected_packed = experts._impl.w2_fp4[expert]
+                    expected_scales = canonical_scales[1]
+                else:
+                    first = 0 if projection == "up_proj" else 576
+                    packed, scales = source.packed[first:first + 576], source.scales[first:first + 576]
+                    expected_packed = experts._impl.w1_fp4[expert, first:first + 576]
+                    expected_scales = canonical_scales[0][first:first + 576]
+                assert torch.equal(packed, expected_packed.cpu())
+                assert torch.equal(scales.float(), expected_scales)

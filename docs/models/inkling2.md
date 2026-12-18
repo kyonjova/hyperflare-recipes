@@ -13,6 +13,11 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   (320.7 GiB stored / device, bundled `mtp.safetensors`, 128-token pages) on
   4× SM120 single-host or 4× SM121 multi-host RoCE (one rank/host; cross-host
   RoCEnante reductions round partial sums to BF16 vs FP32 on single-host).
+  The TP4 loader also reads `local-inference-lab/Inkling-2-Small-NVFP4-CSF`,
+  whose routed-expert block scales use the checkpoint's `csf_32x2_v1` encoding;
+  loading expands those planes into the native swizzled owner layout, and
+  `--expert-scale-compression csf` may re-encode them for compressed runtime
+  storage. The checkpoint declares static calibrated input scales.
   Target NVFP4 experts use A4 prefill and A16 decode/verification; DSpark uses
   MXFP8 FFNs, BF16 attention projections, FP8 E4M3 draft KV caches, and BF16
   recurrent state. Vision uses padded 20-pixel
@@ -51,7 +56,8 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   output, long-context/large-vision numerics, single-host SM120 at concurrency
   32, `--roce-ring`/`--roce-chain`, BF16-vs-FP32 cross-host reduction parity,
   and FP8 E4M3 draft KV qualification on Small TP4/SM121 remain open in
-  [docs/TODO.txt](../TODO.txt).
+  [docs/TODO.txt](../TODO.txt). Native serving of a pre-encoded
+  `Inkling-2-Small-NVFP4-CSF` TP4 export is also not yet qualified on 4× GB10.
 
 ## `inkling2_mini` (`inkling-2-mini`, `tml-d24-varloop-research`)
 

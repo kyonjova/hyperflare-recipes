@@ -403,6 +403,10 @@ class ModelConfig:
                 raise ValueError("Inkling 2 Mini requires hf_quant_config.json parameter_groups")
         elif quantization.get("quant_algo") != "NVFP4":
             raise ValueError("Inkling 2 preparation requires the checkpoint's NVFP4 weights")
+        elif quantization.get("weight_scale_encoding") not in (None, "csf", "csf_32x2_v1"):
+            raise ValueError(
+                f"Inkling 2 preparation does not support expert weight scale encoding "
+                f"{quantization.get('weight_scale_encoding')!r}")
         return cls(text, VisionConfig.from_dict(vision_config),
                    DraftConfig.from_dict(config.get("mtp_config"), text), quantization)
 

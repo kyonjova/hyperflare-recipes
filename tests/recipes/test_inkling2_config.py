@@ -63,6 +63,22 @@ def test_small_rejects_parameter_groups_without_nvfp4(small):
         ModelConfig.from_dict(small)
 
 
+@pytest.mark.parametrize("encoding", [None, "csf", "csf_32x2_v1"])
+def test_small_accepts_compressed_expert_scale_encoding(small, encoding):
+    if encoding is None:
+        small["quantization_config"].pop("weight_scale_encoding", None)
+    else:
+        small["quantization_config"]["weight_scale_encoding"] = encoding
+    model = ModelConfig.from_dict(small)
+    assert model.quantization.get("weight_scale_encoding") == encoding
+
+
+def test_small_rejects_unknown_expert_scale_encoding(small):
+    small["quantization_config"]["weight_scale_encoding"] = "zstd"
+    with pytest.raises(ValueError, match="weight scale encoding"):
+        ModelConfig.from_dict(small)
+
+
 def test_small_does_not_load_mini_precision_sidecar(small, tmp_path):
     del small["quantization_config"]
     (tmp_path / "config.json").write_text(json.dumps(small))

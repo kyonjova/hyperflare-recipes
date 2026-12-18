@@ -30,7 +30,20 @@ def test_expert_loading_declares_shared_a4_a16_owner_and_exact_tp_partition(rank
     assert options["hidden_size"] == 4608 and options["intermediate_size"] == 2304
     assert options["activation_mode"] == "a4" and options["activation"] == "situ"
     assert options["a16_max_tokens"] == 64
+    assert options["weight_scale_encoding"] is None
     assert [vector.tolist() for vector in options["scale_vectors"]] == [[.25] * 384] * 2 + [[2.] * 384] * 2
+
+
+@pytest.mark.parametrize("encoding", [None, "csf", "csf_32x2_v1"])
+def test_expert_loading_forwards_checkpoint_weight_scale_encoding(encoding):
+    prefixes = tuple(f"model.language_model.layers.0.mlp.experts.{expert}" for expert in range(384))
+    loader = SimpleNamespace(
+        _sources=_sources(prefixes),
+        expert_scale_encoding=encoding,
+        load_fp4_experts=lambda names, **options: (names, options),
+    )
+    _, options = load_experts(loader, 0, shard=TensorParallelShard(0, 4))
+    assert options["weight_scale_encoding"] == encoding
 
 
 @pytest.mark.parametrize("invalid", ("gate_weight", "gate_input", "shared_input", "zero", "nan", "dtype", "overflow"))
