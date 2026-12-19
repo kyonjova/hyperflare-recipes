@@ -333,6 +333,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.draft_quantization.draft_head_quantization
 
     @property
+    def gdp_quantization(self) -> str | None:
+        return self.parameters.gdp_quantization.gdp_quantization
+
+    @property
     def mtp(self) -> bool:
         return (
             self.parameters.speculation is not None
@@ -390,6 +394,10 @@ class PreparationConfig(BasePreparationConfig):
             raise TypeError("Mistral 5 PreparationConfig requires Mistral5Parameters")
         if type(self.compile_decoder) is not bool or type(self.stream_overlap) is not bool:
             raise TypeError("compile_decoder and stream_overlap must be booleans")
+        if self.gdp_quantization not in (None, "mxfp8"):
+            raise ValueError(
+                f"gdp_quantization must be None or 'mxfp8', got {self.gdp_quantization!r}"
+            )
         if self.mtp_only and (not self.mtp or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled MTP speculation with positive draft depth")
         if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -398,8 +406,8 @@ class PreparationConfig(BasePreparationConfig):
             )
         if self.draft_head_quantization is not None and not self.mtp:
             raise ValueError("--draft-head-quantization requires enabled MTP speculation with positive draft depth")
-        if self.mtp and max(self.speculative_widths) > 4:
-            raise ValueError("Mistral 5 MTP verification supports at most three draft tokens (width <= 4)")
+        if self.mtp and max(self.speculative_widths) > 8:
+            raise ValueError("Mistral 5 MTP verification supports at most seven draft tokens (width <= 8)")
         if self.speculative_fixed_width is not None and (
             type(self.speculative_fixed_width) is not int
             or self.speculative_fixed_width not in self.speculative_widths
@@ -1779,6 +1787,34 @@ def _decoder_scratch_tensors(scratch: DecoderScratch) -> list[torch.Tensor]:
     return tensors
 
 
+def _preparation_identities(
+    params: dict[str, object],
+    headers: list[str],
+    config: PreparationConfig,
+    world_size: int,
+) -> tuple[str, dict[str, object], str]:
+    """Build tuning identity, compiled-forward namespace, and server config identity."""
+    tuning_payload: dict[str, object] = {
+        "params": params,
+        "headers": headers,
+        "world_size": world_size,
+        "contract": "mistral5.graph-inputs.v1",
+        "vision": not config.language_model_only,
+        "mtp": config.mtp,
+    }
+    forward_namespace: dict[str, object] = {}
+    if config.draft_head_quantization is not None:
+        forward_namespace["draft_head_quantization"] = config.draft_head_quantization
+    if config.gdp_quantization is not None:
+        tuning_payload["gdp_quantization"] = config.gdp_quantization
+        forward_namespace["gdp_quantization"] = config.gdp_quantization
+    tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
+    identity = hashlib.sha256(
+        json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
+    ).hexdigest()
+    return tuning_identity, forward_namespace, identity
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(
@@ -1821,6 +1857,7 @@ def prepare_rank(
             include_mtp=config.mtp,
             prepare_b12x_moe=True,
             draft_head_quantization=config.draft_head_quantization,
+            gdp_quantization=config.gdp_quantization,
             progress=progress,
         )
         if config.language_model_only:
@@ -1978,21 +2015,12 @@ def _prepare_rank_body(
             cleanup=cleanup,
         )
 
-        tuning_payload = {
-            "params": json.loads((snapshot / "params.json").read_text(encoding="utf-8")),
-            "headers": [s.header_sha256 for s in manifest.shards],
-            "world_size": shard.world_size,
-            "contract": "mistral5.graph-inputs.v1",
-            "vision": not config.language_model_only,
-            "mtp": config.mtp,
-        }
-        forward_namespace: dict[str, object] = {}
-        if config.draft_head_quantization is not None:
-            forward_namespace["draft_head_quantization"] = config.draft_head_quantization
-        tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
-        identity = hashlib.sha256(
-            json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
-        ).hexdigest()
+        tuning_identity, forward_namespace, identity = _preparation_identities(
+            json.loads((snapshot / "params.json").read_text(encoding="utf-8")),
+            [s.header_sha256 for s in manifest.shards],
+            config,
+            shard.world_size,
+        )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
             autotune_effort=config.autotune_effort,
