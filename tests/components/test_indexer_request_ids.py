@@ -338,6 +338,25 @@ def test_indexer_benchmark_inputs_initializes_request_ids_in_bounds() -> None:
     assert torch.equal(bench.arguments["request_ids"], expected)
     assert int(bench.arguments["request_ids"].min().item()) == 0
     assert int(bench.arguments["request_ids"].max().item()) == 3
+    # Under default 96 MiB cap, 4 requests x 8 pages = 32 pages allocates fully disjoint per-request pages.
+    assert bench.arguments["index_k_cache"].shape == (32, 64 * 128 + 64 * 4)
+    assert torch.equal(bench.arguments["page_table"][:, 0], torch.tensor([0, 8, 16, 24], dtype=torch.int32))
+    assert int(bench.arguments["page_table"].max().item()) == 31
+
+    # When num_requests * pages exceeds max_cache_bytes, pool_pages stays bounded and rotates per-request offsets.
+    page_bytes = 64 * 128 + 64 * 4
+    bounded = indexer_fixtures.IndexerBenchmarkInputs(base_args, max_cache_bytes=12 * page_bytes)
+    assert bounded.arguments["index_k_cache"].shape[0] == 12
+    assert bounded.arguments["index_k_cache"].untyped_storage().nbytes() <= 12 * page_bytes
+    assert torch.equal(bounded.arguments["page_table"][:, 0], torch.tensor([0, 3, 6, 9], dtype=torch.int32))
+    assert int(bounded.arguments["page_table"].min().item()) == 0
+    assert int(bounded.arguments["page_table"].max().item()) < 12
+
+    # When a single request already exceeds max_cache_bytes (e.g. 1M context), pool_pages clamps to pages and still rotates.
+    clamped = indexer_fixtures.IndexerBenchmarkInputs(base_args, max_cache_bytes=4 * page_bytes)
+    assert clamped.arguments["index_k_cache"].shape[0] == 8
+    assert torch.equal(clamped.arguments["page_table"][:, 0], torch.tensor([0, 2, 4, 6], dtype=torch.int32))
+    assert int(clamped.arguments["page_table"].max().item()) < 8
 
     seen: list[dict] = []
 
@@ -446,6 +465,16 @@ def test_mistral5_prepared_dsa_indexer_selects_grouped_only_for_multiquery_decod
     op_verify(src_verify, metadata=meta_verify_2)
     assert functional_calls[-1]["page_table"] is meta_verify_2.page_table
     assert functional_calls[-1]["request_ids"] is meta_verify_2.request_ids
+
+    # Incompatible metadata overrides on a grouped PreparedDSAIndexer must raise before dispatching.
+    calls_before_reject = len(functional_calls)
+    meta_shared_bad = SparseMQAMetadata.allocate(8, 1, 16, "cpu", shared_page_table=True)
+    with pytest.raises(ValueError, match="unshared page_table"):
+        op_verify(src_verify, metadata=meta_shared_bad)
+    meta_width_bad = SparseMQAMetadata.allocate(8, 2, 32, "cpu", shared_page_table=False)
+    with pytest.raises(ValueError, match="width 16"):
+        op_verify(src_verify, metadata=meta_width_bad)
+    assert len(functional_calls) == calls_before_reject
 
     # 2. Single-query decode (tokens=4 == max_seqs=4): stays on token_page_table (no W=1 regression).
     op_dec, meta_dec, _ = _build(4, 4, mode="decode", shared=False, supported=True, name="decode")
