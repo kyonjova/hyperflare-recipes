@@ -14,10 +14,12 @@ from ignition.preparation.tuning import benchmark_resource
 
 def bind(state, arguments, storage):
     caps = state.layout.caps
+    request_ids = arguments.get("request_ids")
+    extra = {} if request_ids is None else {"request_ids": request_ids}
     return state.bind(scratch=storage, real_page_table=arguments["page_table"],
         cache_seqlens_int32=arguments["cache_lengths"], active_width=arguments["active_width"],
         expected_num_q_heads=caps.num_q_heads, shared_page_table=caps.shared_page_table,
-        output_physical_slots=caps.output_physical_slots)
+        output_physical_slots=caps.output_physical_slots, **extra)
 
 
 def run(state, runtime, arguments):
@@ -49,6 +51,12 @@ class IndexerBenchmarkInputs:
             a["page_table"][0].copy_(table)
         else:
             a["page_table"].copy_(table.expand_as(a["page_table"]))
+        if a.get("request_ids") is not None:
+            num_requests = max(1, int(a["page_table"].shape[0]))
+            rows = int(a["request_ids"].shape[0])
+            a["request_ids"].copy_(
+                (torch.arange(rows, dtype=torch.int32, device=device) * num_requests) // max(rows, 1)
+            )
         if a["active_width"] is not None:
             a["active_width"].fill_(pages * 64)
         counts = sorted({min(pages * 64, 512), pages * 64})
