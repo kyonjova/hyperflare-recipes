@@ -870,7 +870,7 @@ class DeepSeek41TP3Policy:
                 engram_projection_gather=False,
                 engram_full_projection=True,
                 peer_slab=True,
-                compact_oneshot=False,
+                compact_oneshot=True,
                 engram_single_chunk_decode=True,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
@@ -1068,6 +1068,12 @@ class DeepSeek41TP3Policy:
             rs_stage_max = 2 * world * 1024 if sharded else 0
             tmx_ladder = default_trellismx_prefill_ladder(chunk, world_size=world)
             tmx_skip_suffix = default_trellismx_skip_suffix(chunk, world_size=world)
+            tmx_rs_only_dma = bool(
+                use_rs
+                and world in (2, 3)
+                and chunk >= 1024
+                and chunk % (2 * world * 128) == 0
+            )
             memory = MemoryPlacementPolicy(
                 **_trellismx_host_staging_kwargs(
                     use_dspark_markov=use_dspark_markov,
@@ -1084,17 +1090,17 @@ class DeepSeek41TP3Policy:
                 engram_projection_gather=False,
                 engram_full_projection=True,
                 peer_slab=sharded,
-                compact_oneshot=False,
+                compact_oneshot=sharded,
                 engram_single_chunk_decode=True,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
             )
             prefill = PrefillSchedulePolicy(
                 prefill_dma=sharded,
-                rs_only_dma=False,
+                rs_only_dma=tmx_rs_only_dma,
                 half_slot_prefill_ar=sharded,
                 chunked_live_rows_ar=True,
-                non_ar_packed_prefill_max_tokens=2048,
+                non_ar_packed_prefill_max_tokens=1024 if tmx_rs_only_dma else 2048,
                 prefill_graphs=tmx_ladder,
                 prefill_skip_suffix=tmx_skip_suffix,
                 weight_prepack=use_tp2_zra,

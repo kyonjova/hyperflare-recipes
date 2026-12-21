@@ -3570,6 +3570,11 @@ class PreparedLayer:
             )
             if (self.row_shard_dma or self.row_shard_roce) and self.engram.row_shard is None:
                 raise ValueError("row-sharded prefill requires full-projection Engram all-gather")
+        self._engram_inplace_kw = (
+            {"inplace": True}
+            if (self.mode == "prefill" and getattr(self.engram, "supports_inplace_mix", False))
+            else {}
+        )
         source = s.engram_residual if self.engram is not None else s.residual
         options = dict(
             rms_eps=text["rms_norm_eps"],
@@ -6285,12 +6290,17 @@ class PreparedLayer:
         if steering is not None and token_scale is None:
             raise ValueError("steering-enabled decoder layer requires per-token scale")
         if self.engram is not None:
+            eng_ip_kw = getattr(self, "_engram_inplace_kw", {})
             if engram_gathered is not None:
-                incoming = (self.engram.mix(incoming[0], self.engram.project_gathered(engram_gathered), metadata),)
+                incoming = (
+                    self.engram.mix(
+                        incoming[0], self.engram.project_gathered(engram_gathered), metadata, **eng_ip_kw
+                    ),
+                )
             elif engram_projected is not None:
-                incoming = (self.engram.mix(incoming[0], engram_projected, metadata),)
+                incoming = (self.engram.mix(incoming[0], engram_projected, metadata, **eng_ip_kw),)
             else:
-                incoming = (self.engram(incoming[0], metadata),)
+                incoming = (self.engram(incoming[0], metadata, **eng_ip_kw),)
         attn_mix = torch.empty_like(pre_mix)
         residual, post, comb, norm_sh = self.attention_hc(*incoming, pre_mix=pre_mix, pre_out=attn_mix)
         if self.row_shard_attn:
@@ -6837,6 +6847,7 @@ class PreparedLayer:
             if async_csf_enabled and pending_csf_a is None:
                 pending_csf_a = self.experts.start_async_csf_w1(anchor_tensor)
 
+        eng_ip_kw = getattr(self, "_engram_inplace_kw", {})
         if self.engram is not None:
             if incoming_post is not None and self.pipelined_attn_hc:
                 if len(incoming) == 8:
@@ -7078,12 +7089,13 @@ class PreparedLayer:
                                         metadata,
                                         0,
                                         fallback_post=incoming_post,
+                                        **eng_ip_kw,
                                     )
                                     prev_mlp_a = prev_res_a = prev_post_a = prev_comb_a = None
                                     deferred_post_a = False
                                 else:
                                     out_a = _ensure_out_a()
-                                    src_a = self.engram.mix_half(out_a, proj_a, metadata, 0)
+                                    src_a = self.engram.mix_half(out_a, proj_a, metadata, 0, **eng_ip_kw)
                                 proj_a = None
                                 out_a = None
                                 out_b = out_b_holder[0]
@@ -7108,12 +7120,13 @@ class PreparedLayer:
                                             metadata,
                                             1,
                                             fallback_post=incoming_post,
+                                            **eng_ip_kw,
                                         )
                                     else:
                                         out_b = incoming_post(mlp_b_loc, prev_res_b, prev_post_b, prev_comb_b)
-                                        src_b = self.engram.mix_half(out_b, proj_b, metadata, 1)
+                                        src_b = self.engram.mix_half(out_b, proj_b, metadata, 1, **eng_ip_kw)
                                 else:
-                                    src_b = self.engram.mix_half(out_b, proj_b, metadata, 1)
+                                    src_b = self.engram.mix_half(out_b, proj_b, metadata, 1, **eng_ip_kw)
                                 proj_b = None
                                 out_b = None
                                 incoming = (src_a, src_b)
@@ -7149,15 +7162,16 @@ class PreparedLayer:
                                         metadata,
                                         0,
                                         fallback_post=incoming_post,
+                                        **eng_ip_kw,
                                     )
                                     prev_mlp_a = prev_res_a = prev_post_a = prev_comb_a = None
                                     deferred_post_a = False
                                 else:
                                     out_a = _ensure_out_a()
-                                    src_a = self.engram.mix_half(out_a, proj_a, metadata, 0)
+                                    src_a = self.engram.mix_half(out_a, proj_a, metadata, 0, **eng_ip_kw)
                                 proj_a = None
                                 out_a = None
-                                src_b = self.engram.mix_half(out_b, proj_b, metadata, 1)
+                                src_b = self.engram.mix_half(out_b, proj_b, metadata, 1, **eng_ip_kw)
                                 proj_b = None
                                 out_b = None
                                 incoming = (src_a, src_b)
@@ -7169,12 +7183,12 @@ class PreparedLayer:
                             if getattr(self.engram, "has_stream_block_projection", False):
                                 proj_a = self.engram.stream_project_half(ga)
                                 ga = None
-                                src_a = self.engram.mix_half(out_a, proj_a, metadata, 0)
+                                src_a = self.engram.mix_half(out_a, proj_a, metadata, 0, **eng_ip_kw)
                                 proj_a = None
                                 out_a = None
                                 proj_b = self.engram.stream_project_half(gb)
                                 gb = None
-                                src_b = self.engram.mix_half(out_b, proj_b, metadata, 1)
+                                src_b = self.engram.mix_half(out_b, proj_b, metadata, 1, **eng_ip_kw)
                                 proj_b = None
                                 out_b = None
                                 incoming = (src_a, src_b)
@@ -7182,13 +7196,13 @@ class PreparedLayer:
                                 rank_bufs = self.engram.gather_projection_rank_blocks()
                                 proj_a = self.engram.project_gathered_half(ga, rank_bufs=rank_bufs)
                                 ga = None
-                                src_a = self.engram.mix_half(out_a, proj_a, metadata, 0)
+                                src_a = self.engram.mix_half(out_a, proj_a, metadata, 0, **eng_ip_kw)
                                 proj_a = None
                                 out_a = None
                                 proj_b = self.engram.project_gathered_half(gb, rank_bufs=rank_bufs)
                                 gb = None
                                 rank_bufs = None
-                                src_b = self.engram.mix_half(out_b, proj_b, metadata, 1)
+                                src_b = self.engram.mix_half(out_b, proj_b, metadata, 1, **eng_ip_kw)
                                 proj_b = None
                                 out_b = None
                                 incoming = (src_a, src_b)
@@ -7207,7 +7221,7 @@ class PreparedLayer:
                     out_a = _ensure_out_a()
                     mlp_b = _finish_engram_mlp_b(p_mlp_b, out_a)
                     out_b = incoming_post(mlp_b, prev_res_b, prev_post_b, prev_comb_b)
-                    mixed = self.engram(torch.cat((out_a, out_b), dim=0), metadata)
+                    mixed = self.engram(torch.cat((out_a, out_b), dim=0), metadata, **eng_ip_kw)
                     incoming = (mixed[:s_tok], mixed[s_tok:])
             else:
                 if len(incoming) == 2 and incoming[1] is None and deferred_src_b is not None:
@@ -7218,11 +7232,12 @@ class PreparedLayer:
                         res_cat,
                         self.engram.project_gathered(engram_gathered, proj_weight_chunks=engram_proj_weight_chunks),
                         metadata,
+                        **eng_ip_kw,
                     )
                 elif engram_projected is not None:
-                    mixed = self.engram.mix(res_cat, engram_projected, metadata)
+                    mixed = self.engram.mix(res_cat, engram_projected, metadata, **eng_ip_kw)
                 else:
-                    mixed = self.engram(res_cat, metadata)
+                    mixed = self.engram(res_cat, metadata, **eng_ip_kw)
                 incoming = (mixed[:s_tok], mixed[s_tok:])
 
         pre_mix_a, pre_mix_b = pre_mix
@@ -7348,7 +7363,7 @@ class PreparedLayer:
             else:
                 proj = self.engram.project_gathered_half(engram_gathered_b, **proj_kw)
                 engram_gathered_b = None
-            return self.engram.mix_half(out_half, proj, metadata, half_idx)
+            return self.engram.mix_half(out_half, proj, metadata, half_idx, **eng_ip_kw)
 
         _attn_hc_emit = bool(getattr(self, "attn_hc_emit_mxfp8", False))
         _attn_hc_enc = []
@@ -10263,14 +10278,20 @@ class PreparedLayer:
             _launch_engram_side(incoming[0])
         if self.engram is not None:
             blk0_kw = {"prefetched_blk0": engram_prefetched_blk0} if engram_prefetched_blk0 is not None else {}
+            eng_ip_kw = getattr(self, "_engram_inplace_kw", {})
             if engram_gathered is not None:
                 incoming = (
-                    self.engram.mix(incoming[0], self.engram.project_gathered(engram_gathered, **blk0_kw), metadata),
+                    self.engram.mix(
+                        incoming[0],
+                        self.engram.project_gathered(engram_gathered, **blk0_kw),
+                        metadata,
+                        **eng_ip_kw,
+                    ),
                 )
             elif engram_projected is not None:
-                incoming = (self.engram.mix(incoming[0], engram_projected, metadata),)
+                incoming = (self.engram.mix(incoming[0], engram_projected, metadata, **eng_ip_kw),)
             else:
-                incoming = (self.engram(incoming[0], metadata, **blk0_kw),)
+                incoming = (self.engram(incoming[0], metadata, **eng_ip_kw, **blk0_kw),)
         steering = getattr(self, "steering", None)
         if token_scale is None:
             token_scale = getattr(metadata, "steering_scale", None)

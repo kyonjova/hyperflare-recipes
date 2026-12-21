@@ -118,16 +118,24 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     embeddings (`HostRowGather`), host-staged vision/Markov/Engram staging, and
     per-layer staged compilation so all 384 routed experts fit resident without
     offload.
-  - *SM120 TP4 high-concurrency (text serving qualified at TP4; higher concurrency and packed-prefill / vocabulary-parallel combinations tracked in [docs/TODO.txt](../TODO.txt)):*
-    supports up to C=64 with packed prefill and vocabulary-parallel sampling.
+  - *SM120 TP4 high-concurrency (text serving qualified at TP4; higher concurrency, compact oneshot collective sizing, and packed-prefill / vocabulary-parallel combinations tracked in [docs/TODO.txt](../TODO.txt)):*
+    supports up to C=64 with packed prefill and vocabulary-parallel sampling,
+    uses compact SM oneshot `AllReduce` peer buffers (`compact_oneshot=True`
+    while keeping `rs_only_dma=False` for 4-rank ring reduce-scatter safety),
+    per-half resident Engram projection (`engram.projection_half`), and
+    in-place prefill Engram residual mixing.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
     2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
     atoms across offloaded and resident deployments, apply the same host-staging
     placement (`embed_host`, `vision_host`, `vision_arena_host`,
     `markov_embed_host`, `engram_staging_host`, `admission_histogram_host`)
     across TP1/TP2/TP3 resident and offload profiles, thin redundant prefill and
-    terminal-prefill graph capacities, and omit unused `wo_a.values_tiled`
-    copies (`tiled=False`) on TP2 resident CuTe-megakernel layers.
+    terminal-prefill graph capacities, omit unused `wo_a.values_tiled`
+    copies (`tiled=False`) on TP2 resident CuTe-megakernel layers, use compact
+    SM oneshot peer buffers (`compact_oneshot=True`) with reduce-scatter-only
+    DMA (`rs_only_dma=True`, `non_ar_packed_prefill_max_tokens=1024`) on TP2
+    and TP3 resident profiles, and apply per-half resident Engram projection
+    (`engram.projection_half`) and in-place prefill Engram residual mixing.
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient

@@ -1125,8 +1125,23 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
             and not config.prompt_logprobs
             and world > 1
         )
-        compact_oneshot = bool(policy is not None and policy.memory.compact_oneshot)
-        if rs_only_prefill and compact_oneshot:
+        has_dma_prefill = any(
+            _prefill_uses_dma(cap, world, stream_overlap=config.stream_overlap)
+            for cap in (
+                *config.prefill_capacities,
+                *(packed for _, _, packed in getattr(config, "packed_prefill_shapes", ())),
+            )
+        )
+        compact_oneshot = bool(
+            policy is not None
+            and policy.memory.compact_oneshot
+            and config.row_shard_prefill
+            and config.stream_overlap
+            and not config.prompt_logprobs
+            and world > 1
+            and (rs_only_prefill or has_dma_prefill)
+        )
+        if compact_oneshot:
             small_prefill_floor = 128 if any(cap < 512 for cap in config.prefill_capacities) else 0
             collective_tokens = max(
                 config.decode_tokens,
@@ -1138,13 +1153,6 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
         if policy is not None and policy.memory.engram_single_chunk_decode:
             collective_tokens = max(collective_tokens, ENGRAM_SINGLE_CHUNK_DECODE_TOKENS)
         collective = create_all_reduce_runtime(group, device, max_tokens=collective_tokens, hidden_size=5120, ipc=ipc)
-        has_dma_prefill = any(
-            _prefill_uses_dma(cap, world, stream_overlap=config.stream_overlap)
-            for cap in (
-                *config.prefill_capacities,
-                *(packed for _, _, packed in getattr(config, "packed_prefill_shapes", ())),
-            )
-        )
         if has_dma_prefill:
             row_align = world // math.gcd(world, 5120 // 8)
             row_pad = row_align if row_align > 1 else 0
