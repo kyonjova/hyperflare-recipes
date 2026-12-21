@@ -869,6 +869,7 @@ def test_vocabulary_sampling_sm120_ptx_compilation_and_div_rn(monkeypatch):
         (w4_dp, None, None, None, None, False, None),
         (w4_dp, None, None, w4_ttm, w4_dtm, False, tp4_runtime),
         (w4_dp, w4_tns, w4_dns, None, None, False, tp4_runtime),
+        (w4_dp, w4_tns, None, None, w4_dtm, False, None),
         (None, None, None, None, None, True, None),
         (None, w4_tns, None, None, None, True, None),
     ):
@@ -881,6 +882,24 @@ def test_vocabulary_sampling_sm120_ptx_compilation_and_div_rn(monkeypatch):
             point_mass_proposal=pm,
         )
         v.prepare()
+
+    # Compile Stage-2 verification for each validated correction_block on a full >=1024 shard.
+    large_local = 1024
+    large_state = _fake_request_state(batch, large_local)
+    large_tp = torch.zeros((batch, 3, large_local), dtype=torch.float32)
+    large_dp = torch.zeros((batch, 2, large_local), dtype=torch.float32)
+    large_d = torch.zeros((batch, 2), dtype=torch.int64)
+    large_dv = torch.ones((batch, 2), dtype=torch.bool)
+    large_tv = torch.ones((batch, 3), dtype=torch.bool)
+    for cb in vs.ALLOWED_VERIFY_CORRECTION_BLOCKS:
+        v_cb = vs.PreparedVocabularyBlockVerification(
+            large_dp, large_d, large_tp, large_state, slots, gens, live,
+            start=0, runtime=None, session=None, coordinator=None, name=f"ptx.v.cb{cb}",
+            rng=rng, draft_valid=large_dv, target_valid=large_tv,
+            correction_block=cb,
+        )
+        assert v_cb._stage2_block == cb
+        v_cb.prepare()
 
     expected_div_rn_kernels = {
         "_score_tiles",
@@ -968,6 +987,9 @@ def _run_interpreter_checks():
         _check_width_one_none_draft_verification(vs, SpeculativeRngState)
         _check_run_step_bound_defaults_and_functional_fail_closed(vs, DRAFT_RNG_DOMAIN)
         _check_sun_clamped_prefix_ratio_and_bad_pq(vs, SpeculativeRngState)
+        _check_staged_pending_oob_fail_closed(vs, DRAFT_RNG_DOMAIN)
+        _check_batched_markov_explicit_grammar_delivery(vs, DRAFT_RNG_DOMAIN)
+        _check_mixed_verification_functional_run_and_residual_layout(vs, SpeculativeRngState)
     finally:
         vs.prepare_triton = orig_prepare
 
@@ -1666,6 +1688,357 @@ def _check_sun_clamped_prefix_ratio_and_bad_pq(vs, SpeculativeRngState):
     assert int(out.accepted_drafts[1].item()) == 0
     assert int(out.proposed_count[1].item()) == 0
     assert float(verify.scratch["residual_summary"][1, 3 * plane].item()) != 0.0
+
+
+def test_correction_block_grammar_delivery_tc_dtype_and_mixed_verify_run_contracts(monkeypatch):
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+    from hyperflare_recipes.components.markov_sampling import RowScaledFP8MarkovWeight
+    from hyperflare_recipes.components.speculation import SpeculativeRngState
+
+    monkeypatch.setattr(vs, "prepare_triton", _stub_prepare_triton)
+    monkeypatch.setattr(vs, "_launch_op", lambda kernel_op, args: None)
+    monkeypatch.setattr(vs, "_call_exchange", lambda ex, pkt, output=None, gate=None: output)
+
+    assert vs.DEFAULT_VERIFY_CORRECTION_BLOCK == 1024
+
+    batch, width, rank = 4, 3, 64
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    rng = SpeculativeRngState.allocate("cpu", capacity=max(batch, 4))
+
+    # 1. correction_block must be honored on large shards and capped to pow2(local, 64) on small shards.
+    for local, cb, expected in (
+        (2048, 256, 256),
+        (2048, 512, 512),
+        (2048, 1024, 1024),
+        (300, 256, 256),
+        (300, 1024, 512),
+        (32, 1024, 64),
+    ):
+        st = _fake_request_state(batch, local)
+        v = vs.PreparedVocabularyBlockVerification(
+            torch.zeros((batch, width - 1, local), dtype=torch.float32),
+            torch.zeros((batch, width - 1), dtype=torch.int64),
+            torch.zeros((batch, width, local), dtype=torch.float32),
+            st, slots, gens, live,
+            start=0, runtime=None, session=None, coordinator=None, name=f"cb.{local}.{cb}",
+            rng=rng,
+            draft_valid=torch.ones((batch, width - 1), dtype=torch.bool),
+            target_valid=torch.ones((batch, width), dtype=torch.bool),
+            correction_block=cb,
+        )
+        assert v._stage2_block == expected
+        assert v._corr_blocks == (local + expected - 1) // expected
+
+    # 2. Explicit grammar_delivery on batched Markov proposal disables batched/TC Markov bypass.
+    vocab = 64
+    state = _fake_request_state(batch, vocab)
+    fake_gd = SimpleNamespace(
+        mask_words=(vocab + 31) // 32,
+        max_packed_rows=batch * width,
+        row_mask_index=torch.full((batch * width,), -1, dtype=torch.int32),
+        masks=torch.zeros((4, (vocab + 31) // 32), dtype=torch.int32),
+        ready=SimpleNamespace(cuda_event=0),
+        timings=None,
+        readiness_interval=None,
+    )
+    logits = torch.zeros((batch, width - 1, vocab), dtype=torch.bfloat16)
+    probs = torch.empty((batch, width - 1, vocab), dtype=torch.float32)
+    valid = torch.empty((batch, width - 1), dtype=torch.bool)
+    tokens = torch.zeros((batch, width - 1), dtype=torch.int64)
+    pending = torch.zeros((batch,), dtype=torch.int64)
+    seeds = torch.zeros((batch,), dtype=torch.int64)
+    offsets = torch.zeros((batch,), dtype=torch.int64)
+    emb_bf16 = torch.zeros((vocab, rank), dtype=torch.bfloat16)
+    head_bf16 = torch.zeros((vocab, rank), dtype=torch.bfloat16)
+    head_fp8 = RowScaledFP8MarkovWeight(
+        values=torch.zeros((vocab, rank), dtype=torch.float8_e4m3fn),
+        scale=torch.ones((vocab,), dtype=torch.float32),
+    )
+
+    op_gd = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, tokens,
+        start=0, runtime=None, session=None, coordinator=None, name="markov.gd",
+        embedding=emb_bf16, head=head_bf16, pending=pending, seeds=seeds, offsets=offsets,
+        tokens=tokens, grammar_delivery=fake_gd,
+    )
+    assert op_gd.grammar_delivery is fake_gd
+    assert not op_gd.use_batched_markov
+    assert not op_gd.use_tiled_markov
+    assert not op_gd._use_tc_markov
+    op_gd.prepare()
+    assert op_gd.steps[0][0].kernel is vs._score_tiles
+    assert op_gd.steps[0][0].options["HAS_ASYNC_GRAMMAR"] is True
+
+    # 3. _use_tc_markov enables BF16/FP8 Markov weights and refuses FP32 weights to avoid silent downcast.
+    op_bf16 = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, tokens,
+        start=0, runtime=None, session=None, coordinator=None, name="markov.bf16",
+        embedding=emb_bf16, head=head_bf16, pending=pending, seeds=seeds, offsets=offsets,
+        tokens=tokens,
+    )
+    assert op_bf16._use_tc_markov is True
+    op_fp8 = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, tokens,
+        start=0, runtime=None, session=None, coordinator=None, name="markov.fp8",
+        embedding=emb_bf16, head=head_fp8, pending=pending, seeds=seeds, offsets=offsets,
+        tokens=tokens,
+    )
+    assert op_fp8._use_tc_markov is True
+    op_fp32_emb = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, tokens,
+        start=0, runtime=None, session=None, coordinator=None, name="markov.fp32emb",
+        embedding=emb_bf16.float(), head=head_bf16, pending=pending, seeds=seeds, offsets=offsets,
+        tokens=tokens,
+    )
+    assert op_fp32_emb._use_tc_markov is False
+    op_fp32_head = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, tokens,
+        start=0, runtime=None, session=None, coordinator=None, name="markov.fp32head",
+        embedding=emb_bf16, head=head_bf16.float(), pending=pending, seeds=seeds, offsets=offsets,
+        tokens=tokens,
+    )
+    assert op_fp32_head._use_tc_markov is False
+
+    # 4. PreparedVocabularyBlockVerification.run() accepts mixed deferred/eager & precomputed/scanned contracts.
+    dp = torch.zeros((batch, width - 1, vocab), dtype=torch.float32)
+    tp = torch.zeros((batch, width, vocab), dtype=torch.float32)
+    dr = torch.zeros((batch, width - 1), dtype=torch.int64)
+    dv = torch.ones((batch, width - 1), dtype=torch.bool)
+    tv = torch.ones((batch, width), dtype=torch.bool)
+    tns = torch.zeros((batch, width, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    dns = torch.zeros((batch, width - 1, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    ttm = torch.zeros((batch, width, 1), dtype=torch.float32)
+    dtm = torch.zeros((batch, width - 1, 1), dtype=torch.float32)
+
+    mixed_cases = (
+        ("tdef.deager", tns, None, None, None),
+        ("tdef.dpre", tns, None, None, dtm),
+        ("teager.ddef", None, dns, None, None),
+        ("tpre.ddef", None, dns, ttm, None),
+        ("tpre.dscan", None, None, ttm, None),
+        ("tscan.dpre", None, None, None, dtm),
+    )
+    for label, c_tns, c_dns, c_ttm, c_dtm in mixed_cases:
+        v_mix = vs.PreparedVocabularyBlockVerification(
+            dp, dr, tp, state, slots, gens, live,
+            start=0, runtime=None, session=None, coordinator=None, name=f"verify.mix.{label}",
+            rng=rng, draft_valid=dv, target_valid=tv,
+            target_norm_stats=c_tns, draft_norm_stats=c_dns,
+            target_tile_masses=c_ttm, draft_tile_masses=c_dtm,
+        )
+        v_mix.prepare()
+        v_mix.functional()
+        # Exact prepared signature succeeds.
+        v_mix.run(
+            dp, dr, tp, dv, tv,
+            target_norm_stats=c_tns, draft_norm_stats=c_dns,
+            target_tile_masses=c_ttm, draft_tile_masses=c_dtm,
+        )
+        # Flipping draft_norm_stats fails closed.
+        with pytest.raises(ValueError, match="draft_norm_stats"):
+            v_mix.run(
+                dp, dr, tp, dv, tv,
+                target_norm_stats=c_tns, draft_norm_stats=(None if c_dns is not None else dns),
+                target_tile_masses=c_ttm, draft_tile_masses=c_dtm,
+            )
+        # Flipping target_tile_masses fails closed.
+        with pytest.raises(ValueError, match="target_tile_masses"):
+            v_mix.run(
+                dp, dr, tp, dv, tv,
+                target_norm_stats=c_tns, draft_norm_stats=c_dns,
+                target_tile_masses=(None if c_ttm is not None else ttm), draft_tile_masses=c_dtm,
+            )
+        # Flipping draft_tile_masses fails closed.
+        with pytest.raises(ValueError, match="draft_tile_masses"):
+            v_mix.run(
+                dp, dr, tp, dv, tv,
+                target_norm_stats=c_tns, draft_norm_stats=c_dns,
+                target_tile_masses=c_ttm, draft_tile_masses=(None if c_dtm is not None else dtm),
+            )
+
+    # point_mass_proposal prepared with draft_tile_masses/draft_norm_stats accepts both None and the prepared arg.
+    v_pm_tm = vs.PreparedVocabularyBlockVerification(
+        dp, dr, tp, state, slots, gens, live,
+        start=0, runtime=None, session=None, coordinator=None, name="verify.pm.tm",
+        rng=rng, draft_valid=dv, target_valid=tv,
+        target_tile_masses=ttm, draft_tile_masses=dtm, point_mass_proposal=True,
+    )
+    v_pm_tm.prepare()
+    v_pm_tm.functional()
+    v_pm_tm.run(dp, dr, tp, dv, tv, target_tile_masses=ttm, draft_tile_masses=dtm)
+    v_pm_tm.run(None, dr, tp, dv, tv, target_tile_masses=ttm, draft_tile_masses=None)
+    with pytest.raises(ValueError, match="draft_norm_stats"):
+        v_pm_tm.run(None, dr, tp, dv, tv, target_tile_masses=ttm, draft_norm_stats=dns)
+
+
+def _check_staged_pending_oob_fail_closed(vs, draft_domain):
+    vocab, rank, width = 64, 16, 2
+    gen = torch.Generator().manual_seed(701)
+    emb = (torch.randn((vocab, rank), generator=gen) * 0.25).bfloat16()
+    head = (torch.randn((vocab, rank), generator=gen) * 0.25).bfloat16()
+
+    # Check single-row (_score_tiles), batched non-TC (opt=0), and batched TC (opt=3) with stage_rows=True.
+    for batch, opt, pending_vals, expected_valid0 in (
+        (1, 0, [-1], [False]),
+        (1, 0, [vocab], [False]),
+        (1, 0, [5], [True]),
+        (3, 0, [5, -1, vocab], [True, False, False]),
+        (3, 3, [5, -1, vocab], [True, False, False]),
+    ):
+        state = _fake_request_state(batch, vocab)
+        state.parameters[:batch, 0] = 0.0
+        slots = torch.arange(batch, dtype=torch.int32)
+        gens = torch.full((batch,), 7, dtype=torch.int64)
+        live = torch.tensor([batch], dtype=torch.int32)
+        logits = torch.randn((batch, width, vocab), generator=gen).bfloat16()
+        pending = torch.tensor(pending_vals, dtype=torch.int64)
+        seeds = state.seed[:batch] ^ draft_domain
+        offsets = torch.zeros((batch,), dtype=torch.int64)
+        limits = torch.full((batch,), width + 1, dtype=torch.int32)
+
+        for staged in (False, True):
+            probs = torch.empty((batch, width, vocab), dtype=torch.float32)
+            valid = torch.empty((batch, width), dtype=torch.bool)
+            tokens = torch.zeros((batch, width), dtype=torch.int64)
+            ns = torch.empty((batch, width, vs.NORM_STATS_WORDS), dtype=torch.float32)
+            op = vs.PreparedVocabularySoftmax(
+                logits, probs, valid, state, slots, gens, live, tokens,
+                start=0, runtime=None, session=None, coordinator=None,
+                name=f"oob.b{batch}.o{opt}.s{int(staged)}",
+                embedding=emb, head=head, pending=pending, seeds=seeds, offsets=offsets,
+                tokens=tokens, norm_stats=ns, token_limits=limits,
+                stage_rows=staged, markov_batched_opt=opt,
+            )
+            op.prepare()
+            op()
+            assert valid[:, 0].tolist() == expected_valid0, (
+                f"mismatch for batch={batch}, opt={opt}, staged={staged}: {valid[:, 0].tolist()} vs {expected_valid0}"
+            )
+
+
+def _check_batched_markov_explicit_grammar_delivery(vs, draft_domain):
+    batch, width, vocab, rank = 3, 2, 64, 16
+    state = _fake_request_state(batch, vocab)
+    state.parameters[:batch, 0] = 0.0
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    emb = torch.zeros((vocab, rank), dtype=torch.bfloat16)
+    head = torch.zeros((vocab, rank), dtype=torch.bfloat16)
+    # Token 0 has the largest logit, but async grammar only allows token (10 + row) on step 0.
+    logits = torch.zeros((batch, width, vocab), dtype=torch.bfloat16)
+    logits[:, :, 0] = 20.0
+    for r in range(batch):
+        logits[r, 0, 10 + r] = 5.0
+        logits[r, 1, 20 + r] = 5.0
+
+    mask_words = (vocab + 31) // 32
+    masks = torch.zeros((batch * width, mask_words), dtype=torch.int32)
+    row_mask_index = torch.arange(batch * width, dtype=torch.int32)
+    for r in range(batch):
+        t0 = 10 + r
+        t1 = 20 + r
+        masks[r * width + 0, t0 // 32] = 1 << (t0 % 32)
+        masks[r * width + 1, t1 // 32] = 1 << (t1 % 32)
+
+    fake_gd = SimpleNamespace(
+        mask_words=mask_words,
+        max_packed_rows=batch * width,
+        row_mask_index=row_mask_index,
+        masks=masks,
+        ready=SimpleNamespace(cuda_event=0),
+        timings=None,
+        readiness_interval=None,
+    )
+    probs = torch.empty((batch, width, vocab), dtype=torch.float32)
+    valid = torch.empty((batch, width), dtype=torch.bool)
+    tokens = torch.zeros((batch, width), dtype=torch.int64)
+    pending = torch.zeros((batch,), dtype=torch.int64)
+    seeds = state.seed[:batch] ^ draft_domain
+    offsets = torch.zeros((batch,), dtype=torch.int64)
+
+    op = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, tokens,
+        start=0, runtime=None, session=None, coordinator=None, name="markov.gd.interp",
+        embedding=emb, head=head, pending=pending, seeds=seeds, offsets=offsets,
+        tokens=tokens, grammar_delivery=fake_gd,
+    )
+    assert not op._use_tc_markov and not op.use_batched_markov
+    op.prepare()
+    op()
+    assert valid.all()
+    for r in range(batch):
+        assert int(tokens[r, 0].item()) == 10 + r
+        assert int(tokens[r, 1].item()) == 20 + r
+
+
+def _check_mixed_verification_functional_run_and_residual_layout(vs, SpeculativeRngState):
+    batch, width, vocab = 4, 3, 64
+    state = _fake_request_state(batch, vocab)
+    state.parameters[:batch, 0] = 1.0
+    rng = SpeculativeRngState.allocate("cpu", capacity=max(batch, 4))
+    rng.generation[:batch].fill_(7)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+
+    # Mixed contract: target deferred (log-scores + norm_stats) + draft eager probabilities.
+    target_scores = torch.full((batch, width, vocab), -float("inf"), dtype=torch.float32)
+    target_ns = torch.zeros((batch, width, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    draft_probs = torch.zeros((batch, width - 1, vocab), dtype=torch.float32)
+    drafts = torch.full((batch, width - 1), 2, dtype=torch.int64)
+
+    p0 = torch.tensor([0.5, 0.5], dtype=torch.float32)
+    q0 = torch.tensor([0.5, 0.5], dtype=torch.float32)
+    p1 = torch.tensor([0.8, 0.2], dtype=torch.float32)
+    q1 = torch.tensor([0.2, 0.8], dtype=torch.float32)
+    for r in range(batch):
+        # pos 0: token 2 has p=0.5, q=0.5 -> rho_1 = 1.0.
+        target_scores[r, 0, 2] = float(torch.log(p0[0]))
+        target_scores[r, 0, 3] = float(torch.log(p0[1]))
+        target_ns[r, 0] = torch.tensor([0.0, 1.0, 1.0, -1.0])
+        draft_probs[r, 0, 2] = float(q0[0])
+        draft_probs[r, 0, 3] = float(q0[1])
+        # pos 1: token 2 has p=0.8, q=0.2 -> residual sum m_1 = max(1.0 * 0.8 - 0.2, 0) = 0.6.
+        target_scores[r, 1, 2] = float(torch.log(p1[0]))
+        target_scores[r, 1, 3] = float(torch.log(p1[1]))
+        target_ns[r, 1] = torch.tensor([0.0, 1.0, 1.0, -1.0])
+        draft_probs[r, 1, 2] = float(q1[0])
+        draft_probs[r, 1, 3] = float(q1[1])
+        # pos 2: one-hot target at token 4.
+        target_scores[r, 2, 4] = 0.0
+        target_ns[r, 2] = torch.tensor([0.0, 1.0, 1.0, -1.0])
+
+    draft_valid = torch.ones((batch, width - 1), dtype=torch.bool)
+    target_valid = torch.ones((batch, width), dtype=torch.bool)
+
+    verify = vs.PreparedVocabularyBlockVerification(
+        draft_probs, drafts, target_scores, state, slots, gens, live,
+        start=0, runtime=None, session=None, coordinator=None, name="mix.res.layout",
+        rng=rng, draft_valid=draft_valid, target_valid=target_valid,
+        target_norm_stats=target_ns,
+    )
+    verify.prepare()
+    # Single-channel layout: (batch, world * summary_words) with m_res[row, pos] at residual[row, pos].
+    assert verify.scratch["residual"].shape == (batch, verify.summary_words)
+    out_bound = verify()
+    assert out_bound.valid.all()
+    for r in range(batch):
+        flat = verify.scratch["residual"].view(-1)
+        m1 = float(flat[r * 32 + 1].item())
+        assert abs(m1 - 0.6) < 1e-4, f"row {r}: expected residual[row * 32 + 1] == 0.6, got {m1}"
+
+    # Functional replay with the exact same mixed target-deferred + draft-eager contract succeeds.
+    verify.functional()
+    out_func = verify.run(
+        draft_probs, drafts, target_scores, draft_valid, target_valid,
+        target_norm_stats=target_ns,
+    )
+    assert out_func.valid.all()
+    assert torch.equal(out_func.token_ids, out_bound.token_ids)
+    assert torch.equal(out_func.accepted_drafts, out_bound.accepted_drafts)
 
 
 def test_triton_kernels_hygiene_and_cuda_compile_coherence():

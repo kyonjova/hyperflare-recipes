@@ -36,7 +36,7 @@ ALLOWED_MARKOV_BATCHED_OPTS = (0, 1, 2, 3)
 DEFAULT_MARKOV_BATCHED_OPT = 3
 DEFAULT_VERIFY_SCORE_BLOCK = 2048
 ALLOWED_VERIFY_SCORE_BLOCKS = (256, 512, 1024, 2048)
-DEFAULT_VERIFY_CORRECTION_BLOCK = 256
+DEFAULT_VERIFY_CORRECTION_BLOCK = 1024
 ALLOWED_VERIFY_CORRECTION_BLOCKS = (256, 512, 1024)
 
 _TARGET_DOMAIN = tl.constexpr(TARGET_RNG_DOMAIN)
@@ -840,6 +840,9 @@ def _score_tiles(
     prev_bad = tl.full((), 0, tl.int1)
     if MARKOV:
         if STAGED:
+            if (STEP == 0) and (Pending is not None):
+                prev_tok = tl.load(Pending + row).to(tl.int64)
+                prev_bad = (prev_tok < 0) | (prev_tok >= VOCAB)
             emb_row = row.to(tl.int64)
         else:
             if STEP == 0:
@@ -1273,7 +1276,11 @@ def _vocab_score_tiles_markov_tc(
         active = active & (step < lim - 1)
 
     if STAGED:
-        prev_ok = in_b
+        if Pending is not None:
+            prev_raw = tl.load(Pending + rows, mask=in_b & (step == 0), other=0)
+            prev_ok = in_b & ((step != 0) | ((prev_raw >= 0) & (prev_raw < VOCAB)))
+        else:
+            prev_ok = in_b
         prev_safe = tl.where(in_b, rows.to(tl.int64), 0)
         row_ready = active & prev_ok
     else:
@@ -1767,6 +1774,9 @@ def _score_tiles_markov_batched_impl(
                 prev_bad = tl.full((), 0, tl.int1)
                 if MARKOV:
                     if STAGED:
+                        if (STEP == 0) and (Pending is not None):
+                            prev_tok = tl.load(Pending + row).to(tl.int64)
+                            prev_bad = (prev_tok < 0) | (prev_tok >= VOCAB)
                         emb_row = row.to(tl.int64)
                     else:
                         if STEP == 0:
@@ -4301,13 +4311,18 @@ class PreparedVocabularySoftmax:
             and not self.has_raw_lse
             and not self.has_indices
             and not self.apply_filters
+            and self.grammar_delivery is None
         )
         self.use_tiled_markov = bool(can_batch_markov and self.stage_rows and self.batch >= 17)
         self.use_batched_markov = bool(can_batch_markov and not self.use_tiled_markov)
-        # Tensor-Core tl.dot path covers BOTH batched (B=2..16 or stage_rows=False) AND tiled (B>=17, stage_rows=True)
-        # when markov_batched_opt in (1, 2, 3) and rank >= 16!
+        # Tensor-Core tl.dot path covers batched (B=2..16 or stage_rows=False) and tiled (B>=17, stage_rows=True)
+        # BF16/FP8 Markov weights when markov_batched_opt in (1, 2, 3) and rank >= 16; FP32/FP16 fall back to FP32 math.
         self._use_tc_markov = bool(
-            can_batch_markov and self.markov_batched_opt in (1, 2, 3) and self.rank >= 16
+            can_batch_markov
+            and self.markov_batched_opt in (1, 2, 3)
+            and self.rank >= 16
+            and self.embedding.dtype in (torch.bfloat16, torch.float8_e4m3fn)
+            and (self.fp8 or self.head.dtype in (torch.bfloat16, torch.float8_e4m3fn))
         )
         self.batched_finish = bool((self.use_batched_markov or self.use_tiled_markov) and not self.deferred_norm)
 
@@ -5442,8 +5457,14 @@ class PreparedVocabularyBlockVerification:
         self.parameters_cols = int(state.parameters.shape[1])
         self.has_limits = token_limits is not None
         self.deferred_norm = target_norm_stats is not None
-        self._draft_deferred = draft_norm_stats is not None
+        self._has_draft_norm_stats = draft_norm_stats is not None
+        self._draft_deferred = (
+            (self.width > 1)
+            and (not self.point_mass_proposal)
+            and self._has_draft_norm_stats
+        )
         self._target_precomputed = (not self.deferred_norm) and (target_tile_masses is not None)
+        self._has_draft_tile_masses = (not self._has_draft_norm_stats) and (draft_tile_masses is not None)
         self._draft_precomputed = (
             (not self._draft_deferred)
             and (self.width > 1)
@@ -5461,8 +5482,8 @@ class PreparedVocabularyBlockVerification:
 
         self.block = _DEFAULT_BLOCK
         self.blocks = triton.cdiv(self.local, self.block)
-        # Decouple Stage-2 internal scan block to 1024 on large shards (4x fewer CTAs/partials on SM120).
-        self._stage2_block = 1024 if self.local >= 1024 else max(correction_block, _pad_pow2(self.local, 64))
+        self.correction_block = correction_block
+        self._stage2_block = min(correction_block, _pad_pow2(self.local, 64))
         self._corr_blocks = triton.cdiv(self.local, self._stage2_block)
         self._use_pre_rho = bool(self.width > 1 and self.batch >= 8)
 
@@ -5914,16 +5935,16 @@ class PreparedVocabularyBlockVerification:
         if (target_norm_stats is not None) != self.deferred_norm:
             raise ValueError("vocabulary verification target_norm_stats must match the prepared contract")
         if need_draft:
-            if (draft_norm_stats is not None) != self.deferred_norm:
+            if (draft_norm_stats is not None) != self._draft_deferred:
                 raise ValueError("vocabulary verification draft_norm_stats must match the prepared contract")
-        elif (not self.deferred_norm) and (draft_norm_stats is not None):
+        elif (not self._has_draft_norm_stats) and (draft_norm_stats is not None):
             raise ValueError("vocabulary verification draft_norm_stats must match the prepared contract")
-        if (target_tile_masses is not None) != self.precomputed_masses:
+        if (target_tile_masses is not None) != self._target_precomputed:
             raise ValueError("vocabulary verification target_tile_masses must match the prepared contract")
         if need_draft:
-            if (draft_tile_masses is not None) != self.precomputed_masses:
+            if (draft_tile_masses is not None) != self._draft_precomputed:
                 raise ValueError("vocabulary verification draft_tile_masses must match the prepared contract")
-        elif (not self.precomputed_masses) and (draft_tile_masses is not None):
+        elif (not self._has_draft_tile_masses) and (draft_tile_masses is not None):
             raise ValueError("vocabulary verification draft_tile_masses must match the prepared contract")
         device = target_probabilities.device
         scratch = (
