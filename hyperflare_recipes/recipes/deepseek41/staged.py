@@ -1090,6 +1090,7 @@ def _layer_structural_signature(
         _mhc_sig(getattr(layer, "attention_hc", None)),
         _mhc_sig(getattr(layer, "ffn_hc", None)),
         _attention_sig(getattr(layer, "attention", None)),
+        *((layer.weight_gather.layout,) if getattr(layer, "weight_gather", None) is not None else ()),
         experts_sig,
         bool(is_aux),
         bool(is_deferred_aux),

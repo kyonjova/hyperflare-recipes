@@ -81,6 +81,7 @@ from hyperflare_recipes.components.weight_gather import (
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 
 from .attention import (
@@ -101,7 +102,8 @@ from .attention import (
     normalize,
     query_dep_tensor,
 )
-from .config import DFly2Config
+from .attention_gather import PreparedAttentionGather
+from .config import DFly2Config, row_shard_attention_encoder_layers
 from .decoder_prefill import PreparedDecoderSuffix
 from .draft_feedback import concatenate_stream_means
 from .engram import (
@@ -3348,6 +3350,7 @@ class PreparedLayer:
         prev_cr_mlp_1=None,
         shard_rows=None,
         replicated_attention=None,
+        weight_gather=None,
         rank_row_splits=None,
         rank_row_offsets=None,
         runtime_weights=False,
@@ -3554,6 +3557,7 @@ class PreparedLayer:
         self.cr_kv_gather_0 = self.cr_kv_gather_1 = None
         self.kv_comp_views3 = False
         self._kv_views3_op_0 = self._kv_views3_op_1 = None
+        self.weight_gather = weight_gather
         if replicated_attention is not None and not (
             ((self.row_shard_dma or self.row_shard_roce_asym) and self.pipelined_attn in ("full", "mla_wo"))
             or (self.row_shard_roce and self.row_shard_attn)
@@ -3880,6 +3884,7 @@ class PreparedLayer:
             replicated_weights=attn_rep_weights,
             rank_row_splits=self.rank_row_splits if self.is_asym_row_shard else None,
             runtime_weights=bool(runtime_weights and self.row_shard_attention),
+            dynamic_weights=weight_gather is not None,
             shard_rows=self.shard_rows if self.row_shard_attn else None,
             runtime=runtime if self.row_shard_attn else None,
             coordinator=coordinator if self.row_shard_attn else None,
@@ -4657,6 +4662,8 @@ class PreparedLayer:
             )
             self.ffn_compute_plans = ffn_compute_plans
             attn_parallel = list(self.attention.plans())
+            if self.weight_gather is not None:
+                attn_parallel.extend(self.weight_gather.plans())
             if getattr(self.attention_hc, "plan", None) is not None:
                 attn_parallel.append(self.attention_hc.plan)
             if self.attn_quantizer_plan is not None:
@@ -7513,6 +7520,8 @@ class PreparedLayer:
                     _kick_src_b(qb_anchor)
                 else:
                     _kick_src_b(dep_tensor)
+                if getattr(self, "weight_gather", None) is not None:
+                    return {"q_b_weight": shard_inputs.weights["q_b_full"]}, {"output_weight": shard_inputs.weights["output_full"]}
                 qb_kw = {} if cur_weights is None else {"q_b_weight": cur_weights.q_b}
                 wo_kw = {} if cur_weights is None else {"output_weight": cur_weights.output}
                 return qb_kw, wo_kw
@@ -10253,6 +10262,16 @@ class PreparedLayer:
         packed_engram_blk0_prefetch=None,
     ):
         if getattr(self, "row_shard_dma", False):
+            if getattr(self, "weight_gather", None) is not None:
+                if shard_inputs is None:
+                    raise ValueError("encoder weight gather requires shard inputs")
+                # A anchors a deferred B reduction. Completed halves are a pair
+                # of residuals or two four-tensor hyperconnection records.
+                dependencies = (incoming[0],)
+                if not self.pipelined_attn_hc and incoming[len(incoming) // 2] is not None:
+                    dependencies += (incoming[len(incoming) // 2],)
+                gathered = self.weight_gather(self.index, dependencies=dependencies)
+                shard_inputs = replace(shard_inputs, weights=gathered)
             incoming_d, next_mix_d, records_d, selection_d = self._run_row_shard_dma(
                 incoming,
                 pre_mix,
@@ -11130,6 +11149,53 @@ def configure_engram_side(
 # ---------------------------------------------------------------------------
 
 
+class _VocabEmbedding:
+    def __init__(self, lookup, reduce, first, rows, vocab):
+        self.lookup, self.reduce, self.first, self.rows, self.vocab = lookup, reduce, first, rows, vocab
+
+    def __call__(self, *, token_ids, num_rows=None):
+        local = token_ids - self.first
+        owned = (local >= 0) & (local < self.rows)
+        # Keep invalid live IDs invalid for the device lookup, even inside the padded final atom.
+        safe = torch.where((token_ids >= 0) & (token_ids < self.vocab), local.clamp(0, self.rows - 1), -1)
+        values = self.lookup(token_ids=safe, num_rows=num_rows)
+        return self.reduce(values.masked_fill_(~owned.view(-1, 1), 0))
+
+
+def prepare_token_embedding(weights, ids, output, *, runtime, coordinator, session, name, num_rows=None, examples=None):
+    sharded = getattr(weights, "shard_embed_tokens", False) and weights.shard.world_size > 1
+    if sharded and (runtime is None or runtime.world_size != weights.shard.world_size):
+        raise ValueError("sharded token embedding requires a matching TP reduction channel")
+    lookup = PreparedEmbedding(weights.embedding, ids, output, num_rows=num_rows, session=session,
+                               name=name).functional(session=session, dynamic_inputs=True)
+    if not sharded:
+        return lookup
+    reduced = declaration_tensor(examples, "embedding.reduce", output.shape, output.dtype, output.device)
+    reduce = collectives.PreparedChunkedAllReduce(
+        output, reduced, runtime=runtime, coordinator=coordinator, session=session,
+        name=name + ".reduce").functional(session=session)
+    rows = weights.embedding.shape[0]
+    # Compiled forwards are shared across ranks, so the offset must be a local device binding.
+    first = persistent_copy(torch.tensor([weights.shard.rank * rows], dtype=ids.dtype, device=ids.device))
+    record_numeric_tensor(first)
+    return _VocabEmbedding(lookup, reduce, first, rows, weights.config.text["vocab_size"])
+
+
+def _can_gather_encoder_attention(weights, decoder_start):
+    if (not decoder_start or len(weights.layers) < decoder_start
+            or len(row_shard_attention_encoder_layers(weights.config)) != decoder_start):
+        return False
+    layers = weights.layers[:decoder_start]
+    return is_gatherable_ds41_attention(layers) and all(
+        isinstance(layer.attention.get("sink"), torch.Tensor) for layer in layers
+    )
+
+
+def _require_encoder_attention_gather(weights):
+    if not _can_gather_encoder_attention(weights, weights.config.decoder_start):
+        raise ValueError("zero_rep_attention requires MXFP8 projections and sinks for every encoder layer")
+
+
 class PreparedDecoder:
     host_rows = None
     packing = None
@@ -11163,6 +11229,7 @@ class PreparedDecoder:
         examples=None,
         suffix_runtime=None,
         kv_runtime=None,
+        weight_runtime=None,
         encoder_only=False,
         row_shard_prefill=False,
         row_shard_attention=False,
@@ -11475,6 +11542,9 @@ class PreparedDecoder:
         self.world_size = world
         self.half_tokens = encoder_tokens // 2
         rep_attn = getattr(weights, "replicated_attention", None)
+        gather_planes = bool(row_shard_attention and self.row_shard_dma and not roce_overlap and weight_runtime is not None)
+        if gather_planes:
+            _require_encoder_attention_gather(weights)
         has_r2_comp = bool(
             self.row_shard_dma
             and any("compressor" in layer.attention and ratios[i] == 2 for i, layer in enumerate(weights.layers[:decoder_start]))
@@ -11497,8 +11567,7 @@ class PreparedDecoder:
             attn_wv = getattr(scratch.attention, "window_values", None)
             self.row_shard_attention = (
                 bool(row_shard_attention)
-                and rep_attn is not None
-                and all(i in rep_attn for i in range(decoder_start))
+                and (gather_planes or (rep_attn is not None and all(i in rep_attn for i in range(decoder_start))))
                 and attn_wv is not None
                 and PreparedGatherShards.fits(
                     runtime, attn_wv[:base_st], attn_wv[: self.half_tokens]
@@ -11650,14 +11719,13 @@ class PreparedDecoder:
                 weights.embedding, rows=metadata.token_ids.numel(), max_ctas=mem_pol.host_embed_max_ctas
             )
         if self.host_rows is None:
-            self.embedding = PreparedEmbedding(
-                weights.embedding,
-                self.safe_tokens,
-                scratch.embedding,
-                num_rows=metadata.live_counts[:1],
-                session=session,
-                name=name + ".embedding",
-            ).functional(session=session, dynamic_inputs=True)
+            # The prefill DMA channel can be reduce-scatter only. The suffix channel
+            # supports full reductions, chunked to its decode capacity.
+            self.embedding = prepare_token_embedding(
+                weights, self.safe_tokens, scratch.embedding, runtime=runtime if suffix_runtime is None else suffix_runtime,
+                coordinator=coordinator, num_rows=metadata.live_counts[:1], session=session,
+                name=name + ".embedding", examples=examples,
+            )
 
         rep_has_full = (
             rep_attn is not None
@@ -11684,6 +11752,7 @@ class PreparedDecoder:
             raise ValueError("replicated_attention is missing q_b_full/output_full while zero_rep_attention=False")
         self.zero_rep_attention = (
             self.row_shard_attention
+            and not gather_planes
             and is_gatherable_ds41_attention(weights.layers[:decoder_start])
             and (rep_sink_only or mem_pol.zero_rep_attention)
         )
@@ -11954,8 +12023,15 @@ class PreparedDecoder:
                 else None
             )
             layer_rep_attn = None
+            layer_gather = None
             if self.row_shard_attention and layer_row_shard_dma and pipelined_attn in ("full", "mla_wo"):
-                if self.zero_rep_attention:
+                if gather_planes:
+                    layer_gather = PreparedAttentionGather(
+                        layer.attention, weights.config.text["o_groups"], runtime=weight_runtime, session=session,
+                        coordinator=coordinator, name=f"{name}.layer{index}.attention.gather", examples=examples,
+                    )
+                    layer_rep_attn = layer_gather.template(examples)
+                elif self.zero_rep_attention:
                     layer_rep_attn = {
                         **attn_template,
                         "sink_full": weights.replicated_attention[index]["sink_full"],
@@ -12040,6 +12116,7 @@ class PreparedDecoder:
                 row_shard_attn=layer_row_shard_roce_attn,
                 prev_cr_mlp_1=prev_cr_mlp_1,
                 shard_rows=shared_shard_rows if (layer_row_shard_dma or layer_row_shard_roce) else None,
+                weight_gather=layer_gather,
                 replicated_attention=layer_rep_attn,
                 rank_row_splits=self.rank_row_splits if self.is_asym_row_shard else None,
                 rank_row_offsets=self.rank_row_offsets if self.is_asym_row_shard else None,
@@ -12109,6 +12186,9 @@ class PreparedDecoder:
                     if cr is not None
                 )
                 for prev_plan in prev_plans:
+                    if layer_gather is not None:
+                        for plan in layer_gather.plans():
+                            workspace.register_parallel(prev_plan, plan)
                     if prepared_layer.engram is not None and getattr(prepared_layer.engram, "mix_plan", None) is not None:
                         workspace.register_parallel(prev_plan, prepared_layer.engram.mix_plan)
                     if prepared_layer.engram is not None and getattr(prepared_layer.engram, "projection_half", None) is not None:
@@ -12626,6 +12706,7 @@ class PreparedDecoder:
             rt is not None
             and self.mode in ("decode", "verify")
             and getattr(rt, "supports_early_embed_prefetch", False)
+            and not getattr(self.weights, "shard_embed_tokens", False)
             and emb_weight is not None
         )
 
@@ -12661,11 +12742,14 @@ class PreparedDecoder:
 
     def _embed_incoming(self, metadata, *, offload_runtime=None, draft_ctx=None, draft_surv=None, skip_embed_prefetch=False):
         dev = metadata.token_ids.device
-        tokens = (
-            metadata.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
-            if self.vision is not None
-            else metadata.token_ids
-        )
+        tokens = metadata.token_ids
+        if self.vision is not None:
+            vocab = (
+                self.weights.config.text["vocab_size"]
+                if getattr(self.weights, "shard_embed_tokens", False)
+                else self.weights.embedding.shape[0]
+            )
+            tokens = tokens.clamp(0, vocab - 1)
         if getattr(self, "row_shard_dma", False) or getattr(self, "row_shard_roce_asym", False):
             s_tok = self.shard_tokens
             if getattr(self, "shard_host_rows", False) and self.host_rows is not None:
