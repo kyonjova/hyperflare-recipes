@@ -302,6 +302,249 @@ def test_gather_gating_options_purity_feature_combos_and_verification_attrs(monk
                 assert op.args == ()
 
 
+def test_cuda_persistent_allocator_signatures(monkeypatch):
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+    from hyperflare_recipes.components.speculation import SpeculativeAcceptance, SpeculativeRngState
+
+    fake_cuda = SimpleNamespace(type="cuda", index=0)
+    copy_calls: list[tuple[object, object]] = []
+    zeros_calls: list[tuple[tuple[int, ...], torch.dtype, object]] = []
+
+    class _FakeCudaTensor:
+        def __init__(self, shape, dtype, device=fake_cuda):
+            self.shape = tuple(shape)
+            self.dtype = dtype
+            self.device = device
+            self.ndim = len(self.shape)
+
+        def stride(self, dim):
+            s = 1
+            for d in reversed(self.shape[dim + 1:]):
+                s *= d
+            return s
+
+    def _strict_persistent_copy(tensor, *, alignment=256, preserve_host: bool = False):
+        assert getattr(tensor, "device", None) is fake_cuda
+        copy_calls.append((tensor, (alignment, preserve_host)))
+        return tensor
+
+    def _strict_persistent_zeros(shape, dtype, device, *, stride=None, alignment=256):
+        assert device is fake_cuda
+        zeros_calls.append((tuple(shape), dtype, device))
+        return _FakeCudaTensor(shape, dtype, device)
+
+    orig_tensor = torch.tensor
+    orig_ones = torch.ones
+
+    def _intercept_tensor(data, *args, **kwargs):
+        if kwargs.get("device") is fake_cuda:
+            return _FakeCudaTensor((len(data),), kwargs.get("dtype", torch.int32), fake_cuda)
+        return orig_tensor(data, *args, **kwargs)
+
+    def _intercept_ones(size, *args, **kwargs):
+        if kwargs.get("device") is fake_cuda:
+            return _FakeCudaTensor(size, kwargs.get("dtype", torch.int32), fake_cuda)
+        return orig_ones(size, *args, **kwargs)
+
+    def _fake_bind_scratch(spec, *, device, workspace=None):
+        assert device is fake_cuda
+        return {k: _FakeCudaTensor(shape, dtype, fake_cuda) for k, (shape, dtype) in spec.items()}
+
+    monkeypatch.setattr(vs, "persistent_copy", _strict_persistent_copy)
+    monkeypatch.setattr(vs, "persistent_zeros", _strict_persistent_zeros)
+    monkeypatch.setattr(vs, "bind_scratch", _fake_bind_scratch)
+    monkeypatch.setattr(torch, "tensor", _intercept_tensor)
+    monkeypatch.setattr(torch, "ones", _intercept_ones)
+    monkeypatch.setattr(
+        SpeculativeAcceptance,
+        "allocate",
+        classmethod(
+            lambda cls, batch, width, device: SimpleNamespace(
+                token_ids=_FakeCudaTensor((batch, width), torch.int64, device),
+                proposed_count=_FakeCudaTensor((batch,), torch.int32, device),
+                accepted_drafts=_FakeCudaTensor((batch,), torch.int32, device),
+                offered_drafts=_FakeCudaTensor((batch,), torch.int32, device),
+                valid=_FakeCudaTensor((batch,), torch.bool, device),
+                rng_increment=_FakeCudaTensor((batch,), torch.int32, device),
+                survival=_FakeCudaTensor((batch, max(width - 1, 1)), torch.float32, device),
+            )
+        ),
+    )
+
+    batch, width, vocab = 2, 3, 64
+    state = _fake_request_state(batch, vocab)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    drafts = torch.zeros((batch, width - 1), dtype=torch.int64)
+    seeds = torch.zeros((batch,), dtype=torch.int64)
+    offsets = torch.zeros((batch,), dtype=torch.int64)
+    limits = torch.full((batch,), width, dtype=torch.int32)
+
+    cuda_logits = _FakeCudaTensor((batch, width - 1, vocab), torch.float32)
+    cuda_probs = _FakeCudaTensor((batch, width - 1, vocab), torch.float32)
+    cuda_valid = _FakeCudaTensor((batch, width - 1), torch.bool)
+    prop = vs.PreparedVocabularySoftmax(
+        cuda_logits, cuda_probs, cuda_valid, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=object(), coordinator=None, name="cuda.prop",
+        seeds=seeds, offsets=offsets, tokens=drafts, token_limits=limits,
+        fused_summary=True,
+    )
+    assert prop.step_gated and prop.fused_summary
+    assert len(copy_calls) == 2  # offset_tensor and _always_open_gates
+    assert len(zeros_calls) == 1 and zeros_calls[0] == ((batch,), torch.int32, fake_cuda)
+
+    rng = SpeculativeRngState.allocate("cpu", capacity=max(batch, 4))
+    cuda_target = _FakeCudaTensor((batch, width, vocab), torch.float32)
+    cuda_tvalid = _FakeCudaTensor((batch, width), torch.bool)
+    verify = vs.PreparedVocabularyBlockVerification(
+        cuda_probs, drafts, cuda_target, state, slots, gens, live,
+        start=0, runtime=None, session=object(), coordinator=None, name="cuda.verify",
+        rng=rng, draft_valid=cuda_valid, target_valid=cuda_tvalid, token_limits=limits,
+    )
+    assert verify.offset_tensor.device is fake_cuda
+    assert len(copy_calls) == 3  # + verify.offset_tensor
+
+
+def test_run_and_run_step_fail_closed_contract_validation(monkeypatch):
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+    import ignition.components.grammar_delivery as gd_mod
+
+    monkeypatch.setattr(vs, "prepare_triton", _stub_prepare_triton)
+    monkeypatch.setattr(gd_mod, "PreparedGrammarWait", lambda state: (lambda src: None))
+
+    batch, width, vocab = 2, 3, 64
+    gd = SimpleNamespace(
+        row_mask_index=torch.full((batch * width,), -1, dtype=torch.int32),
+        masks=torch.full((batch * width, 2), -1, dtype=torch.int32),
+        mask_words=2,
+        max_packed_rows=batch * width,
+        ready=SimpleNamespace(cuda_event=0),
+        timings=None,
+        readiness_interval=None,
+    )
+    state = _fake_request_state(batch, vocab, grammar_delivery=gd)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    drafts = torch.zeros((batch, width - 1), dtype=torch.int64)
+    logits = torch.zeros((batch, width, vocab), dtype=torch.float32)
+    probs = torch.empty_like(logits)
+    valid = torch.empty((batch, width), dtype=torch.bool)
+    row_offsets = torch.arange(batch, dtype=torch.int32) * width
+
+    # Prepared with row_offsets: missing row_offsets fails closed in _grammar_runtime_args, run(), and run_step().
+    op_ro = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="contract.ro",
+        row_offsets=row_offsets,
+    )
+    op_ro.prepare()
+    op_ro.functional()
+    with pytest.raises(ValueError, match="row_offsets"):
+        op_ro._grammar_runtime_args(None)
+    with pytest.raises(ValueError, match="row_offsets"):
+        op_ro.run(logits, drafts, probabilities=probs, valid=valid)
+    with pytest.raises(ValueError, match="row_offsets"):
+        op_ro.run_step(0, logits, drafts, probabilities=probs, valid=valid)
+
+    # Prepared without row_offsets: passing row_offsets fails closed in run().
+    op_no_ro = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="contract.noro",
+    )
+    op_no_ro.prepare()
+    op_no_ro.functional()
+    with pytest.raises(ValueError, match="row_offsets"):
+        op_no_ro.run(logits, drafts, probabilities=probs, valid=valid, row_offsets=row_offsets)
+
+    # Prepared with sample_indices/sample_limits: mismatches fail in run(), and run_step() rejects has_indices.
+    compact_logits = torch.zeros((batch * width, vocab), dtype=torch.float32)
+    compact_probs = torch.empty_like(compact_logits)
+    sample_indices = torch.arange(batch * width, dtype=torch.int64)
+    sample_limits = torch.full((batch,), width, dtype=torch.int32)
+    op_idx = vs.PreparedVocabularySoftmax(
+        compact_logits, compact_probs, valid, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="contract.idx",
+        sample_indices=sample_indices, sample_limits=sample_limits,
+        grammar_delivery=False,
+    )
+    op_idx.prepare()
+    op_idx.functional()
+    with pytest.raises(ValueError, match="sample_indices"):
+        op_idx.run(compact_logits, drafts, probabilities=compact_probs, valid=valid, sample_limits=sample_limits)
+    with pytest.raises(ValueError, match="sample_limits"):
+        op_idx.run(compact_logits, drafts, probabilities=compact_probs, valid=valid, sample_indices=sample_indices)
+    with pytest.raises(ValueError, match="sample_indices"):
+        op_idx.run_step(0, compact_logits, drafts, probabilities=compact_probs, valid=valid)
+
+    # Prepared without sample_indices: passing sample_indices or sample_limits fails closed in run().
+    with pytest.raises(ValueError, match="sample_indices"):
+        op_no_ro.run(logits, drafts, probabilities=probs, valid=valid, sample_indices=sample_indices)
+    with pytest.raises(ValueError, match="sample_limits"):
+        op_no_ro.run(logits, drafts, probabilities=probs, valid=valid, sample_limits=sample_limits)
+
+    # Prepared with raw_lse: run_step() fails closed.
+    raw_lse = torch.empty((batch, width), dtype=torch.float32)
+    op_lse = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="contract.lse",
+        raw_lse=raw_lse, grammar_delivery=False,
+    )
+    op_lse.prepare()
+    op_lse.functional()
+    with pytest.raises(ValueError, match="raw_lse"):
+        op_lse.run_step(0, logits, drafts, probabilities=probs, valid=valid)
+
+
+def test_functional_scratch_excludes_step_gates_and_raw_lse_stage_rows_guard(monkeypatch):
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+
+    monkeypatch.setattr(vs, "prepare_triton", _stub_prepare_triton)
+
+    batch, width, vocab, rank = 2, 3, 64, 16
+    state = _fake_request_state(batch, vocab)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    drafts = torch.zeros((batch, width), dtype=torch.int64)
+    logits = torch.zeros((batch, width, vocab), dtype=torch.float32)
+    probs = torch.empty_like(logits)
+    valid = torch.empty((batch, width), dtype=torch.bool)
+    seeds = torch.zeros((batch,), dtype=torch.int64)
+    offsets = torch.zeros((batch,), dtype=torch.int64)
+    limits = torch.full((batch,), width + 1, dtype=torch.int32)
+    emb = torch.zeros((vocab, rank), dtype=torch.bfloat16)
+    head = torch.zeros((vocab, rank), dtype=torch.bfloat16)
+    pending = torch.zeros((batch,), dtype=torch.int64)
+    norm_stats = torch.empty((batch, width, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    raw_lse = torch.empty((batch, width), dtype=torch.float32)
+
+    op = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="guard.combo",
+        embedding=emb, head=head, pending=pending, seeds=seeds, offsets=offsets,
+        tokens=drafts, token_limits=limits, norm_stats=norm_stats,
+        raw_lse=raw_lse, stage_rows=True,
+    )
+    assert "step_gates" in op.scratch_spec
+    assert "step_gates" in op.scratch
+    op.prepare()
+    # Combining stage_rows + deferred_norm + raw_lse must keep WRITE_NORM_STATS=False on extract
+    # and run _finalize_distribution_stats so raw_lse is not silently skipped.
+    assert op._extract_ops and all(not e.options["WRITE_NORM_STATS"] for e in op._extract_ops)
+
+    launched: list[str] = []
+    monkeypatch.setattr(vs, "_launch_op", lambda kernel_op, args: launched.append(kernel_op.kernel.__name__))
+    monkeypatch.setattr(vs, "_call_exchange", lambda ex, pkt, output=None, gate=None: output)
+    op()
+    assert "_finalize_distribution_stats" in launched
+
+    op.functional()
+    func_scratch = op._allocate_scratch(torch.device("cpu"))
+    assert "step_gates" not in func_scratch
+
+
 def test_vocabulary_sampling_interpreter_contracts():
     result = subprocess.run(
         [sys.executable, str(Path(__file__).resolve())],
@@ -367,6 +610,7 @@ def _run_interpreter_checks():
         _check_run_step_bidirectional_gate_abi(vs, DRAFT_RNG_DOMAIN)
         _check_compact_verification_fail_closed(vs, SpeculativeRngState)
         _check_nan_temp_filter_policy_and_logprob_requested(vs)
+        _check_point_mass_distribution_masses(vs, SpeculativeRngState)
     finally:
         vs.prepare_triton = orig_prepare
 
@@ -696,6 +940,62 @@ def _check_nan_temp_filter_policy_and_logprob_requested(vs):
         op_m()
         assert p_valid[0].all() and p_valid[1].all()
         assert not p_valid[2].any() and not p_valid[3].any()
+
+
+def _check_point_mass_distribution_masses(vs, SpeculativeRngState):
+    batch, width, vocab = 2, 3, 64
+    state = _fake_request_state(batch, vocab)
+    state.parameters[:batch, 0] = 1.0
+    rng = SpeculativeRngState.allocate("cpu", capacity=4)
+    rng.generation[:batch].fill_(7)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+
+    target_probs = torch.softmax(
+        torch.randn((batch, width, vocab), generator=torch.Generator().manual_seed(777)), dim=-1
+    )
+    drafts = torch.tensor([[3, 7], [11, 15]], dtype=torch.int64)
+    draft_valid = torch.ones((batch, width - 1), dtype=torch.bool)
+    target_valid = torch.ones((batch, width), dtype=torch.bool)
+
+    # point_mass_proposal=True with draft_probabilities=None and neither target_tile_masses nor
+    # target_norm_stats must compile and execute _distribution_masses without touching DraftProbs.
+    verify = vs.PreparedVocabularyBlockVerification(
+        None, drafts, target_probs, state, slots, gens, live,
+        start=0, runtime=None, session=None, coordinator=None, name="pm.masses",
+        rng=rng, draft_valid=draft_valid, target_valid=target_valid,
+        point_mass_proposal=True,
+    )
+    assert not verify.deferred_norm and not verify.precomputed_masses
+    verify.prepare()
+    assert verify._mass_op is not None
+    assert verify._mass_op.options["POINT_MASS_PROPOSAL"] is True
+    # Exercise _distribution_masses directly before _correction_tiles reuses scratch["partials"].
+    verify.scratch["partials"].fill_(float("nan"))
+    vs._launch_op(
+        verify._mass_op,
+        (target_probs, None, verify.scratch["partials"], None, None, None),
+    )
+    assert torch.isfinite(verify.scratch["partials"]).all()
+    torch.testing.assert_close(
+        verify.scratch["partials"][:, :, 0, 0],
+        target_probs.sum(dim=-1),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    assert (verify.scratch["partials"][:, :, 1, 0] == 0.0).all()
+
+    out = verify()
+    assert out.valid.all()
+    plane = verify.summary_words // 4
+    sel = verify.scratch["selected_summary"]
+    torch.testing.assert_close(sel[:, 2 * plane:2 * plane + width], target_probs.sum(dim=-1), rtol=1e-5, atol=1e-5)
+    assert (sel[:, 3 * plane:3 * plane + (width - 1)] == 1.0).all()
+
+    verify.functional()
+    out_func = verify.run(None, drafts, target_probs, draft_valid, target_valid)
+    assert out_func.valid.all()
 
 
 if __name__ == "__main__":

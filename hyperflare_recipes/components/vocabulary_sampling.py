@@ -1244,6 +1244,7 @@ def _distribution_masses(
     SampleIndices=None, SampleLimits=None,
     LOCAL: tl.constexpr = 256, WIDTH: tl.constexpr = 1, BLOCKS: tl.constexpr = 1, BLOCK: tl.constexpr = 256,
     HAS_LIMITS: tl.constexpr = False, HAS_INDICES: tl.constexpr = False,
+    POINT_MASS_PROPOSAL: tl.constexpr = False,
 ):
     """Accumulate per-tile probability masses for target and draft shards."""
     tile = tl.program_id(0)
@@ -1275,10 +1276,11 @@ def _distribution_masses(
         p_mass = tl.sum(pv, axis=0)
 
     q_mass = tl.full((), 0.0, tl.float32)
-    if q_active:
-        q_idx = row.to(tl.int64) * (WIDTH - 1) + pos
-        qv = tl.load(DraftProbs + q_idx * LOCAL + local_col, mask=in_local, other=0.0).to(tl.float32)
-        q_mass = tl.sum(qv, axis=0)
+    if not POINT_MASS_PROPOSAL:
+        if q_active:
+            q_idx = row.to(tl.int64) * (WIDTH - 1) + pos
+            qv = tl.load(DraftProbs + q_idx * LOCAL + local_col, mask=in_local, other=0.0).to(tl.float32)
+            q_mass = tl.sum(qv, axis=0)
 
     base = pid1.to(tl.int64) * 3 * BLOCKS + tile
     tl.store(Partials + base + 0 * BLOCKS, p_mass)
@@ -2077,17 +2079,12 @@ class PreparedVocabularySoftmax:
         self.partial_words = 6 if self.has_confidence else 5
 
         device = logits.device
-        self.offset_tensor = persistent_copy(
-            torch.tensor([self.start], dtype=torch.int32), device=device, session=session
-        ) if device.type == "cuda" else torch.tensor([self.start], dtype=torch.int32, device=device)
+        offset_src = torch.tensor([self.start], dtype=torch.int32, device=device)
+        self.offset_tensor = persistent_copy(offset_src) if device.type == "cuda" else offset_src
 
         if self.step_gated:
-            open_gates = torch.ones((max(self.width, 1), 4), dtype=torch.int32)
-            self._always_open_gates = (
-                persistent_copy(open_gates, device=device, session=session)
-                if device.type == "cuda"
-                else open_gates.to(device=device)
-            )
+            open_gates = torch.ones((max(self.width, 1), 4), dtype=torch.int32, device=device)
+            self._always_open_gates = persistent_copy(open_gates) if device.type == "cuda" else open_gates
         else:
             self._always_open_gates = None
 
@@ -2110,7 +2107,7 @@ class PreparedVocabularySoftmax:
 
         if self.fused_summary:
             if device.type == "cuda":
-                self.arrival_counts = persistent_zeros((rows,), torch.int32, device=device, session=session)
+                self.arrival_counts = persistent_zeros((rows,), torch.int32, device=device)
             else:
                 self.arrival_counts = torch.zeros((rows,), dtype=torch.int32, device=device)
         else:
@@ -2134,8 +2131,10 @@ class PreparedVocabularySoftmax:
         gd = self.grammar_delivery
         if gd is None:
             return self.slots, self.slots, self.state.grammar_mask, 1
+        if self._has_row_offsets and row_offsets is None:
+            raise ValueError("vocabulary softmax row_offsets must match the prepared contract")
         return (
-            row_offsets if (self._has_row_offsets and row_offsets is not None) else self.slots,
+            row_offsets if self._has_row_offsets else self.slots,
             gd.row_mask_index,
             gd.masks,
             int(gd.masks.stride(0)),
@@ -2407,7 +2406,7 @@ class PreparedVocabularySoftmax:
                     CAPACITY=self.capacity, BATCH=self.batch, RUNNING=RUNNING,
                     RANK_PAD=triton.next_power_of_2(self.world), STAGE_NEXT=stage_next,
                     RANK=self.rank, EMBED_PAD=triton.next_power_of_2(self.rank),
-                    LOCAL=self.local, WRITE_NORM_STATS=self.deferred_norm,
+                    LOCAL=self.local, WRITE_NORM_STATS=bool(self.deferred_norm and not self.has_raw_lse),
                     HAS_CONFIDENCE=self.has_confidence, HAS_LIMITS=self.has_limits,
                     HAS_GATE=self.step_gated, PARAMETERS=self.parameters_cols,
                     REJECT_FILTERS=self.reject_filters,
@@ -2493,7 +2492,11 @@ class PreparedVocabularySoftmax:
         return self
 
     def _allocate_scratch(self, device):
-        return {k: torch.empty(shape, dtype=dtype, device=device) for k, (shape, dtype) in self.scratch_spec.items()}
+        return {
+            k: torch.empty(shape, dtype=dtype, device=device)
+            for k, (shape, dtype) in self.scratch_spec.items()
+            if k != "step_gates"
+        }
 
     def prepare_proposal_step_gates(self, token_limits, *, valid, tokens, confidence=None):
         """Prepare per-step proposal execution gates and zero inactive tail draft outputs."""
@@ -2607,7 +2610,7 @@ class PreparedVocabularySoftmax:
                 _launch_op(ext_op, ea)
             return
 
-        if self.stage_rows and self._extract_ops and self.deferred_norm:
+        if self.stage_rows and self._extract_ops and self.deferred_norm and not self.has_raw_lse:
             ext_op = self._extract_ops[step]
             ea = self._extract_args(
                 records=records, valid=valid, tokens=tokens, candidates=candidates,
@@ -2689,6 +2692,12 @@ class PreparedVocabularySoftmax:
         staged: torch.Tensor | None = None,
     ):
         """Execute a single proposal step in functional mode."""
+        if self.has_indices:
+            raise ValueError("vocabulary softmax run_step() does not support sample_indices")
+        if self._has_row_offsets:
+            raise ValueError("vocabulary softmax run_step() does not support row_offsets")
+        if self.has_raw_lse:
+            raise ValueError("vocabulary softmax run_step() does not support raw_lse")
         if self._grammar_wait is not None and logits.device.type == "cuda":
             self._grammar_wait(logits)
         scratch = self._allocate_scratch(logits.device) if self.scratch is None else self.scratch
@@ -2746,6 +2755,12 @@ class PreparedVocabularySoftmax:
         staged: torch.Tensor | None = None,
     ):
         """Execute all steps in functional mode and return (probabilities, valid, tokens)."""
+        if (row_offsets is not None) != self._has_row_offsets:
+            raise ValueError("vocabulary softmax row_offsets must match the prepared contract")
+        if (sample_indices is not None) != self.has_indices:
+            raise ValueError("vocabulary softmax sample_indices must match the prepared contract")
+        if (sample_limits is not None) != self.has_indices:
+            raise ValueError("vocabulary softmax sample_limits must match the prepared contract")
         device = logits.device
         if self._grammar_wait is not None and device.type == "cuda":
             self._grammar_wait(logits)
@@ -2806,7 +2821,7 @@ class PreparedVocabularyBlockVerification:
 
     def __init__(
         self,
-        draft_probabilities: torch.Tensor,
+        draft_probabilities: torch.Tensor | None,
         drafts: torch.Tensor,
         target_probabilities: torch.Tensor,
         state,
@@ -2885,9 +2900,8 @@ class PreparedVocabularyBlockVerification:
         self.draw_reservation = _draw_reservation(self.width)
 
         device = target_probabilities.device
-        self.offset_tensor = persistent_copy(
-            torch.tensor([self.start], dtype=torch.int32), device=device, session=session
-        ) if device.type == "cuda" else torch.tensor([self.start], dtype=torch.int32, device=device)
+        offset_src = torch.tensor([self.start], dtype=torch.int32, device=device)
+        self.offset_tensor = persistent_copy(offset_src) if device.type == "cuda" else offset_src
 
         self.output = SpeculativeAcceptance.allocate(self.batch, self.width, device)
 
@@ -2938,6 +2952,7 @@ class PreparedVocabularyBlockVerification:
                 (self.blocks, self.batch * self.width, 1),
                 LOCAL=self.local, WIDTH=self.width, BLOCKS=self.blocks, BLOCK=self.block,
                 HAS_LIMITS=self.has_limits, HAS_INDICES=self.has_indices,
+                POINT_MASS_PROPOSAL=self.point_mass_proposal,
                 num_warps=4, enable_fp_fusion=False,
             )
 
@@ -3187,7 +3202,7 @@ class PreparedVocabularyBlockVerification:
 
     def run(
         self,
-        draft_probabilities: torch.Tensor,
+        draft_probabilities: torch.Tensor | None,
         drafts: torch.Tensor,
         target_probabilities: torch.Tensor,
         draft_valid: torch.Tensor,
