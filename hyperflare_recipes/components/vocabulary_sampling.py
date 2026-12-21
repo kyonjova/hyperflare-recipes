@@ -2010,8 +2010,11 @@ class PreparedVocabularySoftmax:
         self.vocab = int(state.vocab_size)
         self.capacity = int(state.capacity)
         self.parameters_cols = int(state.parameters.shape[1])
-        self.drafts_cols = int(candidates.shape[1]) if candidates is not None and candidates.ndim == 2 else 0
         self.is_proposal = seeds is not None and offsets is not None and tokens is not None
+        if self.is_proposal:
+            self.drafts_cols = int(tokens.shape[1]) if tokens.ndim == 2 else self.width
+        else:
+            self.drafts_cols = int(candidates.shape[1]) if candidates is not None and candidates.ndim == 2 else 0
         self.active_steps = self.width if active_steps is None else int(active_steps)
         if self.active_steps < 0 or self.active_steps > self.width:
             raise ValueError(f"active_steps must be in [0, {self.width}], got {self.active_steps}")
@@ -2363,12 +2366,13 @@ class PreparedVocabularySoftmax:
             )
 
         summary_kernel, summary_grid, summary_opts = self._summary_spec()
+        drafts_src = self.tokens if self.is_proposal else self.candidates
         for step in range(step_count):
             step_gate = gate_buf[step, :1] if self.step_gated else None
             sk, sg, so = self._score_spec(step)
             sa = self._score_args(
                 step, step_gate=step_gate, logits=self.logits, scores=self.probabilities,
-                candidates=self.candidates, pending=self.pending, seeds=self.seeds, offsets=self.offsets,
+                candidates=drafts_src, pending=self.pending, seeds=self.seeds, offsets=self.offsets,
                 token_limits=self.token_limits, sample_indices=self.sample_indices,
                 sample_limits=self.sample_limits, row_offsets=self.row_offsets,
                 partials=self.scratch["partials"], raw_partials=raw_partials,
@@ -2398,7 +2402,7 @@ class PreparedVocabularySoftmax:
                 stage_next = bool(self.stage_rows and step + 1 < step_count and staged is not None)
                 ea = self._extract_args(
                     records=self.scratch["gathered"], valid=self.valid, tokens=self.tokens,
-                    candidates=self.candidates, staged=staged, norm_stats=self.norm_stats,
+                    candidates=drafts_src, staged=staged, norm_stats=self.norm_stats,
                     confidence=self.confidence, token_limits=self.token_limits, step_gate=step_gate,
                 )
                 eo = dict(
@@ -2557,9 +2561,10 @@ class PreparedVocabularySoftmax:
                 ),
             )
 
+        drafts_src = tokens if (self.is_proposal and tokens is not None) else candidates
         sa = self._score_args(
             step, step_gate=step_gate, logits=logits, scores=scores,
-            candidates=candidates, pending=pending, seeds=seeds, offsets=offsets,
+            candidates=drafts_src, pending=pending, seeds=seeds, offsets=offsets,
             token_limits=token_limits, sample_indices=sample_indices,
             sample_limits=sample_limits, row_offsets=row_offsets,
             partials=partials, raw_partials=raw_partials, summary=summary, staged=staged,
@@ -2603,7 +2608,7 @@ class PreparedVocabularySoftmax:
             if self._extract_ops:
                 ext_op = self._extract_ops[step]
                 ea = self._extract_args(
-                    records=records, valid=valid, tokens=tokens, candidates=candidates,
+                    records=records, valid=valid, tokens=tokens, candidates=drafts_src,
                     staged=staged, norm_stats=norm_stats, confidence=confidence,
                     token_limits=token_limits, step_gate=step_gate,
                 )
@@ -2613,7 +2618,7 @@ class PreparedVocabularySoftmax:
         if self.stage_rows and self._extract_ops and self.deferred_norm and not self.has_raw_lse:
             ext_op = self._extract_ops[step]
             ea = self._extract_args(
-                records=records, valid=valid, tokens=tokens, candidates=candidates,
+                records=records, valid=valid, tokens=tokens, candidates=drafts_src,
                 staged=staged, norm_stats=norm_stats, confidence=confidence,
                 token_limits=token_limits, step_gate=step_gate,
             )
@@ -2631,7 +2636,7 @@ class PreparedVocabularySoftmax:
         if self.stage_rows and self._extract_ops and step + 1 < len(self.steps) and staged is not None:
             ext_op = self._extract_ops[step]
             ea = self._extract_args(
-                records=records, valid=valid, tokens=tokens, candidates=candidates,
+                records=records, valid=valid, tokens=tokens, candidates=drafts_src,
                 staged=staged, norm_stats=norm_stats, confidence=confidence,
                 token_limits=token_limits, step_gate=step_gate,
             )
@@ -3217,6 +3222,14 @@ class PreparedVocabularyBlockVerification:
         sample_limits: torch.Tensor | None = None,
     ) -> SpeculativeAcceptance:
         """Execute functional block verification and return a fresh SpeculativeAcceptance."""
+        if (sample_indices is not None) != self.has_indices:
+            raise ValueError("vocabulary verification sample_indices must match the prepared contract")
+        if (sample_limits is not None) != self.has_indices:
+            raise ValueError("vocabulary verification sample_limits must match the prepared contract")
+        if (token_limits is not None) != self.has_limits:
+            raise ValueError("vocabulary verification token_limits must match the prepared contract")
+        if (target_norm_stats is not None) != self.deferred_norm:
+            raise ValueError("vocabulary verification target_norm_stats must match the prepared contract")
         device = target_probabilities.device
         scratch = (
             {k: torch.empty(shape, dtype=dtype, device=device) for k, (shape, dtype) in self.scratch_spec.items()}

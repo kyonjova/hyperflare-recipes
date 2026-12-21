@@ -496,6 +496,67 @@ def test_run_and_run_step_fail_closed_contract_validation(monkeypatch):
     with pytest.raises(ValueError, match="raw_lse"):
         op_lse.run_step(0, logits, drafts, probabilities=probs, valid=valid)
 
+    # PreparedVocabularyBlockVerification.run() fails closed on prepared-contract mismatches.
+    from hyperflare_recipes.components.speculation import SpeculativeRngState
+
+    rng = SpeculativeRngState.allocate("cpu", capacity=max(batch, 4))
+    draft_probs = torch.zeros((batch, width - 1, vocab), dtype=torch.float32)
+    draft_valid = torch.ones((batch, width - 1), dtype=torch.bool)
+    target_valid = torch.ones((batch, width), dtype=torch.bool)
+    limits = torch.full((batch,), width, dtype=torch.int32)
+    target_ns = torch.zeros((batch, width, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    draft_ns = torch.zeros((batch, width - 1, vs.NORM_STATS_WORDS), dtype=torch.float32)
+
+    v_plain = vs.PreparedVocabularyBlockVerification(
+        draft_probs, drafts, probs, state, slots, gens, live,
+        start=0, runtime=None, session=None, coordinator=None, name="verify.contract.plain",
+        rng=rng, draft_valid=draft_valid, target_valid=target_valid,
+    )
+    v_plain.prepare()
+    v_plain.functional()
+    with pytest.raises(ValueError, match="sample_indices"):
+        v_plain.run(draft_probs, drafts, probs, draft_valid, target_valid, sample_indices=sample_indices)
+    with pytest.raises(ValueError, match="sample_limits"):
+        v_plain.run(draft_probs, drafts, probs, draft_valid, target_valid, sample_limits=sample_limits)
+    with pytest.raises(ValueError, match="token_limits"):
+        v_plain.run(draft_probs, drafts, probs, draft_valid, target_valid, token_limits=limits)
+    with pytest.raises(ValueError, match="target_norm_stats"):
+        v_plain.run(draft_probs, drafts, probs, draft_valid, target_valid, target_norm_stats=target_ns)
+
+    v_full = vs.PreparedVocabularyBlockVerification(
+        draft_probs, drafts, compact_probs, state, slots, gens, live,
+        start=0, runtime=None, session=None, coordinator=None, name="verify.contract.full",
+        rng=rng, draft_valid=draft_valid, target_valid=target_valid,
+        token_limits=limits, draft_norm_stats=draft_ns, target_norm_stats=target_ns,
+        sample_indices=sample_indices, sample_limits=sample_limits,
+    )
+    v_full.prepare()
+    v_full.functional()
+    with pytest.raises(ValueError, match="sample_indices"):
+        v_full.run(
+            draft_probs, drafts, compact_probs, draft_valid, target_valid,
+            token_limits=limits, draft_norm_stats=draft_ns, target_norm_stats=target_ns,
+            sample_limits=sample_limits,
+        )
+    with pytest.raises(ValueError, match="sample_limits"):
+        v_full.run(
+            draft_probs, drafts, compact_probs, draft_valid, target_valid,
+            token_limits=limits, draft_norm_stats=draft_ns, target_norm_stats=target_ns,
+            sample_indices=sample_indices,
+        )
+    with pytest.raises(ValueError, match="token_limits"):
+        v_full.run(
+            draft_probs, drafts, compact_probs, draft_valid, target_valid,
+            draft_norm_stats=draft_ns, target_norm_stats=target_ns,
+            sample_indices=sample_indices, sample_limits=sample_limits,
+        )
+    with pytest.raises(ValueError, match="target_norm_stats"):
+        v_full.run(
+            draft_probs, drafts, compact_probs, draft_valid, target_valid,
+            token_limits=limits, draft_norm_stats=draft_ns,
+            sample_indices=sample_indices, sample_limits=sample_limits,
+        )
+
 
 def test_functional_scratch_excludes_step_gates_and_raw_lse_stage_rows_guard(monkeypatch):
     from hyperflare_recipes.components import vocabulary_sampling as vs
@@ -607,6 +668,7 @@ def _run_interpreter_checks():
     try:
         _check_gumbel_clamping_and_proposal_rng(vs, DRAFT_RNG_DOMAIN)
         _check_causal_markov_staged_and_step_gates(vs, DRAFT_RNG_DOMAIN)
+        _check_functional_proposal_uses_sampled_tokens(vs, DRAFT_RNG_DOMAIN)
         _check_run_step_bidirectional_gate_abi(vs, DRAFT_RNG_DOMAIN)
         _check_compact_verification_fail_closed(vs, SpeculativeRngState)
         _check_nan_temp_filter_policy_and_logprob_requested(vs)
@@ -758,6 +820,116 @@ def _check_causal_markov_staged_and_step_gates(vs, draft_domain):
     torch.testing.assert_close(ext_staged[0, 3], emb[0])
     for s in range(1, depth):
         torch.testing.assert_close(ext_staged[s], emb[out_t[:, s - 1]])
+
+
+def _check_functional_proposal_uses_sampled_tokens(vs, draft_domain):
+    vocab, depth, rank = 64, 3, 64
+    gen = torch.Generator().manual_seed(919)
+
+    # Case 1: markov=True, stage_rows=False for both single-row (_score_tiles) and batched
+    # (_score_tiles_markov_batched) paths with distinct/zero candidates and tokens=None.
+    emb = (torch.randn((vocab, rank), generator=gen) * 1.5).to(torch.bfloat16)
+    head = (torch.randn((vocab, rank), generator=gen) * 1.5).to(torch.bfloat16)
+    for batch in (1, 2):
+        state = _fake_request_state(batch, vocab)
+        state.parameters[:batch, 0] = 0.0  # greedy for exact deterministic parity
+        slots = torch.arange(batch, dtype=torch.int32)
+        gens = torch.full((batch,), 7, dtype=torch.int64)
+        live = torch.tensor([batch], dtype=torch.int32)
+        logits = (torch.randn((batch, depth, vocab), generator=gen) * 0.1).to(torch.bfloat16)
+        pending = torch.arange(batch, dtype=torch.int64) + 5
+        seeds = state.seed[:batch] ^ draft_domain
+        offsets = torch.full((batch,), 12, dtype=torch.int64)
+        probs = torch.empty((batch, depth, vocab), dtype=torch.float32)
+        valid = torch.empty((batch, depth), dtype=torch.bool)
+        tokens = torch.zeros((batch, depth), dtype=torch.int64)
+        # Intentionally pass a narrower dummy candidates tensor to verify drafts_cols derives from tokens.
+        dummy_candidates = torch.zeros((batch, 1), dtype=torch.int64)
+
+        op = vs.PreparedVocabularySoftmax(
+            logits, probs, valid, state, slots, gens, live, dummy_candidates,
+            start=0, runtime=None, session=None, coordinator=None, name=f"func.markov.b{batch}",
+            embedding=emb, head=head, pending=pending, seeds=seeds, offsets=offsets,
+            tokens=tokens, stage_rows=False,
+        )
+        assert op.drafts_cols == depth
+        assert not op.stage_rows
+        op.prepare()
+        op()
+        expected_q = probs.clone()
+        expected_v = valid.clone()
+        expected_t = tokens.clone()
+        assert (expected_t[:, 0] != 0).any() and (expected_t[:, 0] != vocab - 1).any()
+
+        op.functional()
+        stale_zeros = torch.zeros_like(expected_t)
+        out_q, out_v, out_t = op.run(
+            logits, stale_zeros, pending=pending, seeds=seeds, offsets=offsets,
+        )
+        torch.testing.assert_close(out_q, expected_q, rtol=0, atol=0)
+        assert torch.equal(out_v, expected_v)
+        assert torch.equal(out_t, expected_t)
+
+        # Also verify run_step() when candidates is distinct and poisoned from tokens.
+        poison = torch.full_like(expected_t, vocab - 1)
+        step_q = torch.empty_like(expected_q)
+        step_v = torch.empty_like(expected_v)
+        step_t = torch.full_like(expected_t, -1)
+        for s in range(depth):
+            op.run_step(
+                s, logits, poison, pending=pending, seeds=seeds, offsets=offsets,
+                probabilities=step_q, valid=step_v, tokens=step_t,
+            )
+        assert torch.equal(step_v, expected_v)
+        assert torch.equal(step_t, expected_t)
+
+    # Case 2: non-neutral presence penalty across steps with tokens=None and stale candidates
+    # (both markov=False and markov=True with stage_rows=True).
+    batch = 2
+    for use_markov in (False, True):
+        state = _fake_request_state(batch, vocab)
+        state.parameters[:batch, 0] = 0.0  # greedy
+        state.parameters[:batch, 4] = 8.0  # strong presence penalty forces distinct tokens each step
+        slots = torch.arange(batch, dtype=torch.int32)
+        gens = torch.full((batch,), 7, dtype=torch.int64)
+        live = torch.tensor([batch], dtype=torch.int32)
+        base_row = torch.linspace(0.0, 2.0, vocab, dtype=torch.float32)
+        logits = base_row.view(1, 1, vocab).expand(batch, depth, vocab).contiguous()
+        if use_markov:
+            logits = logits.to(torch.bfloat16)
+        pending = torch.zeros((batch,), dtype=torch.int64)
+        seeds = state.seed[:batch] ^ draft_domain
+        offsets = torch.zeros((batch,), dtype=torch.int64)
+        probs = torch.empty((batch, depth, vocab), dtype=torch.float32)
+        valid = torch.empty((batch, depth), dtype=torch.bool)
+        tokens = torch.zeros((batch, depth), dtype=torch.int64)
+        zero_emb = torch.zeros((vocab, rank), dtype=torch.bfloat16) if use_markov else None
+        zero_head = torch.zeros((vocab, rank), dtype=torch.bfloat16) if use_markov else None
+
+        op = vs.PreparedVocabularySoftmax(
+            logits, probs, valid, state, slots, gens, live, tokens,
+            start=0, runtime=None, session=None, coordinator=None, name=f"func.pen.m{int(use_markov)}",
+            embedding=zero_emb, head=zero_head, pending=pending if use_markov else None,
+            seeds=seeds, offsets=offsets, tokens=tokens, stage_rows=use_markov,
+        )
+        op.prepare()
+        op()
+        expected_q = probs.clone()
+        expected_v = valid.clone()
+        expected_t = tokens.clone()
+        # With strong presence penalty and identical base logits, step 0..2 must pick distinct tokens.
+        assert expected_t[0, 0].item() != expected_t[0, 1].item()
+        assert expected_t[0, 1].item() != expected_t[0, 2].item()
+
+        op.functional()
+        out_q, out_v, out_t = op.run(
+            logits, torch.zeros_like(expected_t),
+            pending=pending if use_markov else None,
+            seeds=seeds, offsets=offsets,
+        )
+        torch.testing.assert_close(out_q, expected_q, rtol=0, atol=0)
+        assert torch.equal(out_v, expected_v)
+        assert torch.equal(out_t, expected_t)
 
 
 def _check_run_step_bidirectional_gate_abi(vs, draft_domain):
