@@ -2551,7 +2551,9 @@ class PreparedVocabularySoftmax:
         gathered = scratch["gathered"]
         raw_partials = scratch.get("raw_partials")
 
-        if step == 0 and self._stage_pending_op is not None and staged is not None and pending is not None:
+        if step == 0 and self._stage_pending_op is not None:
+            if staged is None or pending is None:
+                raise ValueError("vocabulary softmax staged Markov step 0 requires pending and staged")
             _launch_op(
                 self._stage_pending_op,
                 (
@@ -2703,6 +2705,18 @@ class PreparedVocabularySoftmax:
             raise ValueError("vocabulary softmax run_step() does not support row_offsets")
         if self.has_raw_lse:
             raise ValueError("vocabulary softmax run_step() does not support raw_lse")
+        if (token_limits is not None) != self.has_limits:
+            raise ValueError("vocabulary softmax token_limits must match the prepared contract")
+        if self.is_proposal and seeds is None:
+            raise ValueError("vocabulary softmax proposal mode requires seeds")
+        if self.is_proposal and offsets is None:
+            raise ValueError("vocabulary softmax proposal mode requires offsets")
+        if self.is_proposal and tokens is None:
+            raise ValueError("vocabulary softmax proposal run_step() requires tokens")
+        if self.markov and step == 0 and pending is None:
+            raise ValueError("vocabulary softmax Markov step 0 requires pending")
+        if self.stage_rows and staged is None:
+            raise ValueError("vocabulary softmax stage_rows run_step() requires staged")
         if self._grammar_wait is not None and logits.device.type == "cuda":
             self._grammar_wait(logits)
         scratch = self._allocate_scratch(logits.device) if self.scratch is None else self.scratch
@@ -2710,8 +2724,6 @@ class PreparedVocabularySoftmax:
             probabilities = torch.empty((self.batch, self.width, self.local), dtype=torch.float32, device=logits.device)
         if valid is None:
             valid = torch.empty((self.batch, self.width), dtype=torch.bool, device=logits.device)
-        if tokens is None:
-            tokens = candidates
         if self.has_masses and tile_masses is None:
             tile_masses = torch.empty(
                 (self.batch, self.width, self.finish_blocks), dtype=torch.float32, device=logits.device
@@ -2766,6 +2778,14 @@ class PreparedVocabularySoftmax:
             raise ValueError("vocabulary softmax sample_indices must match the prepared contract")
         if (sample_limits is not None) != self.has_indices:
             raise ValueError("vocabulary softmax sample_limits must match the prepared contract")
+        if (token_limits is not None) != self.has_limits:
+            raise ValueError("vocabulary softmax token_limits must match the prepared contract")
+        if self.is_proposal and seeds is None:
+            raise ValueError("vocabulary softmax proposal mode requires seeds")
+        if self.is_proposal and offsets is None:
+            raise ValueError("vocabulary softmax proposal mode requires offsets")
+        if self.markov and pending is None:
+            raise ValueError("vocabulary softmax Markov mode requires pending")
         device = logits.device
         if self._grammar_wait is not None and device.type == "cuda":
             self._grammar_wait(logits)
@@ -2789,12 +2809,8 @@ class PreparedVocabularySoftmax:
             staged = scratch.get("staged")
 
         if self.step_gated:
-            step_gates = (
-                self.prepare_proposal_step_gates(
-                    token_limits, valid=valid, tokens=tokens, confidence=confidence
-                )
-                if token_limits is not None
-                else self._always_open_gates
+            step_gates = self.prepare_proposal_step_gates(
+                token_limits, valid=valid, tokens=tokens, confidence=confidence
             )
         else:
             step_gates = None
@@ -3222,6 +3238,7 @@ class PreparedVocabularyBlockVerification:
         sample_limits: torch.Tensor | None = None,
     ) -> SpeculativeAcceptance:
         """Execute functional block verification and return a fresh SpeculativeAcceptance."""
+        needs_draft = not self.point_mass_proposal and self.width > 1
         if (sample_indices is not None) != self.has_indices:
             raise ValueError("vocabulary verification sample_indices must match the prepared contract")
         if (sample_limits is not None) != self.has_indices:
@@ -3230,6 +3247,14 @@ class PreparedVocabularyBlockVerification:
             raise ValueError("vocabulary verification token_limits must match the prepared contract")
         if (target_norm_stats is not None) != self.deferred_norm:
             raise ValueError("vocabulary verification target_norm_stats must match the prepared contract")
+        if needs_draft and draft_probabilities is None:
+            raise ValueError("vocabulary verification requires draft_probabilities")
+        if self.deferred_norm and needs_draft and draft_norm_stats is None:
+            raise ValueError("vocabulary verification deferred normalization requires draft_norm_stats")
+        if self.precomputed_masses and target_tile_masses is None:
+            raise ValueError("vocabulary verification precomputed masses requires target_tile_masses")
+        if self.precomputed_masses and needs_draft and draft_tile_masses is None:
+            raise ValueError("vocabulary verification precomputed masses requires draft_tile_masses")
         device = target_probabilities.device
         scratch = (
             {k: torch.empty(shape, dtype=dtype, device=device) for k, (shape, dtype) in self.scratch_spec.items()}

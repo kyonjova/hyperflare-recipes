@@ -496,6 +496,51 @@ def test_run_and_run_step_fail_closed_contract_validation(monkeypatch):
     with pytest.raises(ValueError, match="raw_lse"):
         op_lse.run_step(0, logits, drafts, probabilities=probs, valid=valid)
 
+    # Prepared without token_limits: passing token_limits fails closed in run() and run_step().
+    limits = torch.full((batch,), width, dtype=torch.int32)
+    with pytest.raises(ValueError, match="token_limits"):
+        op_no_ro.run(logits, drafts, probabilities=probs, valid=valid, token_limits=limits)
+    with pytest.raises(ValueError, match="token_limits"):
+        op_no_ro.run_step(0, logits, drafts, probabilities=probs, valid=valid, token_limits=limits)
+
+    # Prepared proposal with token_limits + Markov + stage_rows: missing required operands fail closed.
+    rank = 16
+    emb = torch.zeros((vocab, rank), dtype=torch.bfloat16)
+    head = torch.zeros((vocab, rank), dtype=torch.bfloat16)
+    pending = torch.zeros((batch,), dtype=torch.int64)
+    seeds = torch.zeros((batch,), dtype=torch.int64)
+    offsets = torch.zeros((batch,), dtype=torch.int64)
+    tokens = torch.zeros((batch, width), dtype=torch.int64)
+    staged = torch.zeros((width, batch, rank), dtype=torch.bfloat16)
+    op_prop = vs.PreparedVocabularySoftmax(
+        logits.bfloat16(), probs, valid, state, slots, gens, live, tokens,
+        start=0, runtime=None, session=None, coordinator=None, name="contract.prop",
+        embedding=emb, head=head, pending=pending, seeds=seeds, offsets=offsets,
+        tokens=tokens, token_limits=limits, stage_rows=True,
+    )
+    op_prop.prepare()
+    op_prop.functional()
+    with pytest.raises(ValueError, match="token_limits"):
+        op_prop.run(logits.bfloat16(), tokens, pending=pending, seeds=seeds, offsets=offsets)
+    with pytest.raises(ValueError, match="token_limits"):
+        op_prop.run_step(0, logits.bfloat16(), tokens, pending=pending, seeds=seeds, offsets=offsets, tokens=tokens, staged=staged)
+    with pytest.raises(ValueError, match="seeds"):
+        op_prop.run(logits.bfloat16(), tokens, pending=pending, offsets=offsets, token_limits=limits)
+    with pytest.raises(ValueError, match="offsets"):
+        op_prop.run(logits.bfloat16(), tokens, pending=pending, seeds=seeds, token_limits=limits)
+    with pytest.raises(ValueError, match="pending"):
+        op_prop.run(logits.bfloat16(), tokens, seeds=seeds, offsets=offsets, token_limits=limits)
+    with pytest.raises(ValueError, match="seeds"):
+        op_prop.run_step(0, logits.bfloat16(), tokens, pending=pending, offsets=offsets, tokens=tokens, token_limits=limits, staged=staged)
+    with pytest.raises(ValueError, match="offsets"):
+        op_prop.run_step(0, logits.bfloat16(), tokens, pending=pending, seeds=seeds, tokens=tokens, token_limits=limits, staged=staged)
+    with pytest.raises(ValueError, match="tokens"):
+        op_prop.run_step(0, logits.bfloat16(), tokens, pending=pending, seeds=seeds, offsets=offsets, token_limits=limits, staged=staged)
+    with pytest.raises(ValueError, match="pending"):
+        op_prop.run_step(0, logits.bfloat16(), tokens, seeds=seeds, offsets=offsets, tokens=tokens, token_limits=limits, staged=staged)
+    with pytest.raises(ValueError, match="staged"):
+        op_prop.run_step(0, logits.bfloat16(), tokens, pending=pending, seeds=seeds, offsets=offsets, tokens=tokens, token_limits=limits)
+
     # PreparedVocabularyBlockVerification.run() fails closed on prepared-contract mismatches.
     from hyperflare_recipes.components.speculation import SpeculativeRngState
 
@@ -503,9 +548,10 @@ def test_run_and_run_step_fail_closed_contract_validation(monkeypatch):
     draft_probs = torch.zeros((batch, width - 1, vocab), dtype=torch.float32)
     draft_valid = torch.ones((batch, width - 1), dtype=torch.bool)
     target_valid = torch.ones((batch, width), dtype=torch.bool)
-    limits = torch.full((batch,), width, dtype=torch.int32)
     target_ns = torch.zeros((batch, width, vs.NORM_STATS_WORDS), dtype=torch.float32)
     draft_ns = torch.zeros((batch, width - 1, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    target_tm = torch.zeros((batch, width, 1), dtype=torch.float32)
+    draft_tm = torch.zeros((batch, width - 1, 1), dtype=torch.float32)
 
     v_plain = vs.PreparedVocabularyBlockVerification(
         draft_probs, drafts, probs, state, slots, gens, live,
@@ -522,6 +568,8 @@ def test_run_and_run_step_fail_closed_contract_validation(monkeypatch):
         v_plain.run(draft_probs, drafts, probs, draft_valid, target_valid, token_limits=limits)
     with pytest.raises(ValueError, match="target_norm_stats"):
         v_plain.run(draft_probs, drafts, probs, draft_valid, target_valid, target_norm_stats=target_ns)
+    with pytest.raises(ValueError, match="draft_probabilities"):
+        v_plain.run(None, drafts, probs, draft_valid, target_valid)
 
     v_full = vs.PreparedVocabularyBlockVerification(
         draft_probs, drafts, compact_probs, state, slots, gens, live,
@@ -556,6 +604,56 @@ def test_run_and_run_step_fail_closed_contract_validation(monkeypatch):
             token_limits=limits, draft_norm_stats=draft_ns,
             sample_indices=sample_indices, sample_limits=sample_limits,
         )
+    with pytest.raises(ValueError, match="draft_norm_stats"):
+        v_full.run(
+            draft_probs, drafts, compact_probs, draft_valid, target_valid,
+            token_limits=limits, target_norm_stats=target_ns,
+            sample_indices=sample_indices, sample_limits=sample_limits,
+        )
+
+    v_masses = vs.PreparedVocabularyBlockVerification(
+        draft_probs, drafts, probs, state, slots, gens, live,
+        start=0, runtime=None, session=None, coordinator=None, name="verify.contract.masses",
+        rng=rng, draft_valid=draft_valid, target_valid=target_valid,
+        draft_tile_masses=draft_tm, target_tile_masses=target_tm,
+    )
+    assert v_masses.precomputed_masses
+    v_masses.prepare()
+    v_masses.functional()
+    with pytest.raises(ValueError, match="target_tile_masses"):
+        v_masses.run(draft_probs, drafts, probs, draft_valid, target_valid, draft_tile_masses=draft_tm)
+    with pytest.raises(ValueError, match="draft_tile_masses"):
+        v_masses.run(draft_probs, drafts, probs, draft_valid, target_valid, target_tile_masses=target_tm)
+
+    # point_mass_proposal=True and width == 1 do not require draft operands in run().
+    monkeypatch.setattr(vs, "_launch_op", lambda kernel_op, args: None)
+    monkeypatch.setattr(vs, "_call_exchange", lambda ex, pkt, output=None, gate=None: output)
+    v_pm = vs.PreparedVocabularyBlockVerification(
+        None, drafts, probs, state, slots, gens, live,
+        start=0, runtime=None, session=None, coordinator=None, name="verify.contract.pm",
+        rng=rng, draft_valid=draft_valid, target_valid=target_valid,
+        target_tile_masses=target_tm, point_mass_proposal=True,
+    )
+    v_pm.prepare()
+    v_pm.functional()
+    v_pm.run(None, drafts, probs, draft_valid, target_valid, target_tile_masses=target_tm)
+    with pytest.raises(ValueError, match="target_tile_masses"):
+        v_pm.run(None, drafts, probs, draft_valid, target_valid)
+
+    w1_probs = torch.zeros((batch, 1, vocab), dtype=torch.float32)
+    w1_drafts = torch.zeros((batch, 0), dtype=torch.int64)
+    w1_dvalid = torch.ones((batch, 0), dtype=torch.bool)
+    w1_tvalid = torch.ones((batch, 1), dtype=torch.bool)
+    w1_tns = torch.zeros((batch, 1, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    v_w1 = vs.PreparedVocabularyBlockVerification(
+        None, w1_drafts, w1_probs, state, slots, gens, live,
+        start=0, runtime=None, session=None, coordinator=None, name="verify.contract.w1",
+        rng=rng, draft_valid=w1_dvalid, target_valid=w1_tvalid,
+        target_norm_stats=w1_tns,
+    )
+    v_w1.prepare()
+    v_w1.functional()
+    v_w1.run(None, w1_drafts, w1_probs, w1_dvalid, w1_tvalid, target_norm_stats=w1_tns)
 
 
 def test_functional_scratch_excludes_step_gates_and_raw_lse_stage_rows_guard(monkeypatch):
