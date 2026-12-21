@@ -874,3 +874,14 @@
     `split_down=True` once open PR `#598` settles). Close once
     exported-core parity and matched throughput measurements pass across those
     topologies.
+
+[ ] Qualify DeepSeek-V4.1 decode, verify, and draft exact SM reservation
+    (`exact_reserve_sms=mode in ("decode", "verify", "draft")` in
+    `hyperflare_recipes/recipes/deepseek41/decoder.py`) with full Layer-3
+    `ignition export` and live `flare run CORE` multi-GPU TP serving across
+    RoCE SM121 and PCIe DMA SM120/SM103 topologies; CPU reservation contracts,
+    `packed_engram_blk0_prefetches` prefill-only / fail-closed checks, and
+    single-GPU GB10 CUDA Graph parity and combined `ConcurrentSharedExpert`
+    timings are verified. Close when exported-core multi-GPU decode, verify,
+    and draft serving pass deadlock, numerical parity, and A/B throughput
+    checks on target topologies.
