@@ -2539,13 +2539,31 @@ def _preflight_exl3_engram_tables(metadata_path: Path, manifest) -> None:
 
 @torch.no_grad()
 @with_autotune_effort
+def rebuild_rank(importer, config, *, rank, group, progress=None, core_storage=None):
+    """Rebuild one tensor-parallel rank from a verified `PreparedWeightImporter` without HF shards."""
+    return _prepare_rank_impl(
+        None, config, rank=rank, group=group, progress=progress,
+        core_storage=core_storage, importer=importer,
+    )
+
+
+@torch.no_grad()
+@with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=None):
+    return _prepare_rank_impl(
+        snapshot, config, rank=rank, group=group, progress=progress,
+        core_storage=core_storage, importer=None,
+    )
+
+
+def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_storage=None, importer=None):
     if config.sm103 is not None:
+        if importer is not None:
+            raise ValueError("DeepSeek V4.1 prepared-weight rebuild is not supported on SM103")
         return _prepare_reference_rank(snapshot, config, rank=rank, group=group,
                                        progress=progress, core_storage=core_storage)
     if core_storage is None:
         raise ValueError("DeepSeek preparation requires core storage")
-    snapshot = Path(snapshot).resolve()
     shard = TensorParallelShard(rank, len(config.devices))
     lcm_shards = config.lcm_shards
     if lcm_shards is None:
@@ -2557,11 +2575,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
     policy = config.policy
-    with phase(progress, "Inspect checkpoint"):
-        manifest = inspect_indexed_checkpoint(snapshot)
-    metadata_path = manifest.metadata_path
-    from hyperflare_recipes.components.model import validate_max_position_embeddings
-    validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4.1")
     coordinator = CollectivePreparation(group) if group is not None else None
     load_engram_full = (
         shard.world_size > 1
@@ -2575,148 +2588,211 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     from .exl3 import is_exl3_quantization
     from .trellismx import resolve_trellismx_source, trellismx_predictor_model_tag
 
+    rebuild_asset_dir = None
+    manifest = None
+    metadata_path = None
     is_exl3 = config.is_exl3
-    if not is_exl3:
-        cfg_file = metadata_path / "config.json"
-        if cfg_file.is_file():
-            is_exl3 = is_exl3_quantization(json.loads(cfg_file.read_text()).get("quantization_config"))
-    if is_exl3:
-        if is_sm103(device):
-            raise ValueError(
-                "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
-            )
-        if config.tiered_moe_offload.uses_shared_extents:
-            raise ValueError(
-                "DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload or --offload-extents-dir"
-            )
-        _preflight_exl3_engram_tables(metadata_path, manifest)
-    tmx_source = (
-        None
-        if is_exl3
-        else (
-            config.trellismx_source
-            if config.trellismx_source is not None
-            else resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
-        )
-    )
-    model_tag = trellismx_predictor_model_tag(tmx_source)
-    offload_params = config.tiered_moe_offload
-    if tmx_source is not None and offload_params.enabled:
-        offload_params = replace(
-            offload_params,
-            default_predictor_model=model_tag,
-            default_multi_gpu_predictor="none",
-        )
-    base_offload_params = offload_params
-    export_opts = core_snapshot._OPTIONS.get()
-    if config.tuning_replica is None or config.tuning_replica.index == 0:
-        offload_params = _resolve_resident_canonical_offload_params(
-            offload_params,
-            lcm_shards=lcm_shards,
-            lcm_atom_dir=None if export_opts is None else getattr(export_opts, "lcm_atom_dir", None),
-            tmx_source=tmx_source,
-            device_capability=lambda: torch.cuda.get_device_capability(device),
-            is_exl3=is_exl3,
-            tuning_replica=config.tuning_replica,
-        )
-    tiered = TieredMoeAttachment.configure(
-        offload_params,
-        model_tag=model_tag,
-        num_layers=40,
-        num_experts=384,
-        hidden_size=5120,
-        intermediate_size=2304 // shard.world_size,
-        top_k=6,
-        kernel_cache=config.kernel_cache,
-        manifest=manifest,
-        group=group,
-        checkpoint_key_salt=tmx_source.manifest_sha256 if tmx_source is not None else None,
-        external_experts=tmx_source is not None,
-        s_active_decode=128,
-        s_active_prefill=128,
-        router_score_mode="sqrtsoftplus",
-        k_dma=1,
-        k_nvme=4,
-        rank=shard.rank,
-        world_size=shard.world_size,
-        lcm_shards=lcm_shards,
-    )
-    if offload_params is not base_offload_params and tiered.shares_resident_slabs and progress is not None:
-        progress(f"Canonical resident MXFP4 expert atom sharing: LCM={lcm_shards}")
+    tmx_source = None
     dfly_identity = None
-    with core_storage.transient():
-        peers = (
-            None
-            if group is None or coordinator is None or coordinator.spans_hosts or core_storage.peer_storage is None
-            else (group, core_storage.peer_storage)
-        )
-        weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
-                                    dspark=config.dspark and not config.is_dfly2,
-                                    confidence=config.draft_tokens > 0 and not config.is_dfly2,
-                                    expert_scale_compression=config.expert_scale_compression,
-                                    draft_head_quantization=None if config.is_dfly2 else config.draft_head_quantization,
-                                    markov_head_quantization=None if config.is_dfly2 else config.markov_head_quantization,
-                                    vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
-                                    engram_full_projection=load_engram_full,
-                                    row_shard_attention=config.row_shard_attention,
-                                    zero_rep_attention=config.parameters.zero_rep_attention,
-                                    shard_embed_tokens=config.parameters.shard_embed_tokens,
-                                    tiered_packer=tiered.packer,
-                                    share_expert_slabs=tiered.shares_resident_slabs,
-                                    steering_sidecar=config.steering_sidecar,
-                                    lcm_shards=lcm_shards,
-                                    trellismx_source=tmx_source,
-                                    host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
-                                    policy=policy,
-                                    peers=peers)
-        if config.is_dfly2:
-            from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
-            from .config import (
-                DFLY2_ALLOW_PATTERNS,
-                DFLY2_DRAFT_DIRECTORY,
-                DFLY2_REPOSITORY,
-                DFLY2_REVISION,
-            )
 
-            dfly_snapshot = resolve_draft_snapshot(
-                config.draft_checkpoint,
-                repository=DFLY2_REPOSITORY,
-                revision=DFLY2_REVISION,
-                rank=rank,
-                hosts=config.hosts,
-                allow_patterns=DFLY2_ALLOW_PATTERNS,
-                allow_sharded=True,
-                local_subdir=snapshot / DFLY2_DRAFT_DIRECTORY,
-                expect_local_subdir=config.draft_is_embedded,
-            ).resolve()
-            dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
-            dfly_identity = {
-                "config": json.loads((dfly_manifest.metadata_path / "config.json").read_text()),
-                "headers": [s.header_sha256 for s in dfly_manifest.shards],
-                "body_quantization": config.draft_body_quantization,
-                "head_quantization": config.draft_head_quantization,
-            }
-            del dfly_manifest
-            dfly_cfg = DFly2Config.load(dfly_snapshot, weights.config)
-            dfly_model_cfg = replace(weights.config, draft_override=dfly_cfg)
-            dfly_weights = DFly2Weights.load(
-                dfly_snapshot, dfly_model_cfg, device, shard=shard, target_head=weights.head,
-                progress=progress, expert_scale_compression=config.expert_scale_compression,
-                draft_head_quantization=config.draft_head_quantization,
-                draft_body_quantization=config.draft_body_quantization,
-            )
-            weights = replace(
-                weights,
-                config=dfly_model_cfg,
-                draft=dfly_weights,
-                allocated_bytes=weights.allocated_bytes + dfly_weights.allocated_bytes,
-            )
-            annotate_deepseek41_weights(
-                weights,
-                lcm_shards=lcm_shards,
-                vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
-            )
+    if importer is not None:
+        from .prepared_weights import load_prepared_model_weights, reconstruct_model_config
+
+        if config.tiered_moe_offload.enabled:
+            raise ValueError("DeepSeek V4.1 prepared-weight rebuild does not support tiered MoE offload")
+        if config.is_dfly2:
+            raise ValueError("DeepSeek V4.1 prepared-weight rebuild does not support DFly2 draft models yet")
+        model_config = reconstruct_model_config(importer, rank=shard.rank)
+        tiered = TieredMoeAttachment.configure(
+            config.tiered_moe_offload,
+            model_tag="deepseek41",
+            num_layers=40,
+            num_experts=384,
+            hidden_size=5120,
+            intermediate_size=2304 // shard.world_size,
+            top_k=6,
+            kernel_cache=config.kernel_cache,
+            manifest=None,
+            group=group,
+            checkpoint_key_salt=None,
+            external_experts=False,
+            s_active_decode=128,
+            s_active_prefill=128,
+            router_score_mode="sqrtsoftplus",
+            k_dma=1,
+            k_nvme=4,
+            rank=shard.rank,
+            world_size=shard.world_size,
+            lcm_shards=lcm_shards,
+        )
+        weights = load_prepared_model_weights(
+            importer,
+            model_config,
+            device,
+            shard=shard,
+            dspark=config.dspark and not config.is_dfly2,
+            confidence=config.draft_tokens > 0 and not config.is_dfly2,
+            expert_scale_compression=config.expert_scale_compression,
+            draft_head_quantization=None if config.is_dfly2 else config.draft_head_quantization,
+            markov_head_quantization=None if config.is_dfly2 else config.markov_head_quantization,
+            vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
+            row_shard_attention=config.row_shard_attention,
+            zero_rep_attention=config.parameters.zero_rep_attention,
+            shard_embed_tokens=config.parameters.shard_embed_tokens,
+            steering_sidecar=config.steering_sidecar,
+            lcm_shards=lcm_shards,
+            host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
+            policy=policy,
+            progress=progress,
+        )
         release_unused()
+    else:
+        snapshot = Path(snapshot).resolve()
+        with phase(progress, "Inspect checkpoint"):
+            manifest = inspect_indexed_checkpoint(snapshot)
+        metadata_path = manifest.metadata_path
+        from hyperflare_recipes.components.model import validate_max_position_embeddings
+        validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4.1")
+        if not is_exl3:
+            cfg_file = metadata_path / "config.json"
+            if cfg_file.is_file():
+                is_exl3 = is_exl3_quantization(json.loads(cfg_file.read_text()).get("quantization_config"))
+        if is_exl3:
+            if is_sm103(device):
+                raise ValueError(
+                    "DeepSeek V4.1 EXL3 checkpoints are not supported on SM103; select SM120 or SM121 GPUs"
+                )
+            if config.tiered_moe_offload.uses_shared_extents:
+                raise ValueError(
+                    "DeepSeek V4.1 EXL3 checkpoints do not support tiered MoE offload or --offload-extents-dir"
+                )
+            _preflight_exl3_engram_tables(metadata_path, manifest)
+        tmx_source = (
+            None
+            if is_exl3
+            else (
+                config.trellismx_source
+                if config.trellismx_source is not None
+                else resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
+            )
+        )
+        model_tag = trellismx_predictor_model_tag(tmx_source)
+        offload_params = config.tiered_moe_offload
+        if tmx_source is not None and offload_params.enabled:
+            offload_params = replace(
+                offload_params,
+                default_predictor_model=model_tag,
+                default_multi_gpu_predictor="none",
+            )
+        base_offload_params = offload_params
+        export_opts = core_snapshot._OPTIONS.get()
+        if config.tuning_replica is None or config.tuning_replica.index == 0:
+            offload_params = _resolve_resident_canonical_offload_params(
+                offload_params,
+                lcm_shards=lcm_shards,
+                lcm_atom_dir=None if export_opts is None else getattr(export_opts, "lcm_atom_dir", None),
+                tmx_source=tmx_source,
+                device_capability=lambda: torch.cuda.get_device_capability(device),
+                is_exl3=is_exl3,
+                tuning_replica=config.tuning_replica,
+            )
+        tiered = TieredMoeAttachment.configure(
+            offload_params,
+            model_tag=model_tag,
+            num_layers=40,
+            num_experts=384,
+            hidden_size=5120,
+            intermediate_size=2304 // shard.world_size,
+            top_k=6,
+            kernel_cache=config.kernel_cache,
+            manifest=manifest,
+            group=group,
+            checkpoint_key_salt=tmx_source.manifest_sha256 if tmx_source is not None else None,
+            external_experts=tmx_source is not None,
+            s_active_decode=128,
+            s_active_prefill=128,
+            router_score_mode="sqrtsoftplus",
+            k_dma=1,
+            k_nvme=4,
+            rank=shard.rank,
+            world_size=shard.world_size,
+            lcm_shards=lcm_shards,
+        )
+        if offload_params is not base_offload_params and tiered.shares_resident_slabs and progress is not None:
+            progress(f"Canonical resident MXFP4 expert atom sharing: LCM={lcm_shards}")
+        with core_storage.transient():
+            peers = (
+                None
+                if group is None or coordinator is None or coordinator.spans_hosts or core_storage.peer_storage is None
+                else (group, core_storage.peer_storage)
+            )
+            weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
+                                        dspark=config.dspark and not config.is_dfly2,
+                                        confidence=config.draft_tokens > 0 and not config.is_dfly2,
+                                        expert_scale_compression=config.expert_scale_compression,
+                                        draft_head_quantization=None if config.is_dfly2 else config.draft_head_quantization,
+                                        markov_head_quantization=None if config.is_dfly2 else config.markov_head_quantization,
+                                        vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
+                                        engram_full_projection=load_engram_full,
+                                        row_shard_attention=config.row_shard_attention,
+                                        zero_rep_attention=config.parameters.zero_rep_attention,
+                                        shard_embed_tokens=config.parameters.shard_embed_tokens,
+                                        tiered_packer=tiered.packer,
+                                        share_expert_slabs=tiered.shares_resident_slabs,
+                                        steering_sidecar=config.steering_sidecar,
+                                        lcm_shards=lcm_shards,
+                                        trellismx_source=tmx_source,
+                                        host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
+                                        policy=policy,
+                                        peers=peers)
+            if config.is_dfly2:
+                from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
+                from .config import (
+                    DFLY2_ALLOW_PATTERNS,
+                    DFLY2_DRAFT_DIRECTORY,
+                    DFLY2_REPOSITORY,
+                    DFLY2_REVISION,
+                )
+
+                dfly_snapshot = resolve_draft_snapshot(
+                    config.draft_checkpoint,
+                    repository=DFLY2_REPOSITORY,
+                    revision=DFLY2_REVISION,
+                    rank=rank,
+                    hosts=config.hosts,
+                    allow_patterns=DFLY2_ALLOW_PATTERNS,
+                    allow_sharded=True,
+                    local_subdir=snapshot / DFLY2_DRAFT_DIRECTORY,
+                    expect_local_subdir=config.draft_is_embedded,
+                ).resolve()
+                dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
+                dfly_identity = {
+                    "config": json.loads((dfly_manifest.metadata_path / "config.json").read_text()),
+                    "headers": [s.header_sha256 for s in dfly_manifest.shards],
+                    "body_quantization": config.draft_body_quantization,
+                    "head_quantization": config.draft_head_quantization,
+                }
+                del dfly_manifest
+                dfly_cfg = DFly2Config.load(dfly_snapshot, weights.config)
+                dfly_model_cfg = replace(weights.config, draft_override=dfly_cfg)
+                dfly_weights = DFly2Weights.load(
+                    dfly_snapshot, dfly_model_cfg, device, shard=shard, target_head=weights.head,
+                    progress=progress, expert_scale_compression=config.expert_scale_compression,
+                    draft_head_quantization=config.draft_head_quantization,
+                    draft_body_quantization=config.draft_body_quantization,
+                )
+                weights = replace(
+                    weights,
+                    config=dfly_model_cfg,
+                    draft=dfly_weights,
+                    allocated_bytes=weights.allocated_bytes + dfly_weights.allocated_bytes,
+                )
+                annotate_deepseek41_weights(
+                    weights,
+                    lcm_shards=lcm_shards,
+                    vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
+                )
+            release_unused()
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     if progress is not None:
         progress("Target head: BF16 checkpoint weights with FP32 accumulation and logits")
@@ -2741,19 +2817,36 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     sequence = persistent_zeros(1, torch.int64, device)
     frame = persistent_zeros(1, torch.int32, device)
     grammar_readiness = grammar_delivery_enabled(shard=shard)
-    tables = Tables.prepare(
-        manifest,
-        weights.config,
-        tokens=max(config.prefill_chunk_size, config.decode_tokens),
-        device=device,
-        sequence=sequence,
-        frame=frame,
-        host_allocator=core_storage.host_allocate,
-        progress=progress,
-        shard=shard,
-        lcm_shards=lcm_shards,
-        extra_readiness_intervals=int(grammar_readiness),
-        engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
+    tables = (
+        Tables.prepare_from_core(
+            importer,
+            weights.config,
+            tokens=max(config.prefill_chunk_size, config.decode_tokens),
+            device=device,
+            sequence=sequence,
+            frame=frame,
+            host_allocator=core_storage.host_allocate,
+            progress=progress,
+            shard=shard,
+            lcm_shards=lcm_shards,
+            extra_readiness_intervals=int(grammar_readiness),
+            engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
+        )
+        if importer is not None
+        else Tables.prepare(
+            manifest,
+            weights.config,
+            tokens=max(config.prefill_chunk_size, config.decode_tokens),
+            device=device,
+            sequence=sequence,
+            frame=frame,
+            host_allocator=core_storage.host_allocate,
+            progress=progress,
+            shard=shard,
+            lcm_shards=lcm_shards,
+            extra_readiness_intervals=int(grammar_readiness),
+            engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
+        )
     )
     with phase(progress, "Allocate model state and collectives"):
         layout = continuation_layout(weights.config, dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
@@ -2880,17 +2973,30 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             lcm_shards=lcm_shards,
             trellismx=tmx_source is not None,
         )
-        tuning_payload = _preparation_identity_payload(
-            json.loads((metadata_path / "config.json").read_text()),
-            [s.header_sha256 for s in manifest.shards],
-            world_size=shard.world_size,
-            expert_scale_compression=effective_scale_compression,
-            trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
-            dfly_identity=dfly_identity,
-            steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
-            embedding_rows=weights.embedding.shape[0] if config.parameters.shard_embed_tokens else None,
-            zero_rep_attention=config.parameters.zero_rep_attention,
-        )
+        if importer is not None:
+            tuning_payload = _preparation_identity_payload(
+                {"core_id": importer.core_id, "deployment_id": importer.deployment_id},
+                [importer.core_id],
+                world_size=shard.world_size,
+                expert_scale_compression=effective_scale_compression,
+                trellismx_manifest_sha256=None,
+                dfly_identity=None,
+                steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
+                embedding_rows=weights.embedding.shape[0] if config.parameters.shard_embed_tokens else None,
+                zero_rep_attention=config.parameters.zero_rep_attention,
+            )
+        else:
+            tuning_payload = _preparation_identity_payload(
+                json.loads((metadata_path / "config.json").read_text()),
+                [s.header_sha256 for s in manifest.shards],
+                world_size=shard.world_size,
+                expert_scale_compression=effective_scale_compression,
+                trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
+                dfly_identity=dfly_identity,
+                steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
+                embedding_rows=weights.embedding.shape[0] if config.parameters.shard_embed_tokens else None,
+                zero_rep_attention=config.parameters.zero_rep_attention,
+            )
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
         if getattr(weights, "vision_host_region", None) is not None:
@@ -3539,13 +3645,30 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if group is not None:
         torch.distributed.barrier(group=group)
     free, total = torch.cuda.mem_get_info(device)
-    assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
+    if importer is not None:
+        import tempfile
+
+        rebuild_asset_dir = tempfile.TemporaryDirectory(prefix="flare-rebuild-assets-")
+        assets = importer.materialize_assets(rebuild_asset_dir.name)
+        frontend = None if importer.frontend is None else dict(importer.frontend)
+        model_id = str((importer.serving_contract or {}).get("model_id") or importer.model_identity)
+        if rebuild_asset_dir is not None:
+            class _AssetDirCleanup:
+                def __init__(self, d):
+                    self._d = d
+                def close(self):
+                    self._d.cleanup()
+            extra_host_regions.append(_AssetDirCleanup(rebuild_asset_dir))
+    else:
+        assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
+        frontend = prepare_frontend(metadata_path, eos_token_ids=[1], prompt_encoder=PromptEncoder.DEEPSEEK_V41,
+            image_spec=DEEPSEEK41_IMAGE_SPEC if vision_state is not None else None)
+        model_id = snapshot.name
     buffers["request_pending_token"] = requests.pending_token
-    server_config = {"identity": identity, "model_id": snapshot.name,
+    server_config = {"identity": identity, "model_id": model_id,
         "max_sequence_tokens": config.context, "prefill_chunk_size": config.prefill_chunk_size,
         "pages": pages, "state_rows": state_rows, "snapshots": snapshots, "page_tokens": PAGE_TOKENS,
-        "frontend": prepare_frontend(metadata_path, eos_token_ids=[1], prompt_encoder=PromptEncoder.DEEPSEEK_V41,
-            image_spec=DEEPSEEK41_IMAGE_SPEC if vision_state is not None else None),
+        "frontend": frontend,
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
         "model_contract": prepare_contract(signatures, buffers, pool,
             image_slots=config.image_concurrency if vision_state is not None else 0,
@@ -3636,7 +3759,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             collective, prefill_collective, vocabulary_collective, draft_vocabulary_collective, result_collective, sampling_collective, logprob_collective, kv_collective, weight_collective, context_collective, small_peer_slab, coordinator, speculation, confidence,
             vision_state, vision_inputs, vision_prefill, feature_pool, tuple(extra_host_regions), *repack_resources, *tiered.resources()),
         close_resources=tuple(dict.fromkeys(c for c in
-            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, weight_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *tiered.close_resources()) if c is not None)))
+            (scoring, sampling_collective, logprob_collective, result_collective, prefill_collective, kv_collective, weight_collective, context_collective, vocabulary_collective, draft_vocabulary_collective, collective, small_peer_slab, getattr(weights, "embedding_host_region", None), getattr(weights, "vision_host_region", None), *(r for r in extra_host_regions if hasattr(r, "close")), *tiered.close_resources()) if c is not None)))
     if confidence is not None:
         model.proposal_confidence = confidence.host_view
     if rank == 0 and policy is not None:
