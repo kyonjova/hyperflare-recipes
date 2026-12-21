@@ -33,10 +33,12 @@ NORM_STATS_WORDS = 4
 ALLOWED_MARKOV_BATCHED_OPTS = (0, 1, 2, 3)
 DEFAULT_MARKOV_BATCHED_OPT = 3
 
-_TARGET_DOMAIN = TARGET_RNG_DOMAIN
-_GUMBEL_COUNTER_DOMAIN = 0x47554D42
-_INV_2POW32 = 2.3283064365386963e-10
-_MAX_UNIFORM_F32 = 0.9999999403953552
+_SUMMARY_WORDS = tl.constexpr(SUMMARY_WORDS)
+_NORM_STATS_WORDS = tl.constexpr(NORM_STATS_WORDS)
+_TARGET_DOMAIN = tl.constexpr(TARGET_RNG_DOMAIN)
+_GUMBEL_COUNTER_DOMAIN = tl.constexpr(0x47554D42)
+_INV_2POW32 = tl.constexpr(2.3283064365386963e-10)
+_MAX_UNIFORM_F32 = tl.constexpr(0.9999999403953552)
 _DEFAULT_BLOCK = 256
 _BATCHED_MARKOV_BLOCK = 128
 
@@ -185,9 +187,9 @@ def _reduce_softmax_partials_to_summary(
         t_sum2 = tl.load(Partials + pbase + 5 * BLOCKS + tiles, mask=in_t, other=0.0)
         r_sum2 = tl.sum(t_sum2 * scale * scale, axis=0)
 
-    sbase = out_idx.to(tl.int64) * SUMMARY_WORDS
-    z = tl.arange(0, SUMMARY_WORDS)
-    tl.store(Summary + sbase + z, tl.zeros((SUMMARY_WORDS,), dtype=tl.float32))
+    sbase = out_idx.to(tl.int64) * _SUMMARY_WORDS
+    z = tl.arange(0, _SUMMARY_WORDS)
+    tl.store(Summary + sbase + z, tl.zeros((_SUMMARY_WORDS,), dtype=tl.float32))
     tl.store(Summary + sbase + 0, r_max)
     tl.store(Summary + sbase + 1, r_sum)
     tl.store(Summary + sbase + 2, r_key)
@@ -402,11 +404,11 @@ def _score_tiles(
                     if idx < col:
                         cand = tl.load(Drafts + row.to(tl.int64) * DRAFTS + idx)
                         count += ((global_tok == cand) & (cand >= 0) & (cand < VOCAB)).to(tl.int32)
-            adj = tl.where(score > 0.0, score / rep, score * rep)
+            adj = tl.where(score > 0.0, tl.math.div_rn(score, rep), score * rep)
             score = tl.where(count > 0, adj, score)
             score = score - (count > 0).to(tl.float32) * pres - count.to(tl.float32) * freq
 
-    score = tl.where(temp > 0.0, score / tl.where(temp > 0.0, temp, 1.0), score)
+    score = tl.where(temp > 0.0, tl.math.div_rn(score, tl.where(temp > 0.0, temp, 1.0)), score)
 
     if HAS_ASYNC_GRAMMAR:
         row_base = (
@@ -598,11 +600,11 @@ def _score_tiles_markov_batched_impl(
                                 if idx < STEP:
                                     cand = tl.load(Drafts + row.to(tl.int64) * DRAFTS + idx)
                                     count += ((global_tok == cand) & (cand >= 0) & (cand < VOCAB)).to(tl.int32)
-                        adj = tl.where(score > 0.0, score / rep, score * rep)
+                        adj = tl.where(score > 0.0, tl.math.div_rn(score, rep), score * rep)
                         score = tl.where(count > 0, adj, score)
                         score = score - (count > 0).to(tl.float32) * pres - count.to(tl.float32) * freq
 
-                score = tl.where(temp > 0.0, score / tl.where(temp > 0.0, temp, 1.0), score)
+                score = tl.where(temp > 0.0, tl.math.div_rn(score, tl.where(temp > 0.0, temp, 1.0)), score)
                 if GrammarMask is not None:
                     if tl.load(GrammarEnabled + safe) != 0:
                         word = tl.load(
@@ -769,7 +771,7 @@ def _softmax_records(
             want_raw = tl.load(LogprobRequested + r_safe) != 0
             if LiveRows is not None:
                 want_raw = want_raw & (r_row < tl.load(LiveRows))
-        sbase = out_idx.to(tl.int64) * SUMMARY_WORDS
+        sbase = out_idx.to(tl.int64) * _SUMMARY_WORDS
         if want_raw:
             tiles = tl.arange(0, PAD)
             in_t = tiles < BLOCKS
@@ -794,7 +796,7 @@ def _reduce_gathered_softmax_record(
     """Reduce gathered 32-word rank summaries into global softmax statistics."""
     ranks = tl.arange(0, RANK_PAD)
     in_r = ranks < WORLD
-    base = (out_idx.to(tl.int64) * WORLD + ranks) * SUMMARY_WORDS
+    base = (out_idx.to(tl.int64) * WORLD + ranks) * _SUMMARY_WORDS
 
     r_max = tl.load(Records + base + 0, mask=in_r, other=-float("inf"))
     r_sum = tl.load(Records + base + 1, mask=in_r, other=0.0)
@@ -926,9 +928,10 @@ def _finish_distribution(
                 best_i32 = g_tok.to(tl.int32)
                 probs = tl.where(in_vocab & (global_tok == best_i32), 1.0, 0.0)
             else:
+                safe_sum = tl.where(g_sum > 0.0, g_sum, 1.0)
                 probs = tl.where(
                     in_vocab & (score > -float("inf")) & (score == score),
-                    tl.exp(score - g_max) / g_sum,
+                    tl.math.div_rn(tl.exp(score - g_max), safe_sum),
                     0.0,
                 )
         else:
@@ -944,7 +947,12 @@ def _finish_distribution(
         if SAMPLE and (Tokens is not None):
             tl.store(Tokens + logical_idx, tl.where(row_valid, g_tok.to(tl.int64), 0))
         if HAS_CONFIDENCE and (Confidence is not None):
-            conf_val = tl.where(row_valid, g_sum2 / (g_sum * g_sum), 0.0)
+            g_sum_sq = g_sum * g_sum
+            conf_val = tl.where(
+                row_valid,
+                tl.math.div_rn(g_sum2, tl.where(g_sum_sq > 0.0, g_sum_sq, 1.0)),
+                0.0,
+            )
             tl.store(Confidence + logical_idx, conf_val)
         if HAS_RAW_LSE and (RawLse is not None):
             tl.store(RawLse + logical_idx, tl.where(row_valid, raw_lse, 0.0))
@@ -1009,7 +1017,7 @@ def _finalize_distribution_stats(
     vocab_offset = tl.load(Offset).to(tl.int32)
     rank_id = vocab_offset // LOCAL
     local_end = tl.minimum(VOCAB, vocab_offset + LOCAL)
-    lbase = (out_idx.to(tl.int64) * WORLD + rank_id) * SUMMARY_WORDS
+    lbase = (out_idx.to(tl.int64) * WORLD + rank_id) * _SUMMARY_WORDS
     l_max = tl.load(Records + lbase + 0)
     l_sum = tl.load(Records + lbase + 1)
 
@@ -1020,7 +1028,7 @@ def _finalize_distribution_stats(
         else:
             local_mass = tl.where(
                 (l_max > -float("inf")) & (l_max == l_max),
-                l_sum * tl.exp(l_max - g_max) / g_sum,
+                tl.math.div_rn(l_sum * tl.exp(l_max - g_max), tl.where(g_sum > 0.0, g_sum, 1.0)),
                 0.0,
             )
         ns0 = g_max
@@ -1033,7 +1041,7 @@ def _finalize_distribution_stats(
         ns2 = tl.where(vocab_offset == 0, 1.0, 0.0)
         ns3 = tl.full((), 0.0, tl.float32)
 
-    nbase = logical_idx * NORM_STATS_WORDS
+    nbase = logical_idx * _NORM_STATS_WORDS
     tl.store(NormStats + nbase + 0, ns0)
     tl.store(NormStats + nbase + 1, ns1)
     tl.store(NormStats + nbase + 2, ns2)
@@ -1043,7 +1051,11 @@ def _finalize_distribution_stats(
     if SAMPLE and (Tokens is not None):
         tl.store(Tokens + logical_idx, tl.where(row_valid, g_tok.to(tl.int64), 0))
     if HAS_CONFIDENCE and (Confidence is not None):
-        tl.store(Confidence + logical_idx, tl.where(row_valid, g_sum2 / (g_sum * g_sum), 0.0))
+        g_sum_sq = g_sum * g_sum
+        tl.store(
+            Confidence + logical_idx,
+            tl.where(row_valid, tl.math.div_rn(g_sum2, tl.where(g_sum_sq > 0.0, g_sum_sq, 1.0)), 0.0),
+        )
     if HAS_RAW_LSE and (RawLse is not None):
         tl.store(RawLse + logical_idx, tl.where(row_valid, raw_lse, 0.0))
 
@@ -1120,13 +1132,17 @@ def _extract_and_stage_markov(
     tl.store(Valid + logical_idx, row_valid)
     tl.store(Tokens + logical_idx, tok_i64)
     if HAS_CONFIDENCE and (Confidence is not None):
-        tl.store(Confidence + logical_idx, tl.where(row_valid, g_sum2 / (g_sum * g_sum), 0.0))
+        g_sum_sq = g_sum * g_sum
+        tl.store(
+            Confidence + logical_idx,
+            tl.where(row_valid, tl.math.div_rn(g_sum2, tl.where(g_sum_sq > 0.0, g_sum_sq, 1.0)), 0.0),
+        )
 
     if WRITE_NORM_STATS:
         vocab_offset = tl.load(Offset).to(tl.int32)
         rank_id = vocab_offset // LOCAL
         local_end = tl.minimum(VOCAB, vocab_offset + LOCAL)
-        lbase = (row.to(tl.int64) * WORLD + rank_id) * SUMMARY_WORDS
+        lbase = (row.to(tl.int64) * WORLD + rank_id) * _SUMMARY_WORDS
         l_max = tl.load(Records + lbase + 0)
         l_sum = tl.load(Records + lbase + 1)
         if row_valid:
@@ -1136,7 +1152,7 @@ def _extract_and_stage_markov(
             else:
                 local_mass = tl.where(
                     (l_max > -float("inf")) & (l_max == l_max),
-                    l_sum * tl.exp(l_max - g_max) / g_sum,
+                    tl.math.div_rn(l_sum * tl.exp(l_max - g_max), tl.where(g_sum > 0.0, g_sum, 1.0)),
                     0.0,
                 )
             ns0, ns1, ns2, ns3 = g_max, g_sum, local_mass, g_tok
@@ -1145,7 +1161,7 @@ def _extract_and_stage_markov(
             ns1 = tl.full((), 1.0, tl.float32)
             ns2 = tl.where(vocab_offset == 0, 1.0, 0.0)
             ns3 = tl.full((), 0.0, tl.float32)
-        nbase = logical_idx * NORM_STATS_WORDS
+        nbase = logical_idx * _NORM_STATS_WORDS
         tl.store(NormStats + nbase + 0, ns0)
         tl.store(NormStats + nbase + 1, ns1)
         tl.store(NormStats + nbase + 2, ns2)
@@ -1219,9 +1235,10 @@ def _finish_distribution_batched(
             best_i32 = g_tok.to(tl.int32)
             probs = tl.where(in_vocab & (global_tok == best_i32), 1.0, 0.0)
         else:
+            safe_sum = tl.where(g_sum > 0.0, g_sum, 1.0)
             probs = tl.where(
                 in_vocab & (score > -float("inf")) & (score == score),
-                tl.exp(score - g_max) / g_sum,
+                tl.math.div_rn(tl.exp(score - g_max), safe_sum),
                 0.0,
             )
     else:
@@ -1235,7 +1252,11 @@ def _finish_distribution_batched(
         if Tokens is not None:
             tl.store(Tokens + logical_idx, tl.where(row_valid, g_tok.to(tl.int64), 0))
         if HAS_CONFIDENCE and (Confidence is not None):
-            tl.store(Confidence + logical_idx, tl.where(row_valid, g_sum2 / (g_sum * g_sum), 0.0))
+            g_sum_sq = g_sum * g_sum
+            tl.store(
+                Confidence + logical_idx,
+                tl.where(row_valid, tl.math.div_rn(g_sum2, tl.where(g_sum_sq > 0.0, g_sum_sq, 1.0)), 0.0),
+            )
 
 
 @triton.jit
@@ -1276,7 +1297,7 @@ def _distribution_masses(
         p_mass = tl.sum(pv, axis=0)
 
     q_mass = tl.full((), 0.0, tl.float32)
-    if not POINT_MASS_PROPOSAL:
+    if (not POINT_MASS_PROPOSAL) and (WIDTH > 1):
         if q_active:
             q_idx = row.to(tl.int64) * (WIDTH - 1) + pos
             qv = tl.load(DraftProbs + q_idx * LOCAL + local_col, mask=in_local, other=0.0).to(tl.float32)
@@ -1404,7 +1425,7 @@ def _selected_records_deferred(
             phys = tl.where(p_active, raw_phys, 0)
 
         p_valid = tl.load(TargetValid + logical_idx) != 0
-        p_nbase = logical_idx * NORM_STATS_WORDS
+        p_nbase = logical_idx * _NORM_STATS_WORDS
         p_origin = tl.load(TargetNormStats + p_nbase + 0)
         p_sum = tl.load(TargetNormStats + p_nbase + 1)
         p_mass_val = tl.load(TargetNormStats + p_nbase + 2)
@@ -1427,7 +1448,11 @@ def _selected_records_deferred(
                         p_sel = tl.where(draft_tok == p_winner, 1.0, 0.0)
                     else:
                         ps = tl.load(TargetScores + phys * LOCAL + local_tok).to(tl.float32)
-                        p_sel = tl.where((ps > -float("inf")) & (ps == ps), tl.exp(ps - p_origin) / p_sum, 0.0)
+                        p_sel = tl.where(
+                            (ps > -float("inf")) & (ps == ps),
+                            tl.math.div_rn(tl.exp(ps - p_origin), tl.where(p_sum > 0.0, p_sum, 1.0)),
+                            0.0,
+                        )
 
                 if POINT_MASS_PROPOSAL:
                     q_sel = tl.where(in_shard, 1.0, 0.0)
@@ -1435,7 +1460,7 @@ def _selected_records_deferred(
                 else:
                     q_idx = row.to(tl.int64) * (WIDTH - 1) + pos
                     q_valid = tl.load(DraftValid + q_idx) != 0
-                    q_nbase = q_idx * NORM_STATS_WORDS
+                    q_nbase = q_idx * _NORM_STATS_WORDS
                     q_origin = tl.load(DraftNormStats + q_nbase + 0)
                     q_sum = tl.load(DraftNormStats + q_nbase + 1)
                     q_mass = tl.load(DraftNormStats + q_nbase + 2)
@@ -1447,7 +1472,11 @@ def _selected_records_deferred(
                             q_sel = tl.where(draft_tok == q_winner, 1.0, 0.0)
                         else:
                             qs = tl.load(DraftScores + q_idx * LOCAL + local_tok).to(tl.float32)
-                            q_sel = tl.where((qs > -float("inf")) & (qs == qs), tl.exp(qs - q_origin) / q_sum, 0.0)
+                            q_sel = tl.where(
+                                (qs > -float("inf")) & (qs == qs),
+                                tl.math.div_rn(tl.exp(qs - q_origin), tl.where(q_sum > 0.0, q_sum, 1.0)),
+                                0.0,
+                            )
 
             tl.store(Selected + sbase + 0 * plane + pos, p_sel)
             tl.store(Selected + sbase + 1 * plane + pos, q_sel)
@@ -1528,21 +1557,24 @@ def _correction_tiles(
                 tl.store(Partials + pbase + 2 * BLOCKS, 0.0)
             else:
                 p_val = tl.load(TargetProbs + phys * LOCAL + local_col, mask=in_vocab, other=0.0).to(tl.float32)
-                if pos == lim - 1:
+                if WIDTH == 1:
                     corr = tl.where(in_vocab & (p_val > 0.0), p_val, 0.0)
                 else:
-                    prefix = _compute_prefix_ratio(
-                        Selected, row, pos,
-                        WORLD=WORLD, RANK_PAD=RANK_PAD, WORDS=WORDS, MAX_POS=WIDTH - 1,
-                    )
-                    if POINT_MASS_PROPOSAL:
-                        d_tok = tl.load(Drafts + row.to(tl.int64) * (WIDTH - 1) + pos).to(tl.int32)
-                        q_val = tl.where(in_vocab & (global_tok == d_tok), 1.0, 0.0)
+                    if pos == lim - 1:
+                        corr = tl.where(in_vocab & (p_val > 0.0), p_val, 0.0)
                     else:
-                        q_idx = row.to(tl.int64) * (WIDTH - 1) + pos
-                        q_val = tl.load(DraftProbs + q_idx * LOCAL + local_col, mask=in_vocab, other=0.0).to(tl.float32)
-                    corr = tl.maximum(prefix * p_val - q_val, 0.0)
-                    corr = tl.where(in_vocab, corr, 0.0)
+                        prefix = _compute_prefix_ratio(
+                            Selected, row, pos,
+                            WORLD=WORLD, RANK_PAD=RANK_PAD, WORDS=WORDS, MAX_POS=WIDTH - 1,
+                        )
+                        if POINT_MASS_PROPOSAL:
+                            d_tok = tl.load(Drafts + row.to(tl.int64) * (WIDTH - 1) + pos).to(tl.int32)
+                            q_val = tl.where(in_vocab & (global_tok == d_tok), 1.0, 0.0)
+                        else:
+                            q_idx = row.to(tl.int64) * (WIDTH - 1) + pos
+                            q_val = tl.load(DraftProbs + q_idx * LOCAL + local_col, mask=in_vocab, other=0.0).to(tl.float32)
+                        corr = tl.maximum(prefix * p_val - q_val, 0.0)
+                        corr = tl.where(in_vocab, corr, 0.0)
 
                 tile_mass = tl.sum(corr, axis=0)
                 pos_mask = in_vocab & (corr > 0.0)
@@ -1627,7 +1659,7 @@ def _correction_tiles_deferred(
                 tl.store(Partials + pbase + 2 * BLOCKS, 0.0)
             else:
                 p_valid = tl.load(TargetValid + logical_idx) != 0
-                p_nbase = logical_idx * NORM_STATS_WORDS
+                p_nbase = logical_idx * _NORM_STATS_WORDS
                 p_origin = tl.load(TargetNormStats + p_nbase + 0)
                 p_sum = tl.load(TargetNormStats + p_nbase + 1)
                 p_winner = tl.load(TargetNormStats + p_nbase + 3).to(tl.int32)
@@ -1638,34 +1670,45 @@ def _correction_tiles_deferred(
                     p_val = tl.where(in_vocab & (global_tok == p_winner), 1.0, 0.0)
                 else:
                     ps = tl.load(TargetScores + phys * LOCAL + local_col, mask=in_vocab, other=-float("inf")).to(tl.float32)
-                    p_val = tl.where(in_vocab & (ps > -float("inf")) & (ps == ps), tl.exp(ps - p_origin) / p_sum, 0.0)
+                    p_val = tl.where(
+                        in_vocab & (ps > -float("inf")) & (ps == ps),
+                        tl.math.div_rn(tl.exp(ps - p_origin), tl.where(p_sum > 0.0, p_sum, 1.0)),
+                        0.0,
+                    )
 
-                if pos == lim - 1:
+                if WIDTH == 1:
                     corr = tl.where(in_vocab & (p_val > 0.0), p_val, 0.0)
                 else:
-                    prefix = _compute_prefix_ratio(
-                        Selected, row, pos,
-                        WORLD=WORLD, RANK_PAD=RANK_PAD, WORDS=WORDS, MAX_POS=WIDTH - 1,
-                    )
-                    if POINT_MASS_PROPOSAL:
-                        d_tok = tl.load(Drafts + row.to(tl.int64) * (WIDTH - 1) + pos).to(tl.int32)
-                        q_val = tl.where(in_vocab & (global_tok == d_tok), 1.0, 0.0)
+                    if pos == lim - 1:
+                        corr = tl.where(in_vocab & (p_val > 0.0), p_val, 0.0)
                     else:
-                        q_idx = row.to(tl.int64) * (WIDTH - 1) + pos
-                        q_valid = tl.load(DraftValid + q_idx) != 0
-                        q_nbase = q_idx * NORM_STATS_WORDS
-                        q_origin = tl.load(DraftNormStats + q_nbase + 0)
-                        q_sum = tl.load(DraftNormStats + q_nbase + 1)
-                        q_winner = tl.load(DraftNormStats + q_nbase + 3).to(tl.int32)
-                        if not q_valid:
-                            q_val = tl.where(in_vocab & (global_tok == 0), 1.0, 0.0)
-                        elif greedy:
-                            q_val = tl.where(in_vocab & (global_tok == q_winner), 1.0, 0.0)
+                        prefix = _compute_prefix_ratio(
+                            Selected, row, pos,
+                            WORLD=WORLD, RANK_PAD=RANK_PAD, WORDS=WORDS, MAX_POS=WIDTH - 1,
+                        )
+                        if POINT_MASS_PROPOSAL:
+                            d_tok = tl.load(Drafts + row.to(tl.int64) * (WIDTH - 1) + pos).to(tl.int32)
+                            q_val = tl.where(in_vocab & (global_tok == d_tok), 1.0, 0.0)
                         else:
-                            qs = tl.load(DraftScores + q_idx * LOCAL + local_col, mask=in_vocab, other=-float("inf")).to(tl.float32)
-                            q_val = tl.where(in_vocab & (qs > -float("inf")) & (qs == qs), tl.exp(qs - q_origin) / q_sum, 0.0)
-                    corr = tl.maximum(prefix * p_val - q_val, 0.0)
-                    corr = tl.where(in_vocab, corr, 0.0)
+                            q_idx = row.to(tl.int64) * (WIDTH - 1) + pos
+                            q_valid = tl.load(DraftValid + q_idx) != 0
+                            q_nbase = q_idx * _NORM_STATS_WORDS
+                            q_origin = tl.load(DraftNormStats + q_nbase + 0)
+                            q_sum = tl.load(DraftNormStats + q_nbase + 1)
+                            q_winner = tl.load(DraftNormStats + q_nbase + 3).to(tl.int32)
+                            if not q_valid:
+                                q_val = tl.where(in_vocab & (global_tok == 0), 1.0, 0.0)
+                            elif greedy:
+                                q_val = tl.where(in_vocab & (global_tok == q_winner), 1.0, 0.0)
+                            else:
+                                qs = tl.load(DraftScores + q_idx * LOCAL + local_col, mask=in_vocab, other=-float("inf")).to(tl.float32)
+                                q_val = tl.where(
+                                    in_vocab & (qs > -float("inf")) & (qs == qs),
+                                    tl.math.div_rn(tl.exp(qs - q_origin), tl.where(q_sum > 0.0, q_sum, 1.0)),
+                                    0.0,
+                                )
+                        corr = tl.maximum(prefix * p_val - q_val, 0.0)
+                        corr = tl.where(in_vocab, corr, 0.0)
 
                 tile_mass = tl.sum(corr, axis=0)
                 pos_mask = in_vocab & (corr > 0.0)
@@ -1820,33 +1863,37 @@ def _complete_block(
     accepted = tl.full((), 0, tl.int32)
     suffix_survival = tl.full((), 0.0, tl.float32)
     if SURVIVAL > 0:
-        for s in tl.static_range(SURVIVAL):
-            if s >= offered:
-                tl.store(OutSurvival + row.to(tl.int64) * SURVIVAL + s, -1.0)
+        for clr_s in tl.static_range(SURVIVAL):
+            if clr_s >= offered:
+                tl.store(OutSurvival + row.to(tl.int64) * SURVIVAL + clr_s, -1.0)
 
     for rev in tl.static_range(WIDTH - 1):
-        s: tl.constexpr = (WIDTH - 2) - rev
-        if s < offered:
-            pref_s = tl.sum(tl.where(pos_idx == s, prefix_vec, 0.0), axis=0)
-            if s < offered - 1:
-                res_next_base = ((row.to(tl.int64) * WIDTH + (s + 1)) * WORLD + ranks) * WORDS
+        back_s = (WIDTH - 2) - rev
+        if back_s < offered:
+            pref_s = tl.sum(tl.where(pos_idx == back_s, prefix_vec, 0.0), axis=0)
+            if back_s < offered - 1:
+                res_next_base = ((row.to(tl.int64) * WIDTH + (back_s + 1)) * WORLD + ranks) * WORDS
                 weight = tl.sum(tl.load(Residual + res_next_base + 0, mask=in_r, other=0.0), axis=0)
                 denom = weight + 1.0 - pref_s
-                h_s = tl.where(denom > 0.0, weight / denom, 1.0)
+                h_s = tl.where(
+                    denom > 0.0,
+                    tl.math.div_rn(weight, tl.where(denom > 0.0, denom, 1.0)),
+                    1.0,
+                )
             else:
                 h_s = pref_s
             h_s = tl.minimum(tl.maximum(h_s, 0.0), 1.0)
             suffix_survival = suffix_survival + h_s * (1.0 - suffix_survival)
             if SURVIVAL > 0:
-                if s < SURVIVAL:
-                    tl.store(OutSurvival + row.to(tl.int64) * SURVIVAL + s, suffix_survival)
-            draw = base_off + s
+                if back_s < SURVIVAL:
+                    tl.store(OutSurvival + row.to(tl.int64) * SURVIVAL + back_s, suffix_survival)
+            draw = base_off + back_s
             u_s = _philox_uniform_f32(
                 seed, draw.to(tl.uint32), (draw >> 32).to(tl.uint32),
                 tl.full((), 0, tl.uint32), tl.full((), 0, tl.uint32),
             )
             if (accepted == 0) & (u_s <= h_s):
-                accepted = s + 1
+                accepted = back_s + 1
 
     # Recover the replacement or bonus token at position `accepted` from gathered Residual records.
     res_acc_base = ((row.to(tl.int64) * WIDTH + accepted) * WORLD + ranks) * WORDS
@@ -1871,12 +1918,18 @@ def _complete_block(
         return
 
     for pos in tl.static_range(WIDTH):
-        if pos < accepted:
-            tok = tl.load(Drafts + row.to(tl.int64) * (WIDTH - 1) + pos)
-        elif pos == accepted:
-            tok = res_tok
+        if pos < WIDTH - 1:
+            if pos < accepted:
+                tok = tl.load(Drafts + row.to(tl.int64) * (WIDTH - 1) + pos)
+            elif pos == accepted:
+                tok = res_tok
+            else:
+                tok = tl.full((), -1, tl.int64)
         else:
-            tok = tl.full((), -1, tl.int64)
+            if pos == accepted:
+                tok = res_tok
+            else:
+                tok = tl.full((), -1, tl.int64)
         tl.store(OutTokenIds + row.to(tl.int64) * WIDTH + pos, tok)
 
     tl.store(OutValid + row, tl.full((), 1, tl.int1))

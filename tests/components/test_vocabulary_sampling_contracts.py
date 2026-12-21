@@ -704,6 +704,199 @@ def test_functional_scratch_excludes_step_gates_and_raw_lse_stage_rows_guard(mon
     assert "step_gates" not in func_scratch
 
 
+def test_vocabulary_sampling_sm120_ptx_compilation_and_div_rn(monkeypatch):
+    import inspect
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+    from hyperflare_recipes.components.markov_sampling import RowScaledFP8MarkovWeight
+    from hyperflare_recipes.components.speculation import SpeculativeRngState
+
+    target = GPUTarget("cuda", 120, 32)
+    dtype_map = {
+        torch.float32: "*fp32",
+        torch.bfloat16: "*bf16",
+        torch.float16: "*fp16",
+        torch.float8_e4m3fn: "*fp8e4nv",
+        torch.int32: "*i32",
+        torch.int64: "*i64",
+        torch.bool: "*i1",
+        torch.uint8: "*u8",
+        torch.uint16: "*u16",
+        torch.uint32: "*u32",
+        torch.uint64: "*u64",
+    }
+    compiled: dict[str, list[tuple[bool, bool]]] = {}
+
+    def _compile_offline(kernel, args, grid, **options):
+        meta_keys = {"num_warps", "num_stages", "num_ctas", "enable_fp_fusion"}
+        compile_opts = {k: v for k, v in options.items() if k in meta_keys}
+        constexprs = {k: v for k, v in options.items() if k not in meta_keys}
+        sig = {}
+        params = inspect.signature(kernel.fn).parameters
+        for idx, name in enumerate(kernel.arg_names):
+            if name in constexprs:
+                continue
+            if idx < len(args):
+                val = args[idx]
+                if val is None:
+                    constexprs[name] = None
+                elif isinstance(val, torch.Tensor):
+                    sig[name] = dtype_map[val.dtype]
+                elif isinstance(val, bool):
+                    sig[name] = "i1"
+                elif isinstance(val, int):
+                    sig[name] = "i32"
+                else:
+                    raise TypeError(f"Unsupported argument type for {name}: {type(val)}")
+            else:
+                default = params[name].default
+                if default is None or isinstance(default, (int, bool)):
+                    constexprs[name] = default
+        res = triton_compile(ASTSource(fn=kernel, signature=sig, constexprs=constexprs), target=target, options=compile_opts)
+        ptx = res.asm["ptx"]
+        has_div_rn = "div.rn.f32" in ptx
+        has_div_approx = ("div.full.f32" in ptx) or ("div.approx.f32" in ptx)
+        assert not has_div_approx, f"{kernel.__name__} emitted approximate FP32 division in SM120 PTX"
+        compiled.setdefault(kernel.__name__, []).append((has_div_rn, has_div_approx))
+        return SimpleNamespace(kernel=kernel, compiled=res, args=args, grid=grid, options=options)
+
+    monkeypatch.setattr(vs, "prepare_triton", _compile_offline)
+    monkeypatch.setattr(vs, "_make_exchange", lambda *a, **kw: None)
+
+    batch, vocab, rank = 2, 64, 64
+    state = _fake_request_state(batch, vocab)
+    rng = SpeculativeRngState.allocate("cpu", capacity=4)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    tp4_runtime = SimpleNamespace(world_size=4)
+
+    # Target softmax: eager, deferred, raw_lse, confidence, TP world=4, compact indices, async grammar.
+    for deferred, rt in ((False, None), (True, tp4_runtime)):
+        logits = torch.zeros((batch, 3, vocab), dtype=torch.float32)
+        probs = torch.empty_like(logits)
+        valid = torch.empty((batch, 3), dtype=torch.bool)
+        drafts = torch.zeros((batch, 2), dtype=torch.int64)
+        ns = torch.empty((batch, 3, vs.NORM_STATS_WORDS), dtype=torch.float32) if deferred else None
+        conf = torch.empty((batch, 3), dtype=torch.float32)
+        raw_lse = torch.empty((batch, 3), dtype=torch.float32)
+        lp_req = torch.ones((batch,), dtype=torch.int32)
+        op = vs.PreparedVocabularySoftmax(
+            logits, probs, valid, state, slots, gens, live, drafts,
+            start=0, runtime=rt, session=None, coordinator=None, name=f"ptx.target.d{int(deferred)}",
+            norm_stats=ns, confidence=conf, raw_lse=raw_lse, logprob_requested=lp_req,
+        )
+        op.prepare()
+
+    fake_gd = SimpleNamespace(
+        mask_words=(vocab + 31) // 32,
+        max_packed_rows=16,
+        row_mask_index=torch.full((16,), -1, dtype=torch.int32),
+        masks=torch.zeros((4, (vocab + 31) // 32), dtype=torch.int32),
+        ready=SimpleNamespace(cuda_event=0),
+        timings=None,
+        readiness_interval=None,
+    )
+    op_cmp = vs.PreparedVocabularySoftmax(
+        torch.zeros((5, vocab), dtype=torch.float32),
+        torch.empty((5, vocab), dtype=torch.float32),
+        torch.empty((batch, 3), dtype=torch.bool),
+        state, slots, gens, live, torch.zeros((batch, 2), dtype=torch.int64),
+        start=0, runtime=None, session=None, coordinator=None, name="ptx.target.cmp",
+        sample_indices=torch.zeros((batch * 3,), dtype=torch.int64),
+        sample_limits=torch.full((batch,), 2, dtype=torch.int32),
+        row_offsets=torch.zeros((batch,), dtype=torch.int32),
+        grammar_delivery=fake_gd,
+    )
+    op_cmp.prepare()
+
+    # Markov proposals: batched BF16/FP8 (opt=0 and opt=3), deferred stage_rows, single-row FP8, fused summary.
+    emb = torch.zeros((vocab, rank), dtype=torch.bfloat16)
+    head_bf16 = torch.zeros((vocab, rank), dtype=torch.bfloat16)
+    head_fp8 = RowScaledFP8MarkovWeight(
+        values=torch.zeros((vocab, rank), dtype=torch.float8_e4m3fn),
+        scale=torch.ones((vocab,), dtype=torch.float32),
+    )
+    pending = torch.zeros((batch,), dtype=torch.int64)
+    seeds = torch.zeros((batch,), dtype=torch.int64)
+    offsets = torch.zeros((batch,), dtype=torch.int64)
+    limits = torch.full((batch,), 4, dtype=torch.int32)
+    for deferred, opt, head in ((False, 0, head_bf16), (False, 3, head_fp8), (True, 3, head_bf16)):
+        toks = torch.zeros((batch, 3), dtype=torch.int64)
+        op = vs.PreparedVocabularySoftmax(
+            torch.zeros((batch, 3, vocab), dtype=torch.bfloat16),
+            torch.empty((batch, 3, vocab), dtype=torch.float32),
+            torch.empty((batch, 3), dtype=torch.bool),
+            state, slots, gens, live, toks,
+            start=0, runtime=tp4_runtime, session=None, coordinator=None, name=f"ptx.markov.d{int(deferred)}.o{opt}",
+            embedding=emb, head=head, pending=pending, seeds=seeds, offsets=offsets,
+            tokens=toks,
+            tile_masses=None if deferred else torch.empty((batch, 3, 1), dtype=torch.float32),
+            token_limits=limits,
+            norm_stats=torch.empty((batch, 3, vs.NORM_STATS_WORDS), dtype=torch.float32) if deferred else None,
+            confidence=torch.empty((batch, 3), dtype=torch.float32),
+            stage_rows=True, markov_batched_opt=opt, fused_summary=True,
+        )
+        op.prepare()
+
+    # Block verification: width=1 with None draft operands (eager & deferred), width=4 (eager, deferred, point_mass, TP4, compact).
+    w1_probs = torch.zeros((batch, 1, vocab), dtype=torch.float32)
+    w1_drafts = torch.zeros((batch, 0), dtype=torch.int64)
+    w1_dv = torch.ones((batch, 0), dtype=torch.bool)
+    w1_tv = torch.ones((batch, 1), dtype=torch.bool)
+    w1_tns = torch.zeros((batch, 1, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    for tns in (None, w1_tns):
+        v = vs.PreparedVocabularyBlockVerification(
+            None, w1_drafts, w1_probs, state, slots, gens, live,
+            start=0, runtime=None, session=None, coordinator=None, name=f"ptx.v.w1.{tns is not None}",
+            rng=rng, draft_valid=w1_dv, target_valid=w1_tv, target_norm_stats=tns,
+        )
+        v.prepare()
+
+    w4_tp = torch.zeros((batch, 4, vocab), dtype=torch.float32)
+    w4_dp = torch.zeros((batch, 3, vocab), dtype=torch.float32)
+    w4_d = torch.zeros((batch, 3), dtype=torch.int64)
+    w4_dv = torch.ones((batch, 3), dtype=torch.bool)
+    w4_tv = torch.ones((batch, 4), dtype=torch.bool)
+    w4_tns = torch.zeros((batch, 4, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    w4_dns = torch.zeros((batch, 3, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    w4_ttm = torch.zeros((batch, 4, 1), dtype=torch.float32)
+    w4_dtm = torch.zeros((batch, 3, 1), dtype=torch.float32)
+    for dp, tns, dns, ttm, dtm, pm, rt in (
+        (w4_dp, None, None, None, None, False, None),
+        (w4_dp, None, None, w4_ttm, w4_dtm, False, tp4_runtime),
+        (w4_dp, w4_tns, w4_dns, None, None, False, tp4_runtime),
+        (None, None, None, None, None, True, None),
+        (None, w4_tns, None, None, None, True, None),
+    ):
+        v = vs.PreparedVocabularyBlockVerification(
+            dp, w4_d, w4_tp, state, slots, gens, live,
+            start=0, runtime=rt, session=None, coordinator=None, name="ptx.v.w4",
+            rng=rng, draft_valid=w4_dv, target_valid=w4_tv, token_limits=limits,
+            target_norm_stats=tns, draft_norm_stats=dns,
+            target_tile_masses=ttm, draft_tile_masses=dtm,
+            point_mass_proposal=pm,
+        )
+        v.prepare()
+
+    expected_div_rn_kernels = {
+        "_score_tiles",
+        "_score_tiles_markov_batched",
+        "_score_tiles_markov_batched_t",
+        "_finish_distribution",
+        "_finalize_distribution_stats",
+        "_extract_and_stage_markov",
+        "_finish_distribution_batched",
+        "_selected_records_deferred",
+        "_correction_tiles_deferred",
+        "_complete_block",
+    }
+    for kname in expected_div_rn_kernels:
+        assert kname in compiled, f"Missing SM120 PTX compilation for {kname}"
+        assert any(rn for rn, _ in compiled[kname]), f"{kname} did not emit div.rn.f32 in SM120 PTX"
+
+
 def test_vocabulary_sampling_interpreter_contracts():
     result = subprocess.run(
         [sys.executable, str(Path(__file__).resolve())],
@@ -751,10 +944,7 @@ def _run_interpreter_checks():
     from hyperflare_recipes.components.speculation import (
         DRAFT_RNG_DOMAIN,
         SpeculativeRngState,
-        TARGET_RNG_DOMAIN,
     )
-
-    vs._TARGET_DOMAIN = TARGET_RNG_DOMAIN
 
     def _fake_prepare(kernel, args, grid, **options):
         op = SimpleNamespace(kernel=kernel, compiled=None, args=args, grid=grid, options=options)
@@ -771,6 +961,7 @@ def _run_interpreter_checks():
         _check_compact_verification_fail_closed(vs, SpeculativeRngState)
         _check_nan_temp_filter_policy_and_logprob_requested(vs)
         _check_point_mass_distribution_masses(vs, SpeculativeRngState)
+        _check_width_one_none_draft_verification(vs, SpeculativeRngState)
     finally:
         vs.prepare_triton = orig_prepare
 
@@ -1266,6 +1457,116 @@ def _check_point_mass_distribution_masses(vs, SpeculativeRngState):
     verify.functional()
     out_func = verify.run(None, drafts, target_probs, draft_valid, target_valid)
     assert out_func.valid.all()
+
+
+def _check_width_one_none_draft_verification(vs, SpeculativeRngState):
+    batch, width, vocab = 2, 1, 64
+    state = _fake_request_state(batch, vocab)
+    state.parameters[0, 0] = 1.0  # stochastic bonus draw
+    state.parameters[1, 0] = 0.0  # greedy bonus draw
+    rng = SpeculativeRngState.allocate("cpu", capacity=4)
+    rng.generation[:batch].fill_(7)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+
+    logits = torch.randn((batch, width, vocab), generator=torch.Generator().manual_seed(808))
+    greedy_expected = int(logits[1, 0].argmax().item())
+    drafts = torch.zeros((batch, 0), dtype=torch.int64)
+    draft_valid = torch.ones((batch, 0), dtype=torch.bool)
+
+    # 1. Eager path exercising _distribution_masses, _selected_records, _correction_tiles, _complete_block
+    # with point_mass_proposal=False and draft_probabilities=None.
+    eager_probs = torch.empty_like(logits)
+    eager_valid = torch.empty((batch, width), dtype=torch.bool)
+    soft_eager = vs.PreparedVocabularySoftmax(
+        logits, eager_probs, eager_valid, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="w1.soft.eager",
+    )
+    soft_eager.prepare()
+    soft_eager()
+
+    v_eager = vs.PreparedVocabularyBlockVerification(
+        None, drafts, eager_probs, state, slots, gens, live,
+        start=0, runtime=None, session=None, coordinator=None, name="w1.verify.eager",
+        rng=rng, draft_valid=draft_valid, target_valid=eager_valid,
+    )
+    assert not v_eager.deferred_norm and not v_eager.precomputed_masses and not v_eager.point_mass_proposal
+    v_eager.prepare()
+    assert v_eager._mass_op is not None
+    v_eager.scratch["partials"].fill_(float("nan"))
+    vs._launch_op(v_eager._mass_op, (eager_probs, None, v_eager.scratch["partials"], None, None, None))
+    assert torch.isfinite(v_eager.scratch["partials"]).all()
+    torch.testing.assert_close(v_eager.scratch["partials"][:, :, 0, 0], eager_probs.sum(dim=-1), rtol=1e-5, atol=1e-5)
+    assert (v_eager.scratch["partials"][:, :, 1, 0] == 0.0).all()
+
+    out_eager = v_eager()
+    assert out_eager.valid.all()
+    assert (out_eager.proposed_count == 1).all()
+    assert (out_eager.accepted_drafts == 0).all()
+    assert (out_eager.offered_drafts == 0).all()
+    assert 0 <= int(out_eager.token_ids[0, 0].item()) < vocab
+    assert int(out_eager.token_ids[1, 0].item()) == greedy_expected
+
+    v_eager.functional()
+    out_eager_func = v_eager.run(None, drafts, eager_probs, draft_valid, eager_valid)
+    assert out_eager_func.valid.all()
+    assert torch.equal(out_eager_func.token_ids, out_eager.token_ids)
+
+    # 2. Eager precomputed-masses path with target_tile_masses and draft_tile_masses=None.
+    eager_masses = eager_probs.sum(dim=-1, keepdim=True)
+    v_pre = vs.PreparedVocabularyBlockVerification(
+        None, drafts, eager_probs, state, slots, gens, live,
+        start=0, runtime=None, session=None, coordinator=None, name="w1.verify.pre",
+        rng=rng, draft_valid=draft_valid, target_valid=eager_valid,
+        target_tile_masses=eager_masses,
+    )
+    assert v_pre.precomputed_masses and not v_pre.deferred_norm
+    v_pre.prepare()
+    out_pre = v_pre()
+    assert out_pre.valid.all()
+    assert torch.equal(out_pre.token_ids, out_eager.token_ids)
+    v_pre.functional()
+    out_pre_func = v_pre.run(
+        None, drafts, eager_probs, draft_valid, eager_valid, target_tile_masses=eager_masses,
+    )
+    assert out_pre_func.valid.all()
+    assert torch.equal(out_pre_func.token_ids, out_eager.token_ids)
+
+    # 3. Deferred path exercising _selected_records_deferred and _correction_tiles_deferred
+    # with draft_probabilities=None and draft_norm_stats=None.
+    def_scores = torch.empty_like(logits)
+    def_valid = torch.empty((batch, width), dtype=torch.bool)
+    def_ns = torch.empty((batch, width, vs.NORM_STATS_WORDS), dtype=torch.float32)
+    soft_def = vs.PreparedVocabularySoftmax(
+        logits, def_scores, def_valid, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="w1.soft.deferred",
+        norm_stats=def_ns,
+    )
+    soft_def.prepare()
+    soft_def()
+
+    v_def = vs.PreparedVocabularyBlockVerification(
+        None, drafts, def_scores, state, slots, gens, live,
+        start=0, runtime=None, session=None, coordinator=None, name="w1.verify.deferred",
+        rng=rng, draft_valid=draft_valid, target_valid=def_valid,
+        target_norm_stats=def_ns,
+    )
+    assert v_def.deferred_norm and not v_def.point_mass_proposal
+    v_def.prepare()
+    out_def = v_def()
+    assert out_def.valid.all()
+    assert (out_def.proposed_count == 1).all()
+    assert (out_def.accepted_drafts == 0).all()
+    assert (out_def.offered_drafts == 0).all()
+    assert torch.equal(out_def.token_ids, out_eager.token_ids)
+
+    v_def.functional()
+    out_def_func = v_def.run(
+        None, drafts, def_scores, draft_valid, def_valid, target_norm_stats=def_ns,
+    )
+    assert out_def_func.valid.all()
+    assert torch.equal(out_def_func.token_ids, out_eager.token_ids)
 
 
 if __name__ == "__main__":
