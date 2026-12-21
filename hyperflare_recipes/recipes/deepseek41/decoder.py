@@ -5289,6 +5289,7 @@ class PreparedLayer:
                 workspace=workspace,
                 router_plan=self.router.plan,
                 reserve_sms=0 if reserve_sms is None else reserve_sms,
+                # Decode/verify/draft experts never overlap collectives; engram_side joins before attention_reduce.
                 exact_reserve_sms=mode in ("decode", "verify", "draft"),
                 prequant_mxfp8=self.split_mhc,
             )
@@ -11538,7 +11539,8 @@ class PreparedDecoder:
                     else:
                         engram.reduce.functional(session=session)
             if (
-                not layer_row_shard_dma
+                mode == "prefill"
+                and not layer_row_shard_dma
                 and metadata.starts.numel() > 1
                 and prefill_pol.packed_stream_engram_wg
                 and prepared_layer.engram is not None
@@ -11555,6 +11557,9 @@ class PreparedDecoder:
                     and getattr(prev_packed_layer, "boundary", None) is None
                 ):
                     engram_blk0_plan = prepared_layer.engram.proj_block_packed_gather.plan
+                    engram_blk0_reserve_sms = _collective_reserve_sms(
+                        prepared_layer.engram.proj_block_packed_gather.runtime
+                    )
                     for comp in (
                         getattr(prev_packed_layer, "experts", None),
                         getattr(prev_packed_layer, "shared", None),
@@ -11565,12 +11570,16 @@ class PreparedDecoder:
                         if callable(getattr(comp, "plans", None)):
                             for p_comp in comp.plans():
                                 if p_comp is not None:
-                                    workspace.register_parallel(engram_blk0_plan, p_comp)
+                                    workspace.register_parallel(
+                                        engram_blk0_plan, p_comp, reserve_sms=engram_blk0_reserve_sms
+                                    )
                         else:
                             for p_attr in ("plan", "quantizer_plan"):
                                 p_comp = getattr(comp, p_attr, None)
                                 if p_comp is not None:
-                                    workspace.register_parallel(engram_blk0_plan, p_comp)
+                                    workspace.register_parallel(
+                                        engram_blk0_plan, p_comp, reserve_sms=engram_blk0_reserve_sms
+                                    )
                     self.packed_engram_blk0_prefetches[index - 1] = (index, prepared_layer.engram)
             self.layers.append(prepared_layer)
             carry = defer
