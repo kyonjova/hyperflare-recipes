@@ -286,6 +286,112 @@ def test_row_shard_roce_non_overlapping_layer_keeps_zero_reserve_sms_with_active
     assert capacities[-1].reserve_sms == 6
 
 
+@pytest.mark.parametrize("mode", ["decode", "verify", "draft"])
+def test_decode_layer_keeps_zero_reserve_sms_with_active_arena_parallel(monkeypatch, mode):
+    """Non-pipelined decode/verify/draft layers must not inherit unrelated arena overlap SM reservations."""
+    from ignition.preparation.scratch import ScratchArena
+
+    capacities = []
+
+    class Component:
+        plan = None
+        single = True
+        up_projection = SimpleNamespace(plan=None)
+        down_projection = SimpleNamespace(plan=None)
+        activation_plan = None
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def plans(self):
+            return ()
+
+        def functional(self, **kwargs):
+            return self
+
+    class ExecutionPlan:
+        def request(self, **kwargs):
+            return SimpleNamespace(name=kwargs["name"])
+
+    def plan_execution(*, capacity, **kwargs):
+        capacities.append(capacity)
+        return ExecutionPlan()
+
+    for name in (
+        "PreparedMHC", "PreparedAttention", "PreparedAllReduce", "PreparedChunkedAllReduce",
+        "UnquantizedProjection", "PreparedRouter", "PreparedMLP", "ConcurrentSharedExpert",
+    ):
+        monkeypatch.setattr(decoder, name, Component)
+    monkeypatch.setattr(decoder, "_mhc_weights", lambda *args: None)
+    monkeypatch.setattr(decoder, "register_finalizer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(moe, "declare", lambda *args: None)
+    monkeypatch.setattr(moe, "register_finalizer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(fused_moe, "materialize_scale_templates", lambda experts: None)
+    monkeypatch.setattr(fused_moe, "plan_execution", plan_execution)
+    monkeypatch.setattr(moe, "record_routed_expert_tensors", lambda experts: None)
+
+    routed_experts = SimpleNamespace(
+        plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="token")),
+        num_experts=384, has_csf_blocks=False,
+    )
+    weights = SimpleNamespace(engram=None, attention=None, experts=SimpleNamespace(
+        vision_correction=None, router=None, correction=None, experts=routed_experts, shared=None,
+    ))
+    text = dict(rms_norm_eps=1e-6, hc_eps=1e-6, hc_sinkhorn_iters=20,
+                scoring_func="sqrtsoftplus", norm_topk_prob=True, routed_scaling_factor=2.5, swiglu_limit=10.)
+    rows = 8
+    scratch = decoder.Scratch.allocate(rows, 1, 2, "meta")
+    metadata = SimpleNamespace(
+        token_ids=torch.empty(rows, dtype=torch.int64, device="meta"),
+        live_counts=torch.empty(2, dtype=torch.int32, device="meta"),
+    )
+
+    # An unrelated attention gather registered reserve_sms=4 on the shared decode arena.
+    arena = ScratchArena("cpu", overlap=True)
+    arena.register_parallel(SimpleNamespace(name="gates_gather"), SimpleNamespace(name="project_values"), reserve_sms=4)
+    assert arena.reserve_sms_floor == 4
+
+    for requested in (None, 0):
+        layer = decoder.PreparedLayer(
+            0, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
+            shard=SimpleNamespace(world_size=2), mode=mode, runtime=None, coordinator=None,
+            session=object(), name=f"layer0_{mode}_{requested}", workspace=arena, carry=False, defer_post=True,
+            reserve_sms=requested,
+        )
+        assert capacities[-1].reserve_sms == 0
+        # Non-collective concurrent shared expert overlap (reserve_sms=0) remains allowed.
+        arena.register_parallel(layer.experts.plan, SimpleNamespace(name="shared_proj"))
+        # Registering a collective overlap requiring reserved SMs against decode experts still fails closed.
+        with pytest.raises(ValueError, match="requires at least 4 reserved SMs"):
+            arena.register_parallel(SimpleNamespace(name="roce_collective"), layer.experts.plan, reserve_sms=4)
+
+    # Explicit caller reserve_sms is still honored when provided.
+    decoder.PreparedLayer(
+        1, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
+        shard=SimpleNamespace(world_size=2), mode=mode, runtime=None, coordinator=None,
+        session=object(), name=f"layer1_{mode}_explicit", workspace=arena, carry=False, defer_post=True,
+        reserve_sms=2,
+    )
+    assert capacities[-1].reserve_sms == 2
+
+    # Explicit arena-wide min_reserve_sms still dominates exact_reserve_sms=True.
+    arena_floor = ScratchArena("cpu", overlap=True, min_reserve_sms=6)
+    decoder.PreparedLayer(
+        2, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
+        shard=SimpleNamespace(world_size=2), mode=mode, runtime=None, coordinator=None,
+        session=object(), name=f"layer2_{mode}_floor", workspace=arena_floor, carry=False, defer_post=True,
+    )
+    assert capacities[-1].reserve_sms == 6
+
+    # Non-pipelined prefill keeps arena-floor inheritance for packed Engram block-0 prefetch overlap.
+    decoder.PreparedLayer(
+        3, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
+        shard=SimpleNamespace(world_size=2), mode="prefill", runtime=None, coordinator=None,
+        session=object(), name="layer3_prefill_inherit", workspace=arena, carry=False, defer_post=True,
+    )
+    assert capacities[-1].reserve_sms == 4
+
+
 def test_row_shard_roce_engram_overlap_targets_selects_only_overlapping_layers(monkeypatch):
     monkeypatch.setattr(decoder, "_is_dma_runtime", lambda rt: False)
     monkeypatch.setattr(decoder, "row_shard_surfaces", lambda rt: True)
