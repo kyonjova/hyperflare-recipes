@@ -26,7 +26,7 @@ from b12x.preparation import (
 from hyperflare_recipes.components import side_streams
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce
 from hyperflare_recipes.components.head_exchange import PreparedLseReduceScatter, pack_width
-from hyperflare_recipes.components.indexer import PreparedSparseIndexer
+from hyperflare_recipes.components.indexer import PreparedSparseIndexer, supports_fp8_request_ids
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.selected_attention import (
     PreparedSelectedAttention,
@@ -614,11 +614,28 @@ class PreparedDSAIndexer:
         ):
             raise ValueError(f"{name}: DCP indexer requires DSAIndexerScratch allocated with context_world > 1")
 
+        # Use request-indexed page tables with request_ids on multi-query decode
+        # plans (tokens > max_seqs, such as speculative verification) so b12x
+        # selects the grouped planar-FP8 decode route under route="auto".
+        # Single-query decode plans (tokens <= max_seqs) keep token_page_table
+        # so paged_fused avoids extra grouping and merge launches without shared K.
+        self._use_grouped_request_ids = (
+            indexer_mode == "decode"
+            and not metadata.shared_page_table
+            and int(metadata.page_table.shape[0]) < self.tokens
+            and int(metadata.page_table.shape[1]) == int(metadata.token_page_table.shape[1])
+            and supports_fp8_request_ids(
+                caps,
+                query=scratch.q_fp8,
+                cache=index_k_cache,
+                shared_page_table=metadata.shared_page_table,
+            )
+        )
         self.selection = PreparedSparseIndexer(
             scratch.q_fp8,
             scratch.query_weights,
             index_k_cache,
-            metadata.token_page_table,
+            metadata.page_table if self._use_grouped_request_ids else metadata.token_page_table,
             metadata.cache_lengths,
             metadata.active_width,
             scratch.selected_positions,
@@ -627,6 +644,7 @@ class PreparedDSAIndexer:
             name=f"{name}.select",
             workspace=workspace,
             scores=None if context is None else scratch.selected_scores,
+            request_ids=metadata.request_ids if self._use_grouped_request_ids else None,
         )
 
         self.dcp_gathers: tuple[tuple[int, int, int, PreparedAllGather], ...] = ()
@@ -706,6 +724,15 @@ class PreparedDSAIndexer:
         metadata: SparseMQAMetadata | None = None,
     ) -> torch.Tensor:
         meta = self.metadata if metadata is None else metadata
+        if self._use_grouped_request_ids and (
+            meta.shared_page_table
+            or int(meta.page_table.shape[1]) != int(self.metadata.page_table.shape[1])
+        ):
+            raise ValueError(
+                "Grouped PreparedDSAIndexer metadata override requires an unshared page_table "
+                f"of width {int(self.metadata.page_table.shape[1])}, got "
+                f"shared_page_table={meta.shared_page_table} and width {int(meta.page_table.shape[1])}"
+            )
         if self._functional_mode:
             q_normed = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=source.device)
             launch_triton(
@@ -746,9 +773,10 @@ class PreparedDSAIndexer:
             selected_res = self.selection(
                 q_fp8,
                 query_weights,
-                meta.token_page_table,
+                meta.page_table if self._use_grouped_request_ids else meta.token_page_table,
                 meta.cache_lengths,
                 meta.active_width,
+                request_ids=meta.request_ids if self._use_grouped_request_ids else None,
             )
             if self.context is None:
                 return selected_res
