@@ -40,7 +40,7 @@ from hyperflare_recipes.components.collectives import create_all_gather_runtime,
 from hyperflare_recipes.components.head_exchange import create_head_exchange
 from .routing import create_route_runtime
 from ignition.preparation.rank_group import minimum_across_ranks
-from ignition.preparation.capture import capture_forwards
+from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.disposable import storage_ranges
@@ -868,6 +868,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
 
     from hyperflare_recipes.components.pdl_compile import pdl_compile_options
 
+    graphs = {}
     try:
         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,
             stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
@@ -883,6 +884,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             serving_graph_names=tuple(graphs.keys()),
         )
     except BaseException:
+        if graphs:
+            reset_captured_graphs(graphs, drain_device=device)
         if grammar_delivery is not None:
             grammar_delivery.close()
         tiered.close()
