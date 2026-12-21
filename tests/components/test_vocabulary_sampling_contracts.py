@@ -705,6 +705,8 @@ def test_functional_scratch_excludes_step_gates_and_raw_lse_stage_rows_guard(mon
 
 
 def test_vocabulary_sampling_sm120_ptx_compilation_and_div_rn(monkeypatch):
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        pytest.skip("SM120 PTX compilation check requires Triton JIT compiler")
     import inspect
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource, compile as triton_compile
@@ -840,7 +842,7 @@ def test_vocabulary_sampling_sm120_ptx_compilation_and_div_rn(monkeypatch):
         )
         op.prepare()
 
-    # Block verification: width=1 with None draft operands (eager & deferred), width=4 (eager, deferred, point_mass, TP4, compact).
+    # Block verification: width=1 with None draft operands (eager & deferred), width=4 (eager, deferred, point_mass, TP4).
     w1_probs = torch.zeros((batch, 1, vocab), dtype=torch.float32)
     w1_drafts = torch.zeros((batch, 0), dtype=torch.int64)
     w1_dv = torch.ones((batch, 0), dtype=torch.bool)
@@ -883,14 +885,14 @@ def test_vocabulary_sampling_sm120_ptx_compilation_and_div_rn(monkeypatch):
     expected_div_rn_kernels = {
         "_score_tiles",
         "_score_tiles_markov_batched",
-        "_score_tiles_markov_batched_t",
+        "_vocab_score_tiles_markov_tc",
         "_finish_distribution",
         "_finalize_distribution_stats",
         "_extract_and_stage_markov",
         "_finish_distribution_batched",
-        "_selected_records_deferred",
-        "_correction_tiles_deferred",
-        "_complete_block",
+        "_verify_stage1_selected_kernel",
+        "_verify_stage2_residual_tiles_kernel",
+        "_verify_stage3_complete_kernel",
     }
     for kname in expected_div_rn_kernels:
         assert kname in compiled, f"Missing SM120 PTX compilation for {kname}"
@@ -934,7 +936,6 @@ def _bind_interpreter_ops(obj):
 
 
 def _run_interpreter_checks():
-    import triton
     import triton.language as tl
 
     # Match test_inkling2_parallax_contracts.py CPU-interpreter shim for libdevice.log1p.
@@ -944,7 +945,10 @@ def _run_interpreter_checks():
     from hyperflare_recipes.components.speculation import (
         DRAFT_RNG_DOMAIN,
         SpeculativeRngState,
+        TARGET_RNG_DOMAIN,
     )
+
+    vs._TARGET_DOMAIN = TARGET_RNG_DOMAIN
 
     def _fake_prepare(kernel, args, grid, **options):
         op = SimpleNamespace(kernel=kernel, compiled=None, args=args, grid=grid, options=options)
@@ -962,6 +966,8 @@ def _run_interpreter_checks():
         _check_nan_temp_filter_policy_and_logprob_requested(vs)
         _check_point_mass_distribution_masses(vs, SpeculativeRngState)
         _check_width_one_none_draft_verification(vs, SpeculativeRngState)
+        _check_run_step_bound_defaults_and_functional_fail_closed(vs, DRAFT_RNG_DOMAIN)
+        _check_sun_clamped_prefix_ratio_and_bad_pq(vs, SpeculativeRngState)
     finally:
         vs.prepare_triton = orig_prepare
 
@@ -1475,8 +1481,7 @@ def _check_width_one_none_draft_verification(vs, SpeculativeRngState):
     drafts = torch.zeros((batch, 0), dtype=torch.int64)
     draft_valid = torch.ones((batch, 0), dtype=torch.bool)
 
-    # 1. Eager path exercising _distribution_masses, _selected_records, _correction_tiles, _complete_block
-    # with point_mass_proposal=False and draft_probabilities=None.
+    # 1. Eager path with point_mass_proposal=False and draft_probabilities=None.
     eager_probs = torch.empty_like(logits)
     eager_valid = torch.empty((batch, width), dtype=torch.bool)
     soft_eager = vs.PreparedVocabularySoftmax(
@@ -1533,8 +1538,7 @@ def _check_width_one_none_draft_verification(vs, SpeculativeRngState):
     assert out_pre_func.valid.all()
     assert torch.equal(out_pre_func.token_ids, out_eager.token_ids)
 
-    # 3. Deferred path exercising _selected_records_deferred and _correction_tiles_deferred
-    # with draft_probabilities=None and draft_norm_stats=None.
+    # 3. Deferred path with draft_probabilities=None and draft_norm_stats=None.
     def_scores = torch.empty_like(logits)
     def_valid = torch.empty((batch, width), dtype=torch.bool)
     def_ns = torch.empty((batch, width, vs.NORM_STATS_WORDS), dtype=torch.float32)
@@ -1567,6 +1571,208 @@ def _check_width_one_none_draft_verification(vs, SpeculativeRngState):
     )
     assert out_def_func.valid.all()
     assert torch.equal(out_def_func.token_ids, out_eager.token_ids)
+
+
+def _check_run_step_bound_defaults_and_functional_fail_closed(vs, draft_domain):
+    batch, depth, vocab = 2, 2, 64
+    state = _fake_request_state(batch, vocab)
+    state.parameters[:batch, 0] = 0.0
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+    logits = torch.randn((batch, depth, vocab), generator=torch.Generator().manual_seed(911), dtype=torch.float32)
+    probs = torch.empty_like(logits)
+    valid = torch.empty((batch, depth), dtype=torch.bool)
+    tokens = torch.zeros((batch, depth), dtype=torch.int64)
+    pending = torch.tensor([1, 2], dtype=torch.int64)
+    seeds = state.seed[:batch] ^ draft_domain
+    offsets = torch.zeros(batch, dtype=torch.int64)
+
+    op = vs.PreparedVocabularySoftmax(
+        logits, probs, valid, state, slots, gens, live, tokens,
+        start=0, runtime=None, session=None, coordinator=None, name="runstep.defaults",
+        pending=pending, seeds=seeds, offsets=offsets, tokens=tokens,
+    )
+    op.prepare()
+    # Bound mode: omitting pending/seeds/offsets must fall back to bound tensors, never pass NULL.
+    op.run_step(0, logits, tokens)
+    assert valid[:, 0].all()
+    assert torch.equal(tokens[:, 0], logits[:, 0].argmax(dim=-1))
+
+    # Functional mode: omitting seeds/offsets must fail closed with ValueError instead of NULL deref.
+    op.functional()
+    try:
+        op.run_step(0, logits, tokens)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("functional run_step without seeds/offsets must raise ValueError")
+
+
+def _check_sun_clamped_prefix_ratio_and_bad_pq(vs, SpeculativeRngState):
+    batch, width, vocab = 2, 4, 64
+    state = _fake_request_state(batch, vocab)
+    state.parameters[:batch, 0] = 1.0
+    rng = SpeculativeRngState.allocate("cpu", capacity=4)
+    rng.generation[:batch].fill_(7)
+    slots = torch.arange(batch, dtype=torch.int32)
+    gens = torch.full((batch,), 7, dtype=torch.int64)
+    live = torch.tensor([batch], dtype=torch.int32)
+
+    # Row 0: at s=0, draft selects token 5 with p_0[5] = 0.5 > 0 and q_0[5] = 0.0 ->
+    # Sun et al. clamped prefix ratio at pos=1 MUST stay 1.0 (not collapse to 0.0), so
+    # pos=1 residual max(1.0 * p_1 - q_1, 0) remains strictly positive and row 0 stays valid.
+    # Row 1: has a negative non-selected probability in target_probs -> Stage 2 bad_pq rejects it.
+    target_probs = torch.full((batch, width, vocab), 0.0, dtype=torch.float32)
+    draft_probs = torch.full((batch, width - 1, vocab), 0.0, dtype=torch.float32)
+
+    target_probs[0, 0, 5] = 0.5
+    target_probs[0, 0, 6] = 0.5
+    draft_probs[0, 0, 5] = 0.0
+    draft_probs[0, 0, 7] = 1.0
+
+    target_probs[0, 1, 10] = 0.8
+    target_probs[0, 1, 11] = 0.2
+    draft_probs[0, 1, 10] = 0.2
+    draft_probs[0, 1, 11] = 0.8
+
+    target_probs[0, 2, 12] = 1.0
+    draft_probs[0, 2, 12] = 1.0
+    target_probs[0, 3, 13] = 1.0
+
+    # Row 1: normalized sum == 1.0, selected entries positive, but non-selected token 20 is negative.
+    target_probs[1, :, 1] = 1.2
+    target_probs[1, :, 20] = -0.2
+    draft_probs[1, :, 1] = 1.0
+
+    drafts = torch.tensor([[5, 10, 12], [1, 1, 1]], dtype=torch.int64)
+    draft_valid = torch.ones((batch, width - 1), dtype=torch.bool)
+    target_valid = torch.ones((batch, width), dtype=torch.bool)
+
+    verify = vs.PreparedVocabularyBlockVerification(
+        draft_probs, drafts, target_probs, state, slots, gens, live,
+        start=0, runtime=None, session=None, coordinator=None, name="sun.badpq",
+        rng=rng, draft_valid=draft_valid, target_valid=target_valid,
+    )
+    verify.prepare()
+    out = verify()
+    assert bool(out.valid[0].item())
+    # Because rho_1 == 1.0 (clamped) and p_1[10]=0.8 > q_1[10]=0.2, pos=1 residual sum must be > 0.
+    plane = verify.summary_words // 4
+    res_pos1 = float(verify.scratch["residual_summary"][0, 1].item())
+    assert abs(res_pos1 - 0.6) < 1e-4, f"expected clamped prefix ratio 1.0 -> residual 0.6, got {res_pos1}"
+    # Row 1 must be invalidated by Stage-2 bad_pq detection (negative non-selected probability).
+    assert not bool(out.valid[1].item())
+    assert int(out.accepted_drafts[1].item()) == 0
+    assert int(out.proposed_count[1].item()) == 0
+    assert float(verify.scratch["residual_summary"][1, 3 * plane].item()) != 0.0
+
+
+def test_triton_kernels_hygiene_and_cuda_compile_coherence():
+    import triton.language as tl
+    from hyperflare_recipes.components import vocabulary_sampling as vs
+
+    src = Path(vs.__file__).read_text()
+    assert "os.environ" not in src
+    assert "\nimport os\n" not in src
+    assert isinstance(vs._GUMBEL_COUNTER_DOMAIN, tl.constexpr)
+    assert isinstance(vs._TARGET_DOMAIN, tl.constexpr)
+
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available():
+        return
+
+    from hyperflare_recipes.components.markov_sampling import fp8_markov_head
+    from hyperflare_recipes.components.speculation import DRAFT_RNG_DOMAIN, SpeculativeRngState
+    from ignition.components.sampling import DeviceRequestState, RUNNING
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = torch.device("cuda")
+    vocab, width, depth, rank = 1024, 6, 5, 64
+    batch = 32
+    state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
+    state.status.fill_(RUNNING)
+    state.generation.fill_(7)
+    state.seed[:batch].copy_(torch.arange(batch, device=device, dtype=torch.int64) + 501)
+    state.parameters[:batch].copy_(torch.tensor([0.8, 1.0, 0.0, 1.0, 0.0, 0.0], device=device))
+    state.top_k.fill_(-1)
+    slots = torch.arange(batch, device=device, dtype=torch.int32)
+    gens = torch.full((batch,), 7, device=device, dtype=torch.int64)
+    live = torch.tensor([batch], device=device, dtype=torch.int32)
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    emb = (torch.randn((vocab, rank), generator=gen) * 0.1).to(device, torch.bfloat16)
+    head = fp8_markov_head((torch.randn((vocab, rank), generator=gen) * 0.1).to(device, torch.bfloat16))
+    logits = torch.randn((batch, depth, vocab), generator=gen).to(device, torch.bfloat16)
+    pending = torch.randint(0, vocab, (batch,), generator=gen, dtype=torch.int64).to(device)
+    seeds = state.seed[:batch].view(torch.int64) ^ DRAFT_RNG_DOMAIN
+    offsets = torch.full((batch,), 32, dtype=torch.int64, device=device)
+
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="contracts-cuda-coherence",
+        workload_schema="contracts-cuda-v1",
+        numerical_policy="fp32",
+        autotune_effort="off",
+    ) as session:
+        outputs = {}
+        for fused in (False, True):
+            probs = torch.empty((batch, depth, vocab), dtype=torch.float32, device=device)
+            valid = torch.empty((batch, depth), dtype=torch.bool, device=device)
+            tokens = torch.zeros((batch, depth), dtype=torch.int64, device=device)
+            ns = torch.empty((batch, depth, vs.NORM_STATS_WORDS), dtype=torch.float32, device=device)
+            op = vs.PreparedVocabularySoftmax(
+                logits, probs, valid, state, slots, gens, live, tokens,
+                start=0, runtime=None, session=session, coordinator=None,
+                name=f"coherence.f{int(fused)}",
+                pending=pending, seeds=seeds, offsets=offsets, tokens=tokens,
+                embedding=emb, head=head, norm_stats=ns, fused_summary=fused,
+            )
+            op.prepare()
+            op()
+            torch.cuda.synchronize()
+            ref_tok = tokens.clone()
+            ref_ns = ns.clone()
+            # Replay 4x inside a CUDA graph to confirm self-resetting atomic counters & GPU-scope coherence.
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                op()
+            for _ in range(4):
+                tokens.zero_()
+                g.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(tokens, ref_tok)
+            torch.testing.assert_close(ns, ref_ns, rtol=0.0, atol=0.0)
+            outputs[fused] = (ref_tok, ref_ns, valid.clone())
+
+        assert torch.equal(outputs[True][0], outputs[False][0])
+        assert torch.equal(outputs[True][2], outputs[False][2])
+        torch.testing.assert_close(outputs[True][1], outputs[False][1], rtol=1e-6, atol=1e-6)
+
+        # Verify multi-width (W=6) BlockVerification compiles cleanly on CUDA without constexpr errors.
+        rng = SpeculativeRngState.allocate(device, capacity=batch)
+        rng.generation.fill_(7)
+        tp = torch.randn((batch, width, vocab), generator=gen).to(device, torch.float32)
+        dp = torch.randn((batch, depth, vocab), generator=gen).to(device, torch.float32)
+        tns = torch.zeros((batch, width, vs.NORM_STATS_WORDS), dtype=torch.float32, device=device)
+        dns = torch.zeros((batch, depth, vs.NORM_STATS_WORDS), dtype=torch.float32, device=device)
+        tns[..., 1] = 1.0
+        tns[..., 2] = 1.0
+        tns[..., 3] = -1.0
+        dns[..., 1] = 1.0
+        dns[..., 2] = 1.0
+        dns[..., 3] = -1.0
+        ver = vs.PreparedVocabularyBlockVerification(
+            dp, outputs[True][0], tp, state, slots, gens, live,
+            start=0, runtime=None, session=session, coordinator=None, name="coherence.verify",
+            rng=rng,
+            draft_valid=outputs[True][2],
+            target_valid=torch.ones((batch, width), dtype=torch.bool, device=device),
+            target_norm_stats=tns,
+            draft_norm_stats=dns,
+        )
+        ver.prepare()
+        res = ver()
+        torch.cuda.synchronize()
+        assert res.accepted_drafts.shape == (batch,)
 
 
 if __name__ == "__main__":
