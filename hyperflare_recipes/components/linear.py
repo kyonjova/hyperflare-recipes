@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from functools import partial
+import inspect
 import math
 
 import torch
@@ -665,12 +666,15 @@ class QuantizedProjection:
                 weight=parts(weight)[:2])
         else:
             expected_rows = math.prod(source.shape[:-1]) if source.ndim >= 2 else 0
+            bs_extra = {} if self.activation_scale is None else {"activation_global_scale": self.activation_scale}
+            if rhs_prefetch_ready and "rhs_prefetch_ready" in inspect.signature(blockscaled.query_from_call).parameters:
+                bs_extra["rhs_prefetch_ready"] = True
             query = blockscaled.query_from_call(source, weight, out=output, activation_mode=activation_mode,
                                                source_activation=source_activation,
                                                expected_m=expected_rows or None,
                                                allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
                                                workspace=None if isinstance(workspace, ScratchArena) else workspace,
-                                               **({} if self.activation_scale is None else {"activation_global_scale": self.activation_scale}))
+                                               **bs_extra)
             if workspace is None or isinstance(workspace, ScratchArena):
                 query = replace(query, workspace_form="provided", workspace_nbytes=None)
             self.plan = _overridden(blockscaled.plan, query, plan_override)

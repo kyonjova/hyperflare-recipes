@@ -3227,7 +3227,7 @@ class PreparedAttention:
                     qkv_encoded if qkv_preencoded else
                     (self.norm_quant.encoded if key == "q_b" and use_quantized_seam and self.norm_quant is not None else None)
                 ),
-                rhs_prefetch_ready=use_quantized_seam,
+                rhs_prefetch_ready=use_quantized_seam or (packed_mxfp8 and mode != "prefill"),
                 allow_bf16_atomic_reduction=not packed_mxfp8,
                 examples=examples, example_role="attention." + key,
                 plan_override=pins.get(key) if use_quantized_seam else None,

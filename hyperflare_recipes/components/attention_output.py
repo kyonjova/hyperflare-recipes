@@ -431,6 +431,8 @@ class PreparedGroupedOutputProjection:
         plan_source = source[: self.micro_rows] if self.micro_chunks > 1 else source
         plan_output = output[: self.micro_rows] if self.micro_chunks > 1 else output
         plan_positions = positions[: self.micro_rows] if (self.inv_rope and self.micro_chunks > 1) else positions
+        if self.micro_rows <= 64 and hasattr(wo_projection.WoProjectionQuery, "rhs_prefetch_ready"):
+            invocation = {**invocation, "rhs_prefetch_ready": True}
         self.plan = wo_projection.plan(
             wo_projection.Caps(
                 device=device,
