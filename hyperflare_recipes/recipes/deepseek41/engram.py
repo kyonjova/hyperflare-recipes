@@ -303,6 +303,7 @@ class Tables:
     staging_hosts: dict = field(default_factory=dict)
     share_token_map: bool = False
     no_readiness_barrier: bool = False
+    prepared_manifest: dict | None = None
 
     @property
     def staged_heads(self) -> int:
@@ -428,6 +429,127 @@ class Tables:
             no_readiness_barrier=bool(no_readiness_barrier),
         )
 
+    @classmethod
+    def prepare_from_core(
+        cls,
+        importer,
+        config,
+        *,
+        tokens,
+        device,
+        sequence,
+        frame,
+        host_allocator,
+        progress=None,
+        shard=None,
+        lcm_shards=None,
+        extra_readiness_intervals=0,
+        policy=None,
+        engram_staging_host: bool | None = None,
+        share_token_map: bool | None = None,
+        no_readiness_barrier: bool | None = None,
+    ):
+        """Reconstruct `Tables` directly from a verified signed core's Engram manifest."""
+        from types import SimpleNamespace
+        from hyperflare_recipes.components.parallel import TensorParallelShard
+
+        shard = shard or TensorParallelShard(0, 1)
+        if engram_staging_host is None:
+            engram_staging_host = bool(policy.memory.engram_staging_host) if policy is not None else False
+        if share_token_map is None:
+            share_token_map = bool(policy.memory.share_engram_token_map) if policy is not None else False
+        if no_readiness_barrier is None:
+            no_readiness_barrier = bool(policy.prefill.engram_no_readiness_barrier) if policy is not None else False
+
+        engram_manifest = importer.engram_manifest()
+        if engram_manifest is None:
+            raise ValueError("source core carries no Engram manifest for DeepSeek V4.1 rebuild")
+        token_map = tuple(int(v) for v in engram_manifest["token_map"])
+        size = int(engram_manifest["compressed_vocabulary"])
+        text = config.text
+        if size != int(text["engram_compressed_vocab_size"]):
+            raise ValueError(f"Engram compressed vocabulary differs: {size}")
+        geometry = engram.build_geometry(
+            layer_ids=tuple(text["engram_layer_ids"]),
+            base_table_size=text["engram_vocab_size"],
+            compressed_vocab_size=size,
+        )
+        if geometry.num_embeddings != tuple(text["engram_num_embeddings"]):
+            raise ValueError("Engram hash geometry differs from source core tables")
+        tables_by_layer = {int(t["layer"]): t for t in engram_manifest.get("tables", ())}
+        if set(tables_by_layer) != set(geometry.layer_ids):
+            raise ValueError(
+                f"source core Engram layers {sorted(tables_by_layer)} disagree with {geometry.layer_ids}"
+            )
+        compact_heads = _supports_compact_heads() and shard.world_size > 1 and 24 % shard.world_size == 0
+        staged_heads = 24 // shard.world_size if compact_heads else 24
+        advisory_prefetch = _supports_advisory_prefetch()
+        sources, inputs, mailboxes, prefetch_mailboxes, row_mapping, staging_hosts = {}, {}, {}, {}, {}, {}
+        timings = ReadinessTimings.allocate(frame, len(geometry.layer_ids) + extra_readiness_intervals)
+        with phase(progress, "Prepare embedding tables from core") as stage:
+            total_bytes = 0
+            for index, layer in enumerate(geometry.layer_ids):
+                rows = geometry.num_embeddings[index]
+                table_desc = tables_by_layer[layer]
+                if int(table_desc["rows"]) != rows:
+                    raise ValueError(f"Engram layer {layer} rows {table_desc['rows']} != {rows}")
+                pair = (
+                    SimpleNamespace(nbytes=rows * 256),
+                    SimpleNamespace(nbytes=rows * 8),
+                )
+                sources[layer] = pair
+                total_bytes += rows * 264
+                partition = EmbeddingHeadPartition.for_rank(
+                    geometry.offsets[index], rows, shard.rank, shard.world_size, lcm_shards=lcm_shards
+                )
+                row_mapping[layer] = torch.tensor(partition.row_mapping, dtype=torch.int64, device=device)
+                if engram_staging_host and host_allocator is not None:
+                    w_host = host_allocator(f"engram_{layer}_weights", (tokens * staged_heads, 256), torch.uint8)
+                    w_host.host_view.zero_()
+                    s_host = host_allocator(f"engram_{layer}_scales", (tokens * staged_heads, 8), torch.uint8)
+                    s_host.host_view.zero_()
+                    staging_hosts[layer] = (w_host, s_host)
+                    hashes = persistent_zeros((tokens, staged_heads), torch.int64, device).fill_(-1)
+                    ready = torch.cuda.Event(external=True)
+                    if torch.device(device).type == "cuda":
+                        ready.record(torch.cuda.current_stream(device))
+                    inputs[layer] = EngramInputs(w_host.device_view, s_host.device_view, hashes, ready, timings, index)
+                elif compact_heads:
+                    inputs[layer] = EngramInputs.allocate(
+                        tokens, device, timings=timings, interval=index, heads=staged_heads
+                    )
+                else:
+                    inputs[layer] = EngramInputs.allocate(tokens, device, timings=timings, interval=index)
+                mailboxes[layer] = host_allocator(f"engram_{layer}_requests", (tokens * staged_heads + 1,), torch.int64)
+                mailboxes[layer].host_view.zero_()
+                if advisory_prefetch:
+                    prefetch_mailboxes[layer] = host_allocator(
+                        f"engram_{layer}_prefetch", (tokens * staged_heads + 2,), torch.int64
+                    )
+                    prefetch_mailboxes[layer].host_view.zero_()
+            stage.update(f"{total_bytes / (1 << 30):.1f} GiB verified in source core")
+        rank_heads = EmbeddingHeadPartition.rank_heads(24, shard.rank, shard.world_size, lcm_shards=lcm_shards)
+        columns = persistent_copy(
+            torch.tensor([head * 256 + column for head in rank_heads for column in range(256)], dtype=torch.int64, device=device)
+        )
+        return cls(
+            geometry,
+            token_map,
+            sources,
+            inputs,
+            mailboxes,
+            sequence,
+            shard,
+            row_mapping,
+            columns,
+            prefetch_mailboxes=prefetch_mailboxes,
+            lcm_shards=lcm_shards,
+            staging_hosts=staging_hosts,
+            share_token_map=bool(share_token_map),
+            no_readiness_barrier=bool(no_readiness_barrier),
+            prepared_manifest=dict(engram_manifest),
+        )
+
     @cached_property
     def device_token_map(self):
         device = next(iter(self.inputs.values())).hashes.device
@@ -500,6 +622,46 @@ class Tables:
 
     def export_metadata(self):
         """Describe table geometry and checkpoint spans for native publication (preserving LCM buckets)."""
+        if self.prepared_manifest is not None:
+            tables = []
+            for entry in self.prepared_manifest["tables"]:
+                layer = int(entry["layer"])
+                table = dict(
+                    layer=layer,
+                    rows=int(entry["rows"]),
+                    embedding_width=int(entry["embedding_width"]),
+                    scale_block=int(entry["scale_block"]),
+                    encoding=str(entry["encoding"]),
+                    weight_buffer=f"engram_{layer}_weights",
+                    scale_buffer=f"engram_{layer}_scales",
+                    hash_buffer=f"engram_{layer}_hashes",
+                    ready_event=f"engram_{layer}_ready",
+                    request_buffer=f"engram_{layer}_requests",
+                    hash=dict(entry["hash"]),
+                    **({"prefetch_buffer": f"engram_{layer}_prefetch"} if layer in self.prefetch_mailboxes else {}),
+                )
+                if "shards" in entry and entry["shards"]:
+                    table["shards"] = [
+                        {
+                            "rank": int(sh["rank"]),
+                            "first_row": int(sh["first_row"]),
+                            "rows": int(sh["rows"]),
+                            "weights": [dict(seg) for seg in sh["weights"]],
+                            **({"scales": [dict(seg) for seg in sh["scales"]]} if "scales" in sh else {}),
+                        }
+                        for sh in entry["shards"]
+                    ]
+                else:
+                    table["weights"] = [dict(seg) for seg in entry["weights"]]
+                    if "scales" in entry:
+                        table["scales"] = [dict(seg) for seg in entry["scales"]]
+                tables.append(table)
+            return dict(
+                token_map=list(self.token_map),
+                pad_token_id=int(self.prepared_manifest["pad_token_id"]),
+                compressed_vocabulary=int(self.prepared_manifest["compressed_vocabulary"]),
+                tables=tables,
+            )
         buckets = EmbeddingHeadPartition.resolve_lcm_shards(24, self.shard.world_size, self.lcm_shards)
         buckets_per_rank = buckets // self.shard.world_size
         tables = []

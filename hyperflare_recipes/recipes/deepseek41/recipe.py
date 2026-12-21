@@ -912,6 +912,55 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
                          ranks=ranks, checkpoint=plan.checkpoint)
 
 
+def rebuild(importer, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
+            core_storage=None, ranks=None):
+    from ignition.preparation.rank_group import rebuild_group
+    from .bootstrap import PreparationConfig, rebuild_rank
+
+    prep_kwargs = common_preparation_kwargs(
+        plan, compile_forwards=compile_forwards, kernel_cache=kernel_cache, retain_graphs=retain_graphs,
+    )
+    spans_hosts = ranks is not None and len(set(ranks.hosts)) > 1
+    plan_gpus = tuple(getattr(plan, "gpus", ()) or ())
+    is_sm121 = (
+        bool(all(gpu.capability == (12, 1) for gpu in plan_gpus))
+        if plan_gpus
+        else None
+    )
+    param_ctx = getattr(plan, "parameter_context", None)
+    if param_ctx is None and plan_gpus:
+        param_ctx = ParameterContext(
+            recipe=getattr(plan, "recipe", None),
+            checkpoint=getattr(plan, "checkpoint", None),
+            root=plan.parameters,
+            gpus=plan_gpus,
+            world_size=plan.world_size,
+        )
+    elif param_ctx is not None and not param_ctx.gpus and plan_gpus:
+        param_ctx = replace(param_ctx, gpus=plan_gpus)
+    policy = plan.parameters.resolve_policy(
+        param_ctx,
+        world_size=plan.world_size,
+        trellismx=False,
+        is_sm121=is_sm121,
+        is_roce=spans_hosts if ranks is not None else None,
+    )
+    config = PreparationConfig(
+        **prep_kwargs,
+        devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
+        hosts=None if ranks is None else ranks.hosts,
+        minimum_pages=plan.minimum_pages,
+        sm103=getattr(plan, "sm103", None),
+        is_sm121=is_sm121,
+        lcm_shards=getattr(getattr(plan, "parameter_context", None), "lcm_shards", None),
+        policy=policy,
+    )
+    if plan.world_size == 1:
+        return rebuild_rank(importer, config, rank=0, group=None, progress=progress, core_storage=core_storage)
+    return rebuild_group(importer, config, rebuild_rank, progress=progress, core_storage=core_storage,
+                         ranks=ranks)
+
+
 def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
     import json
 
@@ -989,6 +1038,7 @@ RECIPE = Recipe(
     name="deepseek41",
     served_model_name="DeepSeek-V4.1-Flash",
     prepare=prepare,
+    rebuild=rebuild,
     usage=usage,
     inspect_replacement=_inspect_trellismx_replacement,
     speculative_methods=MappingProxyType({
