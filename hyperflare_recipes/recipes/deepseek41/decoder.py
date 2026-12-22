@@ -11408,7 +11408,7 @@ class PreparedDecoder:
             and world in (2, 3)
             and self.auxiliary_shape[0] < POST_PRE_INPLACE_MIN_TOKENS
             and metadata.positions.is_cuda
-            and torch.cuda.get_device_capability(metadata.positions.device) == (12, 0)
+            and torch.cuda.get_device_capability(metadata.positions.device) in ((12, 0), (12, 1))
         )
         self.safe_tokens = torch.zeros_like(metadata.token_ids) if self.vision is not None else metadata.token_ids
         self.host_rows = (

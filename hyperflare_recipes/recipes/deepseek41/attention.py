@@ -2778,7 +2778,7 @@ def resolve_split_swa_h24(
         and mla_compute_mode == "bf16"
         and int(tokens) > 0
         and device.type == "cuda"
-        and torch.cuda.get_device_capability(device) == (12, 0)
+        and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
     ):
         return False
     has_legacy_meta = window_metadata is not None and not getattr(window_metadata, "compact_slots", False)

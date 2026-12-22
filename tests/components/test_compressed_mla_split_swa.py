@@ -589,6 +589,10 @@ def test_resolve_split_swa_h24_single_source_and_finalizer_guard(monkeypatch) ->
     monkeypatch.setattr(ds_attention.torch.cuda, "get_device_capability", lambda dev: (12, 1))
     assert ds_attention.resolve_split_swa_h24(
         scratch=attn_scratch, tokens=8, mode="verify", max_query_tokens=8, mla_compute_mode="bf16", device=cuda_dev
+    ) is True
+    monkeypatch.setattr(ds_attention.torch.cuda, "get_device_capability", lambda dev: (9, 0))
+    assert ds_attention.resolve_split_swa_h24(
+        scratch=attn_scratch, tokens=8, mode="verify", max_query_tokens=8, mla_compute_mode="bf16", device=cuda_dev
     ) is False
     monkeypatch.setattr(ds_attention.torch.cuda, "get_device_capability", lambda dev: (12, 0))
     monkeypatch.setattr(ds_attention, "supports_split_swa_h24", lambda: False)
