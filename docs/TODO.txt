@@ -832,3 +832,12 @@
     verified on 48-SM GB10 SM121). Close once SM120/SM103 hardware parity and
     end-to-end exported-core serving checks pass under `--autotune-effort off`
     and `--autotune-effort default`.
+
+[ ] Qualify preparation-time `DECODE_GEMV_CONTRACT` (`flare.decode_gemv`) tuning
+    in `hyperflare_recipes/components/decode_gemv.py` and `linear.py` through
+    Layer-3 `ignition export` and live `flare run CORE` on an Inkling 2
+    checkpoint (`--autotune-effort off` vs `--autotune-effort default`), and
+    verify `tests/components/test_decode_gemv_cuda.py` plus cold-DRAM latency
+    comparisons on discrete SM120 and SM103 GPUs and reduced-SM / Green Context
+    SM121 partitions. Close once Inkling 2 exported-core serving and
+    SM120/SM103 CUDA runs pass.
