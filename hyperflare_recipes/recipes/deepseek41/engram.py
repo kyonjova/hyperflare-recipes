@@ -580,6 +580,8 @@ class Tables:
 
     def resident_catalog(self):
         """Source spans and native bindings for shared RAM delivery without core export."""
+        if self.prepared_manifest is not None:
+            return None
         staged_heads = self.staged_heads
         return {
             "vocabulary": len(self.token_map),

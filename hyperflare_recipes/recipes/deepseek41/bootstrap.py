@@ -2594,6 +2594,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
     is_exl3 = config.is_exl3
     tmx_source = None
     dfly_identity = None
+    offload_params = config.tiered_moe_offload
 
     if importer is not None:
         from .prepared_weights import load_prepared_model_weights, reconstruct_model_config

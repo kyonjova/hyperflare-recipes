@@ -189,3 +189,4 @@ def test_deepseek41_recipe_declares_rebuild_and_reconstructs_config():
     assert len(exported["tables"]) == 2
     assert exported["tables"][0]["prefetch_buffer"] == "engram_1_prefetch"
     assert exported["tables"][0]["shards"][0]["weights"][0]["path"] == "/tmp/engram.safetensors"
+    assert tables.resident_catalog() is None
