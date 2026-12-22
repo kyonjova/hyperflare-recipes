@@ -147,8 +147,28 @@ def test_deepseek41_recipe_declares_rebuild_and_reconstructs_config():
     assert cfg.layers == 40
     assert cfg.vision is not None
     assert cfg.draft.layers == 3
+    assert cfg.draft.block_size == 5
+    assert cfg.draft.noise_token == 128799
+    assert cfg.draft.target_layers == (37, 38, 39)
+    assert cfg.text["rms_norm_eps"] == 1e-20
+    assert cfg.text["rope_theta"] == 10000
+    assert cfg.text["compress_rope_theta"] == 160000
+    assert cfg.text["rope_scaling"]["rope_type"] == "yarn"
+    assert cfg.text["swiglu_limit"] == 10.0
+    assert cfg.text["routed_scaling_factor"] == 1.5
+    assert cfg.text["hc_sinkhorn_iters"] == 20
+    assert cfg.text["hc_eps"] == 1e-6
     assert cfg.text["engram_layer_ids"] == [1, 14]
+    assert cfg.text["engram_vocab_size"] == 16000000
     assert cfg.text["engram_compressed_vocab_size"] == 99092
+
+    from b12x.sequence import engram as b12x_engram
+    geom = b12x_engram.build_geometry(
+        layer_ids=tuple(cfg.text["engram_layer_ids"]),
+        base_table_size=cfg.text["engram_vocab_size"],
+        compressed_vocab_size=cfg.text["engram_compressed_vocab_size"],
+    )
+    assert geom.num_embeddings == (384006168, 384016682)
 
     # Tables.export_metadata() preserves prepared_manifest spans verbatim.
     tables = Tables(

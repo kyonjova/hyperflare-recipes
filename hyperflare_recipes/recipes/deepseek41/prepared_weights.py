@@ -59,19 +59,38 @@ def reconstruct_model_config(importer, *, rank: int = 0) -> ModelConfig:
     text = {
         **TEXT_GEOMETRY,
         **QUALIFIED_ENCODER_SCHEDULE,
-        "rms_norm_eps": 1e-6,
-        "rope_theta": 1000000.0,
-        "compress_rope_theta": 1000000.0,
+        "model_type": "deepseek_v41_text",
+        "hidden_act": "silu",
+        "swiglu_limit": 10.0,
+        "rms_norm_eps": 1e-20,
+        "attention_bias": False,
+        "attention_dropout": 0.0,
+        "use_cache": True,
+        "tie_word_embeddings": False,
         "max_position_embeddings": int((importer.serving_contract or {}).get("max_sequence_tokens") or 1048576),
-        "swiglu_limit": 7.0,
+        "rope_theta": 10000,
+        "rope_scaling": {
+            "rope_type": "yarn",
+            "factor": 16,
+            "beta_fast": 32,
+            "beta_slow": 1,
+            "original_max_position_embeddings": 65536,
+        },
+        "topk_method": "noaux_tc",
+        "norm_topk_prob": True,
+        "routed_scaling_factor": 1.5,
+        "compress_rope_theta": 160000,
+        "hc_sinkhorn_iters": 20,
+        "hc_eps": 1e-6,
         "engram_layer_ids": layer_ids,
-        "engram_vocab_size": [15360000, 15360000][: len(layer_ids)],
+        "engram_vocab_size": 16000000,
+        "engram_pad_token_id": int(engram_manifest.get("pad_token_id", 2)),
         "engram_compressed_vocab_size": compressed_vocab,
         "engram_num_embeddings": num_embeddings,
         "num_nextn_predict_layers": 3,
-        "dspark_block_size": 8,
-        "dspark_noise_token_id": 129263,
-        "dspark_target_layer_ids": [24, 32, 39],
+        "dspark_block_size": 5,
+        "dspark_noise_token_id": 128799,
+        "dspark_target_layer_ids": [37, 38, 39],
         "dspark_markov_rank": 256,
         "dspark_n_routed_experts": 128,
         "dspark_num_experts_per_tok": 3,
@@ -83,6 +102,9 @@ def reconstruct_model_config(importer, *, rank: int = 0) -> ModelConfig:
     raw = {
         "model_type": "deepseek_v41",
         "architectures": ["DeepseekV41ForCausalLM"],
+        "bos_token_id": 0,
+        "eos_token_id": 1,
+        "pad_token_id": 2,
         "text_config": text,
         "quantization_config": {
             "quant_method": "fp8",
@@ -93,7 +115,7 @@ def reconstruct_model_config(importer, *, rank: int = 0) -> ModelConfig:
         },
     }
     if has_vision:
-        raw["vision_config"] = dict(_VISION_GEOMETRY)
+        raw["vision_config"] = {"model_type": "deepseek_v41_vision", **_VISION_GEOMETRY}
         raw["image_token_id"] = 129264
     return ModelConfig.from_dict(raw)
 
@@ -632,7 +654,7 @@ def load_prepared_model_weights(
                 device=device,
                 draft=True,
                 catalog=catalog,
-                canonical_repack_available=False,
+                canonical_repack_available=has_canonical_repack,
                 kernel_cache=kernel_cache,
             )
             for i in range(config.draft.layers)
