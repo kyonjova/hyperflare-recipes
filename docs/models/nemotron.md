@@ -1,4 +1,6 @@
-# Nemotron 3.5 recipes (`nemotron_h`)
+# Nemotron 3.5 recipes (`nemotron_h`, `nemotron_parse`)
+
+## Nemotron 3.5 hybrid reasoning recipes (`nemotron_h`)
 
 Both checkpoints share `NemotronH_Omni_Reasoning_V3`, 262,144-token context,
 128-token pages, C-RADIO still-image vision (video is not prepared),
@@ -63,3 +65,49 @@ budget). Supports `ignition bench nemotron-bolt-24gb` at TP1.
   speculation; quantizes unquantized BF16 draft-body projections independently
   of target and proposal-head precision, and rejects `nvfp4` when combined with
   `--online-mxfp8`).
+
+## Nemotron-3.5-Parse document OCR recipe (`nemotron_parse`)
+
+Single-GPU SM120 recipe for `nvidia/Nemotron-3.5-Parse` (`RadioMBartPrefixForCausalLM`,
+16,384-token context, 128-token pages, default concurrency 64, 4,096-token prefill
+chunks, 1-step native MTP speculation, and greedy OCR sampling defaults
+`SamplingDefaults(temperature=0.01, top_p=1.0, top_k=1, repetition_penalty=1.1)`
+matching the official `generation_config.json` and model card).
+
+- **Checkpoints:**
+  - `nemotron-3.5-parse` / `nemotron-parse`: `nvidia/Nemotron-3.5-Parse`
+    (`c06ae3d0360b0c7ad02dd2c8ca678eb8d379f423`, 2.35 GiB stored / 1.21 GiB device,
+    TP1 SM120). Architecture-compatible fine-tuned checkpoints are matched via
+    `matches_nemotron_parse_config`.
+- **Architecture and execution:**
+  - **Vision tower (`vision.py`):** 27-layer C-RADIOv4-SO400M (`H=1152`, 16 heads
+    × `D=72`, 10 CLS/register tokens, 128×128 content-normalized bilinear positional
+    embedding, exact erf-GELU `4304`) plus 4× horizontal `conv2` neck and 1 summary
+    token across 8 NaViT patch capacities (`1024..13312`, up to 4,096 features per
+    request), using Helios `NEMOTRON_PARSE_IMAGE_PREPARATION` and
+    `NEMOTRON_PARSE_IMAGE_LAYOUT` contracts with a `TokenSegments` chat template
+    (`assets/chat_template.jinja`) placing image placeholders before text.
+  - **Decoder and MTP (`decoder.py`, `mtp.py`, `cute_decode_megakernel.py`):**
+    10-layer NoPE GQA decoder (`H=1024`, 16Q / 8KV heads × `D=64`, `FFN=4096`,
+    tied `72,512 × 1,024` BF16 embedding and LM head) and a stateless 1-step
+    two-linear MTP head (`extra_proj[0]` `[1024, 1024]` + `extra_heads[0]`
+    `[1024, 1024]` feeding the tied LM head, no RMSNorm). Prefill and `T > 8` decode use per-layer
+    `PreparedDecoder`; `T <= 8` decode and `W=2` MTP verification execute in a
+    single runtime-clampable SM120 cooperative decode megakernel (`cooperative=True`,
+    runtime `gridDim.x` barriers/work loops, `COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS`,
+    `min_compute_sms=1`) backed by persistent zero-initialized barrier and split-K
+    accumulator storage outside `export_zero_ranges`.
+- **Precision scopes (`NemotronParseParameters`):** Default preparation preserves
+  lossless BF16 weights and BF16 KV cache. Optional `--online-mxfp8` scopes
+  (`bf16kv`, `llm-bf16kv-bf16vit`, `llm-fp8kv-bf16vit`, `all-head-bf16kv-bf16vit`,
+  `all-head-fp8kv-bf16vit`, `all-head-bf16kv-fp8attn`, `all-head-fp8kv-fp8attn`,
+  `all-head-bf16kv-fp8vit`, `all-head-fp8kv-fp8vit`, `llm-only`) select explicit
+  MXFP8 weight planes, FP8 KV cache, and SM120 FP8-TMA ViT ragged attention
+  (`compile_sm120_fmha_fp8_ragged_kernel` with calibrated static scales
+  `RADIO_FP8_QK_SCALE=2.0` / `RADIO_FP8_V_SCALE=4.0`, dynamic-range bounds
+  `|Q|, |K| <= 224.0` and `|V| <= 112.0`).
+- **Qualification:** Qualified at TP1 on SM120 (RTX PRO 6000 Blackwell) across
+  Layer 1 CPU tests, Layer 2 CUDA kernel/megakernel clamp and real-checkpoint
+  parity tests, 69-graph `qualify/disposable_replay.py` sentinel replay, and
+  Layer 3 `ignition export` + live `flare run` document OCR serving. SM103 and
+  SM121 have not been qualified yet.
