@@ -818,3 +818,17 @@
     exported-core `ignition export` + live `flare run` serving for DFlash2,
     Tether, and Nemotron-H LiteTree/DFlash recipes. Close once live Green
     Context, SM103/SM120, multi-GPU TP, and exported-core checks pass.
+
+[ ] Qualify preparation-time hyperconnection tuning contracts
+    (`HYPERCONNECTION_GATE_CONTRACT` in
+    `hyperflare_recipes/components/hyperconnection_gate.py`,
+    `COMBINE_NORM_CONTRACT` and `TILED_COMBINE_DOWN_CONTRACT` in
+    `hyperflare_recipes/components/hyperconnection_combine.py`, and their
+    `PreparedHyperconnection` wiring in
+    `hyperflare_recipes/recipes/qwen38/hyperconnection.py`) on physical SM120
+    and SM103 GPUs and through live exported-core `ignition export` and
+    `flare run` verification (isolated component parity, `aot_forward`,
+    `CUDAGraph` replay, 40-SM portability, and cold-DRAM A/B/B/A timings are
+    verified on 48-SM GB10 SM121). Close once SM120/SM103 hardware parity and
+    end-to-end exported-core serving checks pass under `--autotune-effort off`
+    and `--autotune-effort default`.

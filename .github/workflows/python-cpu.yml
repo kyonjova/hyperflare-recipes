@@ -199,6 +199,7 @@ jobs:
             tests/components/test_persistent_splitk_flags.py \
             tests/components/test_fused_mhc_allreduce_wiring.py \
             tests/components/test_hyperconnection_decode_pdl.py \
+            tests/components/test_hyperconnection_tuning_contracts.py \
             tests/components/test_image_sliding_attention.py \
             tests/components/test_tether.py \
             tests/recipes/test_deepseek41_mxfp4_indexer_wiring.py \
