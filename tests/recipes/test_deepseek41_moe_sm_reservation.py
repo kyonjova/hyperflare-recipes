@@ -456,6 +456,159 @@ def test_packed_engram_blk0_prefetch_requires_prefill_and_passes_reserve_sms(
         assert registered_calls == []
 
 
+@pytest.mark.parametrize("use_engram_gather_runtime", [False, True], ids=["layer-dma", "engram-gather-dma"])
+def test_packed_engram_blk0_predecessor_reserves_sms_on_fresh_arena(monkeypatch, use_engram_gather_runtime):
+    """Standalone packed-prefill PreparedDecoder explicitly reserves SMs on Layer 0 before Layer 1 Engram."""
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DeepSeek41TP3Policy, PrefillSchedulePolicy
+    from ignition.preparation.scratch import ScratchArena
+
+    rows = 16
+    arena = ScratchArena("cpu", overlap=True)
+    assert arena.reserve_sms_floor == 0
+
+    dma_rt = SimpleNamespace(kind="dma")
+    non_dma_rt = SimpleNamespace(kind="non_dma")
+    layer_rt = non_dma_rt if use_engram_gather_runtime else dma_rt
+    gather_rt = dma_rt if use_engram_gather_runtime else None
+
+    monkeypatch.setattr(decoder, "_is_dma_runtime", lambda rt: rt is dma_rt)
+    monkeypatch.setattr(collectives, "_roce", lambda rt: False)
+    monkeypatch.setattr(collectives, "_sm_p2p_all_gather", lambda rt: False)
+    monkeypatch.setattr(decoder, "PreparedTableRequests", lambda *a, **kw: SimpleNamespace(supports_split_publish=False))
+    monkeypatch.setattr(decoder, "PreparedEmbedding", lambda *a, **kw: SimpleNamespace(functional=lambda **fkw: SimpleNamespace()))
+    monkeypatch.setattr(decoder, "Rotary", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(decoder, "AttentionIndices", lambda *a, **kw: SimpleNamespace(functional=lambda: None))
+    monkeypatch.setattr(
+        decoder,
+        "PreparedRingCommit",
+        lambda *a, **kw: SimpleNamespace(staging=torch.empty((3, 1, 1), dtype=torch.uint8), functional=lambda: None),
+    )
+    monkeypatch.setattr(decoder.PreparedDecoder, "_prepare_head", lambda self, **kw: None)
+    monkeypatch.setattr(decoder, "register_finalizer", lambda *a, **kw: None)
+    monkeypatch.setattr(decoder, "configure_engram_side", lambda *a, **kw: None)
+    monkeypatch.setattr(decoder, "_link_fused_mhc_layers", lambda *a, **kw: None)
+    monkeypatch.setattr(decoder, "mma_pad_layouts", lambda *a, **kw: ())
+    monkeypatch.setattr(decoder, "persistent_mma_pads", lambda *a, **kw: ())
+
+    experts0_plan = SimpleNamespace(name="layer0.experts")
+    shared0_plan = SimpleNamespace(name="layer0.shared")
+    router0_plan = SimpleNamespace(name="layer0.router")
+    engram_blk0_plan = SimpleNamespace(name="layer1.engram.blk0_gather")
+    layer1_engram = SimpleNamespace(
+        has_packed_stream_block_projection=True,
+        cr_proj_block_packed=object(),
+        proj_block_packed_gather=SimpleNamespace(plan=engram_blk0_plan, runtime=dma_rt),
+        reduce=None,
+        chunked=False,
+    )
+    received_reserve_sms: dict[int, int] = {}
+
+    def _fake_prepared_layer(index, *args, **kwargs):
+        reserve = kwargs["reserve_sms"]
+        received_reserve_sms[index] = reserve
+        exp_plan = experts0_plan if index == 0 else SimpleNamespace(name=f"layer{index}.experts")
+        arena.register_cooperative_plan(exp_plan, reserve_sms=reserve)
+        return SimpleNamespace(
+            row_shard_dma=False,
+            pipelined_ffn=False,
+            pipelined_attn=None,
+            boundary=None,
+            engram=layer1_engram if index == 1 else None,
+            attention=SimpleNamespace(plans=lambda: ()),
+            experts=SimpleNamespace(plan=exp_plan),
+            shared=SimpleNamespace(plans=lambda: (shared0_plan,)) if index == 0 else None,
+            router_projection=SimpleNamespace(plan=router0_plan, quantizer_plan=None) if index == 0 else None,
+        )
+
+    monkeypatch.setattr(decoder, "PreparedLayer", _fake_prepared_layer)
+
+    weights = SimpleNamespace(
+        config=SimpleNamespace(
+            decoder_start=None,
+            sources=(),
+            draft=None,
+            text=dict(compress_ratios=[0, 0, 0], vocab_size=128, rms_norm_eps=1e-6),
+        ),
+        shard=SimpleNamespace(world_size=3),
+        layers=(
+            SimpleNamespace(engram=None, attention={}, experts=None),
+            SimpleNamespace(engram=SimpleNamespace(), attention={}, experts=None),
+            SimpleNamespace(engram=None, attention={}, experts=None),
+        ),
+        draft=None,
+        embedding=torch.empty((128, 5120), dtype=torch.bfloat16, device="meta"),
+        norm=torch.empty((5120,), dtype=torch.bfloat16, device="meta"),
+        head=torch.empty((64, 5120), dtype=torch.bfloat16, device="meta"),
+        replicated_attention=None,
+    )
+    scratch = decoder.Scratch.allocate(rows, 64, 2, "meta")
+    metadata = SimpleNamespace(
+        starts=torch.tensor([0, 8], dtype=torch.int32),
+        positions=torch.arange(rows, dtype=torch.int32),
+        token_ids=torch.zeros(rows, dtype=torch.int64),
+        state_rows=torch.zeros(2, dtype=torch.int32),
+        live_counts=torch.tensor([rows, rows], dtype=torch.int32),
+        max_query_tokens=8,
+    )
+    pool = SimpleNamespace(
+        reserved_backing=torch.empty(0, dtype=torch.uint8),
+        layout=SimpleNamespace(region=lambda name: SimpleNamespace(offset=0)),
+    )
+    policy = DeepSeek41TP3Policy(
+        world_size=3,
+        prefill_chunk_size=rows,
+        row_shard_prefill=False,
+        row_shard_attention=False,
+        prefill=PrefillSchedulePolicy(packed_stream_engram_wg=True),
+    )
+
+    dec = decoder.PreparedDecoder(
+        weights,
+        None,
+        scratch,
+        metadata,
+        pool,
+        mode="prefill",
+        runtime=layer_rt,
+        engram_gather_runtime=gather_rt,
+        vocabulary_runtime=None,
+        coordinator=None,
+        session=object(),
+        name="dec_packed_fresh",
+        workspace=arena,
+        policy=policy,
+    )
+    assert received_reserve_sms == {0: 2, 1: 0, 2: 0}
+    assert dec.packed_engram_blk0_prefetches == {0: (1, layer1_engram)}
+    assert arena.reserve_sms_floor == 2
+
+    # Decode mode must stay at reserve_sms=0 on every layer even with the same DMA runtimes.
+    decode_arena = ScratchArena("cpu", overlap=True)
+    received_reserve_sms.clear()
+    arena_ref = arena
+    arena = decode_arena
+    dec_decode = decoder.PreparedDecoder(
+        weights,
+        None,
+        scratch,
+        metadata,
+        pool,
+        mode="decode",
+        runtime=layer_rt,
+        engram_gather_runtime=gather_rt,
+        vocabulary_runtime=None,
+        coordinator=None,
+        session=object(),
+        name="dec_decode_fresh",
+        workspace=decode_arena,
+        policy=policy,
+    )
+    assert received_reserve_sms == {0: 0, 1: 0, 2: 0}
+    assert dec_decode.packed_engram_blk0_prefetches == {}
+    assert decode_arena.reserve_sms_floor == 0
+    assert arena_ref is not decode_arena
+
+
 def test_row_shard_roce_engram_overlap_targets_selects_only_overlapping_layers(monkeypatch):
     monkeypatch.setattr(decoder, "_is_dma_runtime", lambda rt: False)
     monkeypatch.setattr(decoder, "row_shard_surfaces", lambda rt: True)
