@@ -21,8 +21,11 @@ from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from safetensors.torch import load as load_safetensors
 import torch
+from torch._subclasses.functional_tensor import mb_unwrap_functional_tensor
 import triton
 import triton.language as tl
+
+from hyperflare_recipes.components.side_streams import _spans_may_overlap, _tensor_byte_span
 
 T = TypeVar("T")
 
@@ -434,11 +437,21 @@ def _fixed_rows(output: torch.Tensor) -> bool:
     return output.is_cuda or torch.compiler.is_compiling() or isinstance(output, torch._subclasses.FakeTensor)
 
 
+def steering_output_overlaps(output: torch.Tensor, operand: torch.Tensor) -> bool:
+    """Compare occupied byte spans, not storage identity, in mixed-dtype compiler pools."""
+    # AOT functionalization wraps FakeTensors in storage without an address.
+    left = _tensor_byte_span(mb_unwrap_functional_tensor(output))
+    right = _tensor_byte_span(mb_unwrap_functional_tensor(operand))
+    return (
+        left is not None and right is not None and left[0] == right[0]
+        and _spans_may_overlap(left[1], left[2], right[1], right[2])
+    )
+
+
 @torch.compiler.allow_in_graph
 def check_projection_storage(output: torch.Tensor, inputs: tuple[torch.Tensor, ...], message: str) -> None:
-    # Dynamo cannot represent the Python bool returned by _overlaps. Check the bound
-    # storage during tracing, before the mutating operation, without reading tensor data.
-    if any(torch._C._overlaps(output, source) for source in inputs):
+    # Check storage during tracing without exposing pointer queries to Dynamo.
+    if any(steering_output_overlaps(output, source) for source in inputs):
         raise ValueError(message)
 
 
