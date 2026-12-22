@@ -2641,6 +2641,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             shard_embed_tokens=config.parameters.shard_embed_tokens,
             steering_sidecar=config.steering_sidecar,
             lcm_shards=lcm_shards,
+            kernel_cache=config.kernel_cache,
             host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
             policy=policy,
             progress=progress,

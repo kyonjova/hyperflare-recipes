@@ -177,6 +177,66 @@ def _build_nvfp4_linear(views: dict[str, torch.Tensor], prefix: str):
     )
 
 
+def _infer_w4a8_weight_pack(spec) -> str | None:
+    """Return 'canonical_presplit' or 'standard' when recorded on view provenance, else None."""
+    if spec is None:
+        return None
+    for src in getattr(spec, "sources", ()):
+        enc = str(getattr(src, "piece_encoding", "") or "")
+        if "canonical_presplit" in enc:
+            return "canonical_presplit"
+        if enc.startswith("w4a8_qmma"):
+            return "standard"
+    return None
+
+
+def _repack_canonical_w4a8_inplace(
+    w1_fp4: torch.Tensor,
+    w2_fp4: torch.Tensor,
+    *,
+    hidden_size: int,
+    local_intermediate: int,
+    n64_repack: bool,
+    canonical_presplit: bool,
+    device: torch.device,
+    kernel_cache=None,
+) -> None:
+    """Repack canonical LCM MXFP4 expert weights in-place to b12x W4A8 layout."""
+    from pathlib import Path
+    import tempfile
+    from hyperflare_recipes.components.tiered_moe.kernel import init_tiered_kernel
+
+    cache_dir = (
+        Path(kernel_cache)
+        if kernel_cache is not None
+        else Path(tempfile.gettempdir()) / "flare-tiered-moe-kernel"
+    )
+    mod = init_tiered_kernel(cache_dir)
+    num_experts = int(w1_fp4.shape[0])
+    w1_rows = 2 * local_intermediate
+    w13_words = w1_rows * (hidden_size // 8)
+    w2_words = hidden_size * (local_intermediate // 8)
+    w13_i32 = w1_fp4.view(torch.int32).reshape(num_experts, w13_words)
+    w2_i32 = w2_fp4.view(torch.int32).reshape(num_experts, w2_words)
+    max_words = max(w13_words, w2_words)
+    chunk_experts = min(16, num_experts)
+    scratch = torch.empty((chunk_experts * max_words,), dtype=torch.int32, device=device)
+    needed = torch.ones((1,), dtype=torch.int32, device=device)
+    with torch.cuda.device(device):
+        mod.tiered_moe_repack_w4a8_resident(
+            w13_i32,
+            w2_i32,
+            scratch,
+            scratch,
+            hidden_size,
+            local_intermediate,
+            int(n64_repack),
+            needed,
+            int(canonical_presplit),
+        )
+        torch.cuda.synchronize(device)
+
+
 def _build_prepared_experts(
     views: dict[str, torch.Tensor],
     prefix: str,
@@ -188,6 +248,9 @@ def _build_prepared_experts(
     scale_compression: str | None,
     scale_scratch: dict,
     device: torch.device,
+    catalog=None,
+    canonical_repack_available: bool = False,
+    kernel_cache=None,
 ):
     from b12x._lib.quant.csf_blocks import CsfBlockPayload, Nvfp4CompactBlockPlane
     from b12x._lib.quant.nvfp4_csf import Nvfp4CsfDecoder
@@ -199,6 +262,11 @@ def _build_prepared_experts(
         _PreparedWeightRepresentation,
     )
     from b12x.moe.fused_moe.weights import PreparedExperts
+    from hyperflare_recipes.components.weights import (
+        W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
+        W4A8_WEIGHT_PACK_STANDARD,
+        supports_w4a8_canonical_presplit,
+    )
 
     impl_prefix = f"{prefix}._impl"
     a1_gscale = _require_view(views, f"{impl_prefix}.a1_gscale")
@@ -207,6 +275,32 @@ def _build_prepared_experts(
     w2_fp4 = _require_view(views, f"{impl_prefix}.w2_fp4")
     w1_alphas = _require_view(views, f"{impl_prefix}.w1_alphas")
     w2_alphas = _require_view(views, f"{impl_prefix}.w2_alphas")
+
+    w1_spec = None if catalog is None else catalog.views.get(f"{impl_prefix}.w1_fp4")
+    n64_repack = bool(local_intermediate % 128 == 64)
+    needs_canonical_repack = bool(
+        canonical_repack_available
+        and (w1_spec is None or w1_spec.packing is None or w1_spec.packing.format != "w4a8_qmma")
+    )
+    if needs_canonical_repack:
+        weight_pack = (
+            W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
+            if supports_w4a8_canonical_presplit()
+            else W4A8_WEIGHT_PACK_STANDARD
+        )
+        _repack_canonical_w4a8_inplace(
+            w1_fp4,
+            w2_fp4,
+            hidden_size=hidden_size,
+            local_intermediate=local_intermediate,
+            n64_repack=n64_repack,
+            canonical_presplit=(weight_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT),
+            device=device,
+            kernel_cache=kernel_cache,
+        )
+    else:
+        inferred = _infer_w4a8_weight_pack(w1_spec)
+        weight_pack = inferred if inferred is not None else W4A8_WEIGHT_PACK_STANDARD
 
     csf1_storage = views.get(f"{impl_prefix}.nvfp4_csf.first.scales.storage")
     csf2_storage = views.get(f"{impl_prefix}.nvfp4_csf.second.scales.storage")
@@ -228,7 +322,6 @@ def _build_prepared_experts(
         ),
         constraints=moe.WeightPlanConstraints(scale_compression=effective_csf),
     )
-    n64_repack = bool(local_intermediate % 128 == 64)
 
     if has_csf:
         destination = 3 if n64_repack else 2
@@ -294,6 +387,7 @@ def _build_prepared_experts(
         source_format=impl_plan.source_format,
         w13_layout=impl_plan.w13_layout,
         n64_repack=n64_repack,
+        weight_pack=weight_pack,
     )
     rep = _PreparedWeightRepresentation(
         quant_mode="w4a8_mx",
@@ -327,6 +421,9 @@ def _load_layer_from_views(
     scale_scratch: dict,
     device: torch.device,
     draft: bool = False,
+    catalog=None,
+    canonical_repack_available: bool = False,
+    kernel_cache=None,
 ) -> LayerWeights:
     text = config.text
     attn_prefix = f"{prefix}.attention"
@@ -368,6 +465,9 @@ def _load_layer_from_views(
         scale_compression=scale_compression,
         scale_scratch=scale_scratch,
         device=device,
+        catalog=catalog,
+        canonical_repack_available=(canonical_repack_available and not draft),
+        kernel_cache=kernel_cache,
     )
     shared = MLPWeights(
         gate_up=_build_mxfp8_linear(views, f"{exp_prefix}.shared.gate_up", in_features=text["hidden_size"]),
@@ -448,6 +548,7 @@ def load_prepared_model_weights(
     shard_embed_tokens: bool = False,
     steering_sidecar: str | None = None,
     lcm_shards: int | None = None,
+    kernel_cache=None,
     host_allocator=None,
     policy=None,
     progress=None,
@@ -494,6 +595,7 @@ def load_prepared_model_weights(
         stage.update(f"{len(views)} prepared views materialized on rank {shard.rank}")
 
     scale_scratch: dict = {}
+    has_canonical_repack = "w4a8_resident_repack" in getattr(catalog, "tuning_graphs", frozenset())
     embedding = _require_view(views, "weights.embedding")
     norm = _require_view(views, "weights.norm")
     head = _require_view(views, "weights.head")
@@ -509,6 +611,9 @@ def load_prepared_model_weights(
             scale_scratch=scale_scratch,
             device=device,
             draft=False,
+            catalog=catalog,
+            canonical_repack_available=has_canonical_repack,
+            kernel_cache=kernel_cache,
         )
         for i in range(config.layers)
     )
@@ -526,6 +631,9 @@ def load_prepared_model_weights(
                 scale_scratch=scale_scratch,
                 device=device,
                 draft=True,
+                catalog=catalog,
+                canonical_repack_available=False,
+                kernel_cache=kernel_cache,
             )
             for i in range(config.draft.layers)
         )
