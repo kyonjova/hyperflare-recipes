@@ -5605,6 +5605,8 @@ class PreparedLayer:
                 workspace=workspace,
                 router_plan=self.router.plan,
                 reserve_sms=0 if reserve_sms is None else reserve_sms,
+                # Decode/verify/draft experts never overlap collectives; engram_side joins before attention_reduce.
+                exact_reserve_sms=mode in ("decode", "verify", "draft"),
                 prequant_mxfp8=self.split_mhc,
             )
             if self.split_mhc:
@@ -12060,19 +12062,37 @@ class PreparedDecoder:
                     layer_rep_attn = weights.replicated_attention.get(index)
             elif layer_row_shard_roce_attn or layer_row_shard_roce_asym:
                 layer_rep_attn = weights.replicated_attention.get(index)
-            overlapped_dma_moe = (
-                (layer_row_shard_dma and (decoder_start is None or index < decoder_start))
-                or (pipelined_ffn and world > 1 and (_is_dma_runtime(layer_runtime) or collectives._roce(layer_runtime)))
-            )
-            layer_reserve_sms = (
-                _collective_reserve_sms(layer_runtime, moe_reserve_sms=prefill_pol.moe_reserve_sms)
-                if overlapped_dma_moe
-                else 0
-            )
             next_is_compressor = index + 1 < len(weights.layers) and (
                 "compressor" in weights.layers[index + 1].attention or "index_q" in weights.layers[index + 1].attention
             )
             next_is_engram = index + 1 < len(weights.layers) and weights.layers[index + 1].engram is not None
+            overlapped_dma_moe = (
+                (layer_row_shard_dma and (decoder_start is None or index < decoder_start))
+                or (pipelined_ffn and world > 1 and (_is_dma_runtime(layer_runtime) or collectives._roce(layer_runtime)))
+            )
+            packed_engram_blk0_rt = None
+            if (
+                can_overlap
+                and not layer_row_shard_dma
+                and not pipelined_ffn
+                and boundary is None
+                and metadata.starts.numel() > 1
+                and prefill_pol.packed_stream_engram_wg
+                and next_is_engram
+                and index + 1 < len(active_layers)
+                and world > 1
+            ):
+                next_engram_rt = _layer_runtime(index + 1)
+                if _is_dma_runtime(next_engram_rt):
+                    packed_engram_blk0_rt = next_engram_rt
+                elif _is_dma_runtime(engram_gather_runtime):
+                    packed_engram_blk0_rt = engram_gather_runtime
+            if overlapped_dma_moe:
+                layer_reserve_sms = _collective_reserve_sms(layer_runtime, moe_reserve_sms=prefill_pol.moe_reserve_sms)
+            elif packed_engram_blk0_rt is not None:
+                layer_reserve_sms = collectives._collective_reserve_sms(packed_engram_blk0_rt)
+            else:
+                layer_reserve_sms = 0
             pace_mlp_b = bool(
                 prefill_pol.pace_cr_mlp1
                 and layer_row_shard_dma
@@ -12415,10 +12435,21 @@ class PreparedDecoder:
                                     and getattr(prev_layer, "row_shard_dma", False)
                                     and getattr(prev_layer, "ffn_compute_plans", ())
                                 ):
+                                    ffn_engram_blk0_reserve_sms = collectives._collective_reserve_sms(
+                                        engram.proj_block_packed_gather.runtime
+                                    )
                                     for plan in prev_layer.ffn_compute_plans:
-                                        workspace.register_parallel(engram.proj_block_packed_gather.plan, plan)
+                                        workspace.register_parallel(
+                                            engram.proj_block_packed_gather.plan,
+                                            plan,
+                                            reserve_sms=ffn_engram_blk0_reserve_sms,
+                                        )
                                     for plan in prev_layer.attention.plans():
-                                        workspace.register_parallel(engram.proj_block_packed_gather.plan, plan)
+                                        workspace.register_parallel(
+                                            engram.proj_block_packed_gather.plan,
+                                            plan,
+                                            reserve_sms=ffn_engram_blk0_reserve_sms,
+                                        )
                                     self.ffn_engram_blk0_prefetches.setdefault(index - 1, []).append((index, engram))
                             else:
                                 self.engram_projects[index - 1] = (index, engram)
@@ -12462,7 +12493,8 @@ class PreparedDecoder:
                     else:
                         engram.reduce.functional(session=session)
             if (
-                not layer_row_shard_dma
+                mode == "prefill"
+                and not layer_row_shard_dma
                 and metadata.starts.numel() > 1
                 and prefill_pol.packed_stream_engram_wg
                 and prepared_layer.engram is not None
@@ -12479,6 +12511,9 @@ class PreparedDecoder:
                     and getattr(prev_packed_layer, "boundary", None) is None
                 ):
                     engram_blk0_plan = prepared_layer.engram.proj_block_packed_gather.plan
+                    engram_blk0_reserve_sms = collectives._collective_reserve_sms(
+                        prepared_layer.engram.proj_block_packed_gather.runtime
+                    )
                     for comp in (
                         getattr(prev_packed_layer, "experts", None),
                         getattr(prev_packed_layer, "shared", None),
@@ -12489,12 +12524,16 @@ class PreparedDecoder:
                         if callable(getattr(comp, "plans", None)):
                             for p_comp in comp.plans():
                                 if p_comp is not None:
-                                    workspace.register_parallel(engram_blk0_plan, p_comp)
+                                    workspace.register_parallel(
+                                        engram_blk0_plan, p_comp, reserve_sms=engram_blk0_reserve_sms
+                                    )
                         else:
                             for p_attr in ("plan", "quantizer_plan"):
                                 p_comp = getattr(comp, p_attr, None)
                                 if p_comp is not None:
-                                    workspace.register_parallel(engram_blk0_plan, p_comp)
+                                    workspace.register_parallel(
+                                        engram_blk0_plan, p_comp, reserve_sms=engram_blk0_reserve_sms
+                                    )
                     self.packed_engram_blk0_prefetches[index - 1] = (index, prepared_layer.engram)
             self.layers.append(prepared_layer)
             carry = defer
