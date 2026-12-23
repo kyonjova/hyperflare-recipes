@@ -2890,6 +2890,7 @@ class PreparedEngram:
                 lookup_output = torch.empty((tokens, local_cols), dtype=torch.bfloat16, device=device)
         else:
             lookup_output = gathered
+        self.has_readiness_barrier = bool(barrier is not None and not getattr(barrier, "single", False))
         self.lookup = PreparedEngramLookup(
             tables.inputs[layer], lookup_output, metadata.live_counts[:1],
             layer=layer, token_map=tables.token_map, geometry=tables.geometry,

@@ -9509,7 +9509,7 @@ class PreparedLayer:
             or getattr(self, "pipelined_attn", None)
             or getattr(self, "defer_ffn_sinkhorn", False)
             or getattr(self, "defer_mlp_reduce", False)
-            or _engram_has_readiness_barrier(self.engram_side)
+            or _engram_has_readiness_barrier(self.engram_side, check_handle=True)
         ):
             raise ValueError(
                 "engram_side_defer_collective requires a non-pipelined layer without a readiness barrier "
@@ -10321,8 +10321,20 @@ def _layer_uses_roce(layer, engram=None, runtime=None) -> bool:
     return False
 
 
-def _engram_has_readiness_barrier(engram) -> bool:
-    return getattr(getattr(getattr(engram, "lookup", None), "wait", None), "handle", 0) != 0
+def _engram_has_readiness_barrier(engram, *, check_handle: bool = False) -> bool:
+    has_barrier = getattr(engram, "has_readiness_barrier", None)
+    if has_barrier is not None:
+        return bool(has_barrier)
+    wait = getattr(getattr(engram, "lookup", None), "wait", None)
+    if wait is None:
+        return False
+    barrier = getattr(wait, "barrier", None)
+    if barrier is not None:
+        return not bool(getattr(barrier, "single", False))
+    if check_handle and not torch.compiler.is_compiling():
+        handle = getattr(wait, "handle", 0)
+        return isinstance(handle, int) and handle != 0
+    return False
 
 
 def _can_defer_engram_collective(previous, engram) -> bool:
@@ -10330,7 +10342,7 @@ def _can_defer_engram_collective(previous, engram) -> bool:
         not getattr(engram, "use_all_gather", False)
         and not getattr(engram, "chunked", False)
         and getattr(engram, "reduce", None) is not None
-        and not _engram_has_readiness_barrier(engram)
+        and not _engram_has_readiness_barrier(engram, check_handle=True)
         and not getattr(previous, "defer_mlp_reduce", False)
         and not getattr(previous, "defer_ffn_sinkhorn", False)
         and not getattr(previous, "pipelined_ffn", False)

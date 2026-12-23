@@ -280,7 +280,7 @@ def test_configure_engram_side_l1_fail_closed_fallbacks():
     assert layers_nr[0].engram_side_defer_collective is False
     assert eng_no_reduce.enable_calls == []
 
-    # 2b. Active readiness barrier (wait.handle != 0) runs a collective in Stage 1 and must fail closed.
+    # 2b. Active readiness barrier (wait.handle != 0, wait.barrier, or has_readiness_barrier) fails closed.
     eng_wait = _StubEngram(wait_handle=7)
     layers_wait = [_make_stub_layer(), _make_stub_layer(engram=eng_wait)]
     assert _can_defer_engram_collective(layers_wait[0], eng_wait) is False
@@ -288,6 +288,21 @@ def test_configure_engram_side_l1_fail_closed_fallbacks():
     assert layers_wait[0].engram_side is eng_wait
     assert layers_wait[0].engram_side_defer_collective is False
     assert eng_wait.enable_calls == [(False, False)]
+
+    eng_barrier = _StubEngram(wait_handle=0)
+    eng_barrier.lookup.wait.barrier = SimpleNamespace(single=False)
+    layers_bar = [_make_stub_layer(), _make_stub_layer(engram=eng_barrier)]
+    assert _can_defer_engram_collective(layers_bar[0], eng_barrier) is False
+
+    eng_single_bar = _StubEngram(wait_handle=0)
+    eng_single_bar.lookup.wait.barrier = SimpleNamespace(single=True)
+    layers_sbar = [_make_stub_layer(), _make_stub_layer(engram=eng_single_bar)]
+    assert _can_defer_engram_collective(layers_sbar[0], eng_single_bar) is True
+
+    eng_flag_bar = _StubEngram(wait_handle=0)
+    eng_flag_bar.has_readiness_barrier = True
+    layers_fbar = [_make_stub_layer(), _make_stub_layer(engram=eng_flag_bar)]
+    assert _can_defer_engram_collective(layers_fbar[0], eng_flag_bar) is False
 
     # 3. use_all_gather=True or chunked=True skips side-stream attachment completely.
     for bad_kw in ({"use_all_gather": True, "has_reduce": False}, {"chunked": True, "has_reduce": True}):
@@ -1198,3 +1213,530 @@ def test_prepared_decoder_hoist_dispatches_stage1_when_deferred(defer_collective
     expected_call = "start_stage1:2" if defer_collective else "start_side:2"
     assert calls == [expected_call]
     assert seen_prelaunched == [("stage1" if defer_collective else "side", anchor)]
+
+
+# ---------------------------------------------------------------------------
+# Real ignition.preparation.aot.aot_forward regression tests (unbacked .*handle)
+# ---------------------------------------------------------------------------
+
+
+class _AOTBarrier:
+    def __init__(self, *, single: bool):
+        self.single = single
+
+
+class _AOTWait:
+    def __init__(self, *, handle: int = 0, barrier=None):
+        self.handle = handle
+        self.barrier = barrier
+
+    def operands(self, anchor: torch.Tensor):
+        return (
+            torch.empty((1,), dtype=torch.int32, device=anchor.device),
+            torch.empty((1,), dtype=torch.int32, device=anchor.device),
+        )
+
+
+class _AOTLookup:
+    def __init__(self, tokens: int, *, wait_handle: int = 0, barrier=None):
+        self.output_layout = ((tokens, 3072), torch.bfloat16)
+        self.wait = _AOTWait(handle=wait_handle, barrier=barrier)
+
+
+class _AOTProjection:
+    def __init__(self, tokens: int, *, workspace_bytes: int = 64):
+        self.tokens = tokens
+        self.workspace_bytes = workspace_bytes
+
+    def allocate(self, device: torch.device):
+        partial = torch.empty((self.tokens, 25600), dtype=torch.bfloat16, device=device)
+        workspace = torch.empty((self.workspace_bytes,), dtype=torch.uint8, device=device)
+        return partial, workspace, None
+
+
+class _AOTAttn:
+    concurrent_query = None
+
+    def __init__(self, tokens: int):
+        self.tokens = tokens
+
+    def _run(self, normalized, metadata, selection, *, after_q_b=None, **kw):
+        if after_q_b is not None:
+            q_anchor = torch.empty((self.tokens, 16), dtype=torch.bfloat16, device=normalized.device)
+            _op_l0_attn(normalized, q_anchor)
+            after_q_b(q_anchor)
+        attended = torch.empty((self.tokens, 5120), dtype=torch.bfloat16, device=normalized.device)
+        _op_l0_attn(normalized, attended)
+        return attended, None, selection, {}
+
+
+class _AOTPendingHC:
+    def __init__(self, post_out, comb_out, pre_out):
+        self.post_out = post_out
+        self.comb_out = comb_out
+        self.pre_out = pre_out
+
+
+class _AOTHC:
+    def __init__(self, tokens: int):
+        self.tokens = tokens
+
+    def post_y_norm(self, src, *, pre_mix, **kw):
+        return src, src[:, 0, :], None, None
+
+    def start_sinkhorn(self, residual, *args, **kw):
+        return _AOTPendingHC(
+            torch.empty((self.tokens, 4), dtype=torch.float32, device=residual.device),
+            torch.empty((self.tokens, 4, 4), dtype=torch.float32, device=residual.device),
+            torch.empty((self.tokens, 4), dtype=torch.float32, device=residual.device),
+        )
+
+    def finish_sinkhorn(self, pending, dep, anchors=()):
+        return pending.post_out, pending.comb_out, pending.pre_out
+
+
+class _AOTFusedMhc:
+    wait_sinkhorn_flag = False
+
+    def __call__(self, x, residual, post, comb, *, pre_mix, dependencies=()):
+        out_res = torch.empty_like(residual)
+        out_norm = torch.empty_like(x)
+        _op_l0_attn_ar(x, residual, out_res, out_norm)
+        return out_res, out_norm, None, None
+
+
+class _AOTRouterProj:
+    def __call__(self, norm):
+        return norm[:, :4]
+
+
+class _AOTRoute:
+    def __init__(self, ids, weights):
+        self.ids = ids
+        self.weights = weights
+        self.selected_logits = None
+
+
+class _AOTRouter:
+    def __init__(self, tokens: int):
+        self.tokens = tokens
+
+    def __call__(self, logits, **kw):
+        return _AOTRoute(
+            torch.zeros((self.tokens, 1), dtype=torch.int64, device=logits.device),
+            torch.ones((self.tokens, 1), dtype=torch.float32, device=logits.device),
+        )
+
+
+class _AOTExperts:
+    def __call__(self, norm, ids, w, **kw):
+        routed = torch.empty_like(norm)
+        shared = torch.empty_like(norm)
+        _op_l0_moe(norm, routed, shared)
+        return routed
+
+
+class _AOTShared:
+    def __call__(self, norm):
+        return torch.zeros_like(norm)
+
+
+class _AOTMlpReduce:
+    fused_addend = True
+
+    def __call__(self, routed, *, addend=None, dependencies=()):
+        out = torch.empty_like(routed)
+        _op_l0_mlp_ar(routed, addend, out)
+        return out
+
+
+class _AOTPost:
+    def __call__(self, out, res, post, comb):
+        post_out = torch.empty_like(res)
+        _op_l0_post(out, res, post_out)
+        return post_out
+
+
+class _AOTMeta:
+    def __init__(self, token_ids, positions, live_counts):
+        self.token_ids = token_ids
+        self.positions = positions
+        self.live_counts = live_counts
+        self.steering_scale = None
+
+
+class _AOTGeom:
+    image_mask = None
+    pre_mix = None
+    window_lengths = None
+    angles = None
+    position = None
+
+
+class _AOTTableRequests:
+    def __init__(self, anchor):
+        self._anchor = anchor
+
+    def __call__(self, meta):
+        return torch.zeros((meta.token_ids.shape[0], 4), dtype=torch.int64, device=meta.token_ids.device)
+
+    def release_anchor(self):
+        return self._anchor
+
+
+class _AOTWeights:
+    steering = None
+
+
+class _AOTWindowMetadata:
+    def __call__(self, meta, **kw):
+        return _AOTGeom()
+
+
+class _AOTDecoderForStem:
+    mode = "decode"
+    hoist_decode_l1_engram = True
+    defer_l15_engram_publish = False
+    _host_rows_task = None
+    host_rows = None
+    row_shard_dma = False
+    row_shard_roce = False
+    _offload_runtime = None
+    _mma_pads = None
+    mma_pad_layouts = ()
+    aux_layers = ()
+    concatenated_feedback = False
+    fused_feedback = False
+
+    def __init__(self, layer0, anchor, tokens: int):
+        self.layers = [layer0]
+        self.weights = _AOTWeights()
+        self.table_requests = _AOTTableRequests(anchor)
+        self.window_metadata = _AOTWindowMetadata()
+        self._tokens = tokens
+
+    def _embed_incoming(self, meta, **kw):
+        return (
+            (torch.zeros((self._tokens, 4, 5120), dtype=torch.bfloat16, device=meta.token_ids.device),),
+            torch.zeros((self._tokens, 4), dtype=torch.float32, device=meta.token_ids.device),
+            None,
+        )
+
+    def allocate_staging(self, dev):
+        return None
+
+
+def _build_aot_l0_layer(
+    tokens: int,
+    side_task: side_streams.Task,
+    *,
+    reduce_handle: int,
+    has_readiness_barrier: bool | None = False,
+    wait_handle: int = 0,
+    barrier=None,
+) -> tuple[PreparedLayer, PreparedEngram]:
+    eng = object.__new__(PreparedEngram)
+    eng.direct_local = True
+    eng.side_stage1_task = side_task
+    eng.side_stage2_task = None
+    eng.side_task = None
+    if has_readiness_barrier is not None:
+        eng.has_readiness_barrier = has_readiness_barrier
+    eng.lookup = _AOTLookup(tokens, wait_handle=wait_handle, barrier=barrier)
+    eng.projection = _AOTProjection(tokens)
+    eng.reduce = _make_fake_chunked_all_reduce(tokens, handle=reduce_handle)
+
+    layer = PreparedLayer.__new__(PreparedLayer)
+    layer.engram = None
+    layer.engram_side = eng
+    layer.engram_side_consumer = 1
+    layer.engram_side_defer_collective = True
+    layer.engram_side_stage1 = None
+    layer.engram_side_stage2 = None
+    layer.engram_low_prio_mode = "after_q_b"
+    layer.has_image_mask = False
+    layer.has_valid_tokens = False
+    layer.steering = None
+    layer.split_mhc = True
+    layer.defer_mlp_reduce = False
+    layer.defer_ffn_sinkhorn = False
+    layer.pipelined_ffn = False
+    layer.pipelined_attn = None
+    layer.row_shard_dma = False
+    layer.row_shard_roce = False
+    layer.boundary = None
+    layer.attn_fused_mhc = None
+    layer.ffn_fused_mhc = _AOTFusedMhc()
+    layer.attention = _AOTAttn(tokens)
+    layer.attention_hc = _AOTHC(tokens)
+    layer.ffn_hc = _AOTHC(tokens)
+    layer.router_projection = _AOTRouterProj()
+    layer.router = _AOTRouter(tokens)
+    layer.experts = _AOTExperts()
+    layer.shared = _AOTShared()
+    layer.concurrent_shared = None
+    layer.mlp_reduce = _AOTMlpReduce()
+    layer.post = _AOTPost()
+    return layer, eng
+
+
+class _AOTMonolithicL0Module:
+    def __init__(self, layer: PreparedLayer, eng: PreparedEngram, tokens: int, *, hoisted: bool):
+        self.layer = layer
+        self.eng = eng
+        self.tokens = tokens
+        self.hoisted = hoisted
+        self.token_ids = torch.zeros((tokens,), dtype=torch.int64)
+        self.positions = torch.zeros((tokens,), dtype=torch.int32)
+        self.live_counts = torch.tensor([tokens], dtype=torch.int32)
+        self.residual = torch.zeros((tokens, 4, 5120), dtype=torch.bfloat16)
+        self.pre_mix = torch.zeros((tokens, 4), dtype=torch.float32)
+
+    def __call__(self):
+        meta = _AOTMeta(self.token_ids, self.positions, self.live_counts)
+        anchor = torch.empty((self.tokens,), dtype=torch.int32)
+        _op_publish(self.token_ids, anchor)
+        prelaunched = self.eng.start_stage1(anchor, meta, tokens=self.tokens) if self.hoisted else None
+        handoff: list[torch.Tensor] = []
+        incoming, _, _, _, _ = self.layer._run(
+            (self.residual,),
+            self.pre_mix,
+            meta,
+            _AOTGeom(),
+            (None, None, None),
+            engram_handoff=handoff,
+            prelaunched_engram_side=prelaunched,
+        )
+        mixed = torch.empty_like(incoming[0])
+        _op_l1_mix(incoming[0], handoff[0], mixed)
+        return mixed
+
+
+class _AOTStagedL0StemModule:
+    def __init__(self, decoder: _AOTDecoderForStem, eng: PreparedEngram, tokens: int):
+        self.decoder = decoder
+        self.eng = eng
+        self.tokens = tokens
+        self.carry_layout = _CarryLayout(
+            tokens=tokens,
+            hidden=5120,
+            has_mhc4=False,
+            has_deferred5=False,
+            qkv_dense_layout=None,
+            device=torch.device("cpu"),
+        )
+        self.token_ids = torch.zeros((tokens,), dtype=torch.int64)
+        self.positions = torch.zeros((tokens,), dtype=torch.int32)
+        self.live_counts = torch.tensor([tokens], dtype=torch.int32)
+
+    def __call__(self, stage_trigger: torch.Tensor):
+        meta = _AOTMeta(self.token_ids, self.positions, self.live_counts)
+        out = _run_decoder_prologue_and_l0(
+            self.decoder,
+            meta,
+            carry_layout=self.carry_layout,
+            l0_out_mode="single",
+            s1_prod_to_cons={},
+            proj_prod_to_cons={0: 1},
+            consumer_engram={1: self.eng},
+            verify_r2_comp_layers=(),
+            has_selection=False,
+            has_candidates=False,
+            candidate_width=0,
+            has_aux=False,
+        )
+        carry_a = out[6]
+        eng_proj = out[-1][1]
+        return carry_a[0], eng_proj, stage_trigger
+
+
+class _AOTPicklableNoop:
+    def __call__(self, ins, outs):
+        return None
+
+
+def _make_picklable_side_task(handle: int) -> side_streams.Task:
+    task = object.__new__(side_streams.Task)
+    task.run = _AOTPicklableNoop()
+    task.purpose = "ds41-engram"
+    task.low_priority = True
+    task.high_priority = False
+    task.stream_handle = 777
+    task.handle = handle
+    task._closed = False
+    return task
+
+
+def test_aot_forward_monolithic_and_staged_l0_with_unbacked_wait_handle():
+    """Real ignition.preparation.aot.aot_forward compiles monolithic and staged L0 with unbacked wait.handle SymInt."""
+    from ignition.preparation.aot import StageTensorSpec, aot_forward
+
+    tokens = 2
+    task_handle = 999_821
+    side_task = _make_picklable_side_task(task_handle)
+    side_streams._TASKS[task_handle] = side_task
+    try:
+        # 1. Monolithic aot_forward with static has_readiness_barrier=False and unbacked wait.handle=0.
+        l0_flag, eng_flag = _build_aot_l0_layer(
+            tokens, side_task, reduce_handle=999_822, has_readiness_barrier=False, wait_handle=0, barrier=None
+        )
+        art_mono = aot_forward(_AOTMonolithicL0Module(l0_flag, eng_flag, tokens, hoisted=True))
+        assert art_mono is not None
+
+        # 2. Monolithic aot_forward with has_readiness_barrier unset (falls back to wait.barrier is None) and unbacked wait.handle.
+        l0_wait, eng_wait = _build_aot_l0_layer(
+            tokens, side_task, reduce_handle=999_823, has_readiness_barrier=None, wait_handle=0, barrier=None
+        )
+        art_wait = aot_forward(_AOTMonolithicL0Module(l0_wait, eng_wait, tokens, hoisted=False))
+        assert art_wait is not None
+
+        # 3. Staged Layer 0 stem aot_forward with StageTensorSpec pickling and unbacked wait.handle.
+        l0_stem, eng_stem = _build_aot_l0_layer(
+            tokens, side_task, reduce_handle=999_824, has_readiness_barrier=False, wait_handle=0, barrier=None
+        )
+        anchor = torch.zeros((tokens,), dtype=torch.int32)
+        decoder = _AOTDecoderForStem(l0_stem, anchor, tokens)
+        stem_mod = _AOTStagedL0StemModule(decoder, eng_stem, tokens)
+        art_staged = aot_forward(
+            stem_mod,
+            example_args=(StageTensorSpec((1,), torch.int32, torch.device("cpu")),),
+        )
+        assert art_staged is not None
+
+        # 4. Active readiness barrier still fails closed under aot_forward (both via flag and via wait.barrier).
+        for bad_kw in (
+            {"has_readiness_barrier": True, "wait_handle": 5, "barrier": _AOTBarrier(single=False)},
+            {"has_readiness_barrier": None, "wait_handle": 5, "barrier": _AOTBarrier(single=False)},
+        ):
+            l0_bad, eng_bad = _build_aot_l0_layer(tokens, side_task, reduce_handle=999_825, **bad_kw)
+            with pytest.raises((ValueError, torch._dynamo.exc.Unsupported)) as exc_info:
+                aot_forward(_AOTMonolithicL0Module(l0_bad, eng_bad, tokens, hoisted=True))
+            err_text = f"{exc_info.value} {exc_info.value.__cause__}"
+            assert "engram_side_defer_collective" in err_text
+    finally:
+        side_streams._TASKS.pop(task_handle, None)
+
+
+def _measure_lowered_live_bytes(fn) -> tuple[dict[str, int], int]:
+    """Return (live_bytes_at_op, peak_live_bytes) across all temporary storages in the lowered FX graph."""
+    module = make_fx(fn, tracing_mode="fake", _allow_non_fake_inputs=True, _disable_torch_fn_metadata_mode=True)()
+    calls = _lower_storage(module)
+    call_names = [
+        inv.target._schema.name
+        if isinstance(inv.target, torch._ops.OpOverload)
+        else getattr(inv.target, "__name__", str(inv.target))
+        for inv in calls
+    ]
+
+    nodes = list(module.graph.nodes)
+    alloc_bytes: dict[torch.fx.Node, int] = {}
+    first_use: dict[torch.fx.Node, int] = {}
+    last_use: dict[torch.fx.Node, int] = {}
+    op_positions: dict[str, int] = {}
+    transitive_roots: dict[torch.fx.Node, set[torch.fx.Node]] = {}
+
+    for step, node in enumerate(nodes):
+        val = node.meta.get("val")
+        if (
+            node.op == "call_function"
+            and isinstance(val, torch.Tensor)
+            and _storage_root(node) is node
+        ):
+            alloc_bytes[node] = int(val.untyped_storage().nbytes())
+            first_use[node] = step
+            last_use[node] = step
+
+        touched: set[torch.fx.Node] = set()
+        if node.op == "call_function" and node.target is torch.ops.flare.storage_call.default:
+            handle = int(node.args[2])
+            op_positions[call_names[handle]] = step
+            for group in (node.args[0], node.args[1]):
+                for x in group:
+                    if isinstance(x, torch.fx.Node):
+                        touched.add(_storage_root(x))
+                        touched.update(transitive_roots.get(x, ()))
+        else:
+            root = _storage_root(node)
+            acc = {root} if root is not node else set()
+            for inp in node.all_input_nodes:
+                r = _storage_root(inp)
+                touched.add(r)
+                touched.update(transitive_roots.get(inp, ()))
+                acc.add(r)
+                acc.update(transitive_roots.get(inp, ()))
+            if acc:
+                transitive_roots[node] = acc
+
+        for r in touched:
+            if r in alloc_bytes:
+                last_use[r] = step
+
+    def _live_at(step: int) -> int:
+        return sum(nbytes for r, nbytes in alloc_bytes.items() if first_use[r] <= step <= last_use[r])
+
+    live_by_op = {name: _live_at(pos) for name, pos in op_positions.items()}
+    peak = max((_live_at(step) for step in range(len(nodes))), default=0)
+    return live_by_op, peak
+
+
+@pytest.mark.parametrize("tokens", [1, 7, 28, 128])
+def test_lowered_storage_peak_live_scratch_delta(tokens):
+    """Measure exact dynamic live-buffer delta between stage-split and unsplit schedules in _lower_storage."""
+    task_handle = 999_831
+    side_task = _make_fake_side_task(task_handle)
+    side_streams._TASKS[task_handle] = side_task
+    workspace_bytes = 64
+    try:
+        token_ids = torch.zeros((tokens,), dtype=torch.int64)
+        live_counts = torch.tensor([tokens], dtype=torch.int32)
+        residual_in = torch.zeros((tokens, 4, 5120), dtype=torch.bfloat16)
+        pre_mix_in = torch.zeros((tokens, 4), dtype=torch.float32)
+
+        def _make_run(defer_collective: bool):
+            eng = _make_trace_engram(tokens, side_task, stage1_only=defer_collective, reduce_handle=999_832)
+            l0, _ = _build_aot_l0_layer(tokens, side_task, reduce_handle=999_832, has_readiness_barrier=False)
+            l0.engram_side = eng
+            l0.engram_side_defer_collective = defer_collective
+
+            def _fn():
+                meta = _AOTMeta(token_ids, torch.zeros((tokens,), dtype=torch.int32), live_counts)
+                anchor = torch.empty((tokens,), dtype=torch.int32)
+                _op_publish(token_ids, anchor)
+                prelaunched = (
+                    eng.start_stage1(anchor, meta, tokens=tokens)
+                    if defer_collective
+                    else eng.start_side(anchor, meta, tokens=tokens)
+                )
+                handoff: list[torch.Tensor] = []
+                incoming, _, _, _, _ = l0._run(
+                    (residual_in,),
+                    pre_mix_in,
+                    meta,
+                    _AOTGeom(),
+                    (None, None, None),
+                    engram_handoff=handoff,
+                    prelaunched_engram_side=prelaunched,
+                )
+                mixed = torch.empty_like(incoming[0])
+                _op_l1_mix(incoming[0], handoff[0], mixed)
+                return mixed
+
+            return _fn
+
+        live_split, _ = _measure_lowered_live_bytes(_make_run(defer_collective=True))
+        live_unsplit, _ = _measure_lowered_live_bytes(_make_run(defer_collective=False))
+
+        projected_bytes = tokens * 25600 * 2
+        local_bytes = tokens * 3072 * 2
+        barrier_bytes = 2 * 4  # two 1-element int32 operands
+        anchor_bytes = tokens * 4  # Stage 1 launch/join anchor tensor
+
+        # During Layer 0 Attention, stage-split avoids pre-allocating projected (saves 51,200 * T bytes).
+        assert live_split["flare::test_l1_engram_l0_attn"] == live_unsplit["flare::test_l1_engram_l0_attn"] - projected_bytes
+
+        # During Layer 0 MoE, partial (51,200 * T B) cancels projected (51,200 * T B) byte-for-byte;
+        # only Stage 1's local lookup + workspace + barrier operands + anchor remain live across Layer 0 MoE.
+        expected_moe_delta = local_bytes + workspace_bytes + barrier_bytes + anchor_bytes
+        assert live_split["flare::test_l1_engram_l0_moe"] - live_unsplit["flare::test_l1_engram_l0_moe"] == expected_moe_delta
+    finally:
+        side_streams._TASKS.pop(task_handle, None)
