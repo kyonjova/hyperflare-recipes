@@ -2660,6 +2660,7 @@ def _prepare_rank_impl(snapshot, config, *, rank, group, progress=None, core_sto
             vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
             row_shard_attention=config.row_shard_attention,
             zero_rep_attention=config.parameters.zero_rep_attention,
+            engram_full_projection=load_engram_full,
             shard_embed_tokens=config.parameters.shard_embed_tokens,
             steering_sidecar=config.steering_sidecar,
             lcm_shards=lcm_shards,

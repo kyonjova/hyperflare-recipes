@@ -760,8 +760,6 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
                         extents=(k_tiles, n_tiles),
                         source_strides=(16384, k_tiles * 16384),
                         destination_strides=(16384, k_tiles * 16384)),)
-                elif transformed and 'w4a8_qmma' in transforms:
-                    entry['piece_encoding'] = qmma_piece_encoding
                 w13_sources.append(entry)
         if w2 is not None:
             source = sources[f'{prefix}.{down_name}.{weight_name}']
@@ -805,8 +803,6 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
                     extents=(k_tiles, n_tiles),
                     source_strides=(16384, full_ktiles * 16384),
                     destination_strides=(16384, k_tiles * 16384)),)
-            elif transformed and 'w4a8_qmma' in transforms:
-                entry['piece_encoding'] = qmma_piece_encoding
             w2_sources.append(entry)
 
     if w13_sources:
