@@ -3261,6 +3261,7 @@ class PreparedLayer:
     ffn_packed_gather = False
     engram_side = None
     engram_side_consumer = None
+    engram_side_defer_collective = False
     engram_side_stage1 = None
     engram_side_stage1_consumer = None
     engram_side_stage2 = None
@@ -10262,6 +10263,23 @@ class PreparedLayer:
         has_draft_ctx: bool = False,
         packed_engram_blk0_prefetch=None,
     ):
+        engram_side_deferred = bool(
+            getattr(self, "engram_side", None) is not None
+            and getattr(self, "engram_side_defer_collective", False)
+        )
+        if engram_side_deferred and (
+            getattr(self, "row_shard_dma", False)
+            or getattr(self, "row_shard_roce", False)
+            or getattr(self, "pipelined_ffn", False)
+            or getattr(self, "pipelined_attn", None)
+            or getattr(self, "defer_ffn_sinkhorn", False)
+            or getattr(self, "defer_mlp_reduce", False)
+            or _engram_has_readiness_barrier(self.engram_side, check_handle=True)
+        ):
+            raise ValueError(
+                "engram_side_defer_collective requires a non-pipelined layer without a readiness barrier "
+                "that completes mlp_reduce"
+            )
         if getattr(self, "row_shard_dma", False):
             if getattr(self, "weight_gather", None) is not None:
                 if shard_inputs is None:
@@ -10354,7 +10372,7 @@ class PreparedLayer:
         )
         # Never launch a side-stream Engram collective concurrently with attn_fused_mhc on the same oneshot channel.
         has_engram_side_collective = (
-            getattr(self, "engram_side", None) is not None
+            (getattr(self, "engram_side", None) is not None and not engram_side_deferred)
             or getattr(self, "engram_side_stage2", None) is not None
         )
         defer_after_attn_reduce = bool(
@@ -10371,7 +10389,10 @@ class PreparedLayer:
             if side is not None:
                 return
             if self.engram_side is not None:
-                side = self.engram_side.start_side(anchor, metadata)
+                if engram_side_deferred:
+                    side = self.engram_side.start_stage1(anchor, metadata)
+                else:
+                    side = self.engram_side.start_side(anchor, metadata)
             elif self.engram_side_stage1 is not None:
                 side = self.engram_side_stage1.start_stage1(anchor, metadata)
             elif self.engram_side_stage2 is not None:
@@ -10645,7 +10666,7 @@ class PreparedLayer:
                 if _full_pad > _tokens:
                     full_wo_pad = _full_pad
             if hasattr(self.attention, "_run"):
-                after_q_b = _launch_engram_side if defer_engram_side else None
+                after_q_b = _launch_engram_side if (defer_engram_side and side is None) else None
                 attended, records, selection, observations = self.attention._run(
                     normalized,
                     metadata,
@@ -10674,7 +10695,7 @@ class PreparedLayer:
                 engram_chunk = cr_engram.finish(pending_engram, attended)
                 engram_state["chunks"].append(engram_chunk)
                 att_reduce_deps = (engram_chunk,)
-        if side is not None:
+        if side is not None and not engram_side_deferred:
             if self.engram_side is not None:
                 engram_handoff.append(self.engram_side.finish_side(side, attended))
             elif self.engram_side_stage1 is not None:
@@ -11035,6 +11056,10 @@ class PreparedLayer:
             if split_mhc:
                 post, comb, next_mix = self.ffn_hc.finish_sinkhorn(pending_ffn_hc, output)
         incoming = (self.post(output, residual, post, comb),) if self.post is not None else (output, residual, post, comb)
+        if side is not None and engram_side_deferred:
+            join_dep = incoming[0]
+            partial = self.engram_side.finish_stage1(side, join_dep)
+            engram_handoff.append(self.engram_side.reduce_partial(partial, dependencies=(join_dep,)))
         observations = {"attention." + key: value for key, value in observations.items()}
         observations.update({"attention_hc.normalized": attention_normalized, "router.ids": route.ids, "output": incoming[0]})
         return incoming, next_mix, records, selection, observations
@@ -11096,6 +11121,37 @@ def _layer_uses_roce(layer, engram=None, runtime=None) -> bool:
     return False
 
 
+def _engram_has_readiness_barrier(engram, *, check_handle: bool = False) -> bool:
+    has_barrier = getattr(engram, "has_readiness_barrier", None)
+    if has_barrier is not None:
+        return bool(has_barrier)
+    wait = getattr(getattr(engram, "lookup", None), "wait", None)
+    if wait is None:
+        return False
+    barrier = getattr(wait, "barrier", None)
+    if barrier is not None:
+        return not bool(getattr(barrier, "single", False))
+    if check_handle and not torch.compiler.is_compiling():
+        handle = getattr(wait, "handle", 0)
+        return isinstance(handle, int) and handle != 0
+    return False
+
+
+def _can_defer_engram_collective(previous, engram) -> bool:
+    return (
+        not getattr(engram, "use_all_gather", False)
+        and not getattr(engram, "chunked", False)
+        and getattr(engram, "reduce", None) is not None
+        and not _engram_has_readiness_barrier(engram, check_handle=True)
+        and not getattr(previous, "defer_mlp_reduce", False)
+        and not getattr(previous, "defer_ffn_sinkhorn", False)
+        and not getattr(previous, "pipelined_ffn", False)
+        and not getattr(previous, "pipelined_attn", None)
+        and not getattr(previous, "row_shard_dma", False)
+        and not getattr(previous, "row_shard_roce", False)
+    )
+
+
 def configure_engram_side(
     layers,
     engram_side_layers,
@@ -11120,6 +11176,8 @@ def configure_engram_side(
     for index in sorted(engram_side_layers):
         engram = layers[index].engram if index < len(layers) else None
         if engram is None or index == 0:
+            continue
+        if getattr(engram, "use_all_gather", False) or getattr(engram, "chunked", False):
             continue
         previous = layers[index - 1]
         if _layer_uses_roce(previous, engram, runtime) or _layer_uses_roce(layers[index], engram, runtime):
@@ -11162,8 +11220,17 @@ def configure_engram_side(
             continue
         if not _engram_side_slot_free(previous):
             continue
+        if split and index == 1 and _can_defer_engram_collective(previous, engram):
+            # Keep Stage 1 (readiness wait, lookup, and wkv projection) on the side stream across
+            # Layer 0 Attention, Attention AllReduce, and MoE, then serialize the Stage 2 reduction
+            # on the main stream after Layer 0 mlp_reduce completes to avoid collective channel races.
+            previous.engram_side = engram.enable_side(stage1_only=True)
+            previous.engram_side_consumer = index
+            previous.engram_side_defer_collective = True
+            continue
         previous.engram_side = engram.enable_side()
         previous.engram_side_consumer = index
+        previous.engram_side_defer_collective = False
 
 
 # ---------------------------------------------------------------------------
@@ -12947,7 +13014,10 @@ class PreparedDecoder:
                     else int(metadata.token_ids.shape[0])
                 )
                 if getattr(layer0, "engram_side", None) is not None:
-                    hoisted_l0_engram = layer0.engram_side.start_side(engram_anchor, metadata, tokens=l0_tokens)
+                    if getattr(layer0, "engram_side_defer_collective", False):
+                        hoisted_l0_engram = layer0.engram_side.start_stage1(engram_anchor, metadata, tokens=l0_tokens)
+                    else:
+                        hoisted_l0_engram = layer0.engram_side.start_side(engram_anchor, metadata, tokens=l0_tokens)
                 elif getattr(layer0, "engram_side_stage1", None) is not None:
                     hoisted_l0_engram = layer0.engram_side_stage1.start_stage1(engram_anchor, metadata, tokens=l0_tokens)
         weight_gather = getattr(self, "weight_gather", None)
