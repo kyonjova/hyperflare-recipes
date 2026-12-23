@@ -3587,11 +3587,14 @@ class PreparedEngram:
             raise ValueError("the Engram side stream needs a graph that projects in one chunk (decode/verify)")
         if not self.sharded:
             raise ValueError("the Engram side stream is for tensor-parallel ranks")
+        if self.use_all_gather or self.reduce is None or self.projection is None:
+            raise ValueError("the Engram side stream requires a sharded partial-projection reduction path")
         if stage1_only:
             self.side_stage1_task = register(
                 self._run_side_stage1, self.SIDE_PURPOSE, self.columns.device, low_priority=low_priority
             )
-            self.side_task = self.side_stage1_task
+            self.side_stage2_task = None
+            self.side_task = None
             return self
         if split:
             self.side_stage1_task = register(
@@ -3717,8 +3720,15 @@ class PreparedEngram:
         self.side_stage2_task.join(inputs[0], inputs, [*outputs, attended])
         return outputs[0]
 
-    def reduce_partial(self, partial):
-        return self.reduce(partial.view(-1, 5120)).view(partial.shape[0], 25600)
+    def reduce_partial(self, partial, *, dependencies=()):
+        if self.reduce is None:
+            raise RuntimeError("reduce_partial requires a sharded Engram reduction path")
+        reduced = (
+            self.reduce(partial.view(-1, 5120), dependencies=dependencies)
+            if dependencies
+            else self.reduce(partial.view(-1, 5120))
+        )
+        return reduced.view(partial.shape[0], 25600)
 
     def lookup_local(self, source, metadata):
         gathered = self.lookup(source, metadata.live_counts[:1])
