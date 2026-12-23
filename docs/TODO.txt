@@ -874,3 +874,11 @@
     `split_down=True` once open PR `#598` settles). Close once
     exported-core parity and matched throughput measurements pass across those
     topologies.
+
+[ ] Qualify `hyperflare_recipes/components/gated_compression.py` `_commit`
+    `eviction_policy="evict_first"` streaming loads and stores through Layer-3
+    `ignition export` + live `flare run CORE` on a Step-5 or DeepSeek-V4
+    checkpoint and run `tests/components/test_gated_compression_evict_first_cuda.py`
+    plus interleaved cold-L2 A/B/B/A timings on discrete SM120 and SM103
+    hardware. Close once exported-core serving and cross-architecture CUDA runs
+    pass without regression.
