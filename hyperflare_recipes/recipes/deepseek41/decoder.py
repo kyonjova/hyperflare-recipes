@@ -10371,6 +10371,27 @@ def configure_engram_side(
 # ---------------------------------------------------------------------------
 
 
+def resolve_fused_feedback(
+    *,
+    concatenated_feedback: bool,
+    mode: str,
+    aux_layers: tuple[int, ...],
+    world: int,
+    auxiliary_tokens: int,
+    device: torch.device,
+) -> bool:
+    """Return whether verify graphs fuse the three-tap 4-stream BF16 residual mean."""
+    return (
+        concatenated_feedback
+        and mode == "verify"
+        and len(aux_layers) == 3
+        and world in (2, 3)
+        and auxiliary_tokens < POST_PRE_INPLACE_MIN_TOKENS
+        and device.type == "cuda"
+        and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
+    )
+
+
 class PreparedDecoder:
     host_rows = None
     packing = None
@@ -10553,14 +10574,13 @@ class PreparedDecoder:
             and bool(self.aux_layers)
             and all(layer < len(weights.layers) for layer in self.aux_layers)
         )
-        self.fused_feedback = (
-            self.concatenated_feedback
-            and mode == "verify"
-            and len(self.aux_layers) == 3
-            and world in (2, 3)
-            and self.auxiliary_shape[0] < POST_PRE_INPLACE_MIN_TOKENS
-            and metadata.positions.is_cuda
-            and torch.cuda.get_device_capability(metadata.positions.device) == (12, 0)
+        self.fused_feedback = resolve_fused_feedback(
+            concatenated_feedback=self.concatenated_feedback,
+            mode=mode,
+            aux_layers=self.aux_layers,
+            world=world,
+            auxiliary_tokens=self.auxiliary_shape[0],
+            device=metadata.positions.device,
         )
         self.safe_tokens = torch.zeros_like(metadata.token_ids) if self.vision is not None else metadata.token_ids
         self.host_rows = (
