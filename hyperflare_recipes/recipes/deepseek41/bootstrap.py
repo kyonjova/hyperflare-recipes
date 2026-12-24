@@ -2222,7 +2222,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     release_unused()
-    free, total = torch.cuda.mem_get_info(device)
+    free, total = device_memory_info(device)
     assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
     server_config = {"identity": identity, "model_id": snapshot_name,
@@ -3471,6 +3471,8 @@ def _prepare_rank_impl(
             lcm_shards=lcm_shards,
             trellismx=tmx_source is not None,
         )
+        steering_sha = None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex()
+        guardrail_sha = None if guardrails is None else guardrails.sha256.hex()
         if importer is not None:
             tuning_payload = _preparation_identity_payload(
                 {"core_id": importer.core_id, "deployment_id": importer.deployment_id},
@@ -3479,8 +3481,8 @@ def _prepare_rank_impl(
                 expert_scale_compression=effective_scale_compression,
                 trellismx_manifest_sha256=None,
                 dfly_identity=None,
-                steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
-                guardrail_sidecar_sha256=None if guardrails is None else guardrails.sha256.hex(),
+                steering_sidecar_sha256=None,
+                guardrail_sidecar_sha256=None,
                 embedding_rows=weights.embedding.shape[0] if config.parameters.shard_embed_tokens else None,
                 zero_rep_attention=config.parameters.zero_rep_attention,
             )
@@ -3492,8 +3494,8 @@ def _prepare_rank_impl(
                 expert_scale_compression=effective_scale_compression,
                 trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
                 dfly_identity=dfly_identity,
-                steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
-                guardrail_sidecar_sha256=None if guardrails is None else guardrails.sha256.hex(),
+                steering_sidecar_sha256=None,
+                guardrail_sidecar_sha256=None,
                 embedding_rows=weights.embedding.shape[0] if config.parameters.shard_embed_tokens else None,
                 zero_rep_attention=config.parameters.zero_rep_attention,
             )
@@ -3501,6 +3503,10 @@ def _prepare_rank_impl(
             tuning_payload["dcp_degree"] = config.dcp_degree
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
+        if steering_sha is not None:
+            identity_payload["steering_sidecar_sha256"] = steering_sha
+        if guardrail_sha is not None:
+            identity_payload["guardrail_sidecar_sha256"] = guardrail_sha
         if getattr(weights, "vision_host_region", None) is not None:
             identity_payload["host_vision_weights"] = True
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
@@ -4165,7 +4171,7 @@ def _prepare_rank_impl(
     release_unused()
     if group is not None:
         torch.distributed.barrier(group=group)
-    free, total = torch.cuda.mem_get_info(device)
+    free, total = device_memory_info(device)
     if importer is not None:
         import tempfile
 
