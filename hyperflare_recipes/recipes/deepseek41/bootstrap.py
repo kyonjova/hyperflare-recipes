@@ -2832,6 +2832,10 @@ def _prepare_rank_impl(
     lcm_shards = config.lcm_shards
     if lcm_shards is None:
         lcm_shards = core_snapshot.current_lcm_shards()
+    if lcm_shards is None and importer is not None:
+        from .engram import infer_source_lcm_shards
+
+        lcm_shards = infer_source_lcm_shards(importer.engram_manifest(), shard.world_size)
     if lcm_shards is not None:
         from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 
