@@ -844,6 +844,7 @@ def load_prepared_model_weights(
     zero_rep_attention: bool = False,
     engram_full_projection: bool | None = None,
     steering_sidecar: str | None = None,
+    guardrail_sidecar: str | None = None,
     lcm_shards: int | None = None,
     kernel_cache=None,
     host_allocator=None,
@@ -1083,6 +1084,16 @@ def load_prepared_model_weights(
     else:
         steering = _load_steering_from_views(views)
 
+    guardrails = None
+    if guardrail_sidecar is not None:
+        from hyperflare_recipes.components.guardrails import GuardrailSidecar
+
+        guardrails = GuardrailSidecar.load(
+            guardrail_sidecar,
+            device,
+            hidden_size=int(config.text["hidden_size"]),
+        )
+
     result = ModelWeights(
         config=config,
         shard=shard,
@@ -1095,6 +1106,7 @@ def load_prepared_model_weights(
         vision=vision,
         replicated_attention=replicated_attention,
         steering=steering,
+        guardrails=guardrails,
     )
     annotate_deepseek41_weights(
         result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,

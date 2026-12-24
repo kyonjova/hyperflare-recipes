@@ -466,6 +466,7 @@ class PreparedParallelDraftRound:
         self.metadata = Metadata.allocate(
             tokens, b, blocks, device, samples=b * w, max_query_tokens=w,
             steering=getattr(o.inputs, "steering_scales", None) is not None,
+            guardrails=getattr(o.inputs, "atlas_stir_scales", None) is not None,
         )
         self.validator = prepare_batch(
             o.inputs,
@@ -1740,6 +1741,8 @@ class PreparedParallelDraftRound:
         row_slots = o.inputs.row_slot_ids[:b]
         query_limits = o.inputs.query_lengths[:b] if token_limits is None else token_limits
         steering_scales = getattr(o.inputs, "steering_scales", None)
+        atlas_stir_scales = getattr(o.inputs, "atlas_stir_scales", None)
+        atlas_stir_tools = getattr(o.inputs, "atlas_stir_tools", None)
         can_fuse_verify_pack = bool(
             getattr(self, "fuse_decode_prologue", False)
             and row_slots.is_cuda
@@ -1782,6 +1785,8 @@ class PreparedParallelDraftRound:
                 max_query_tokens=w,
                 rotary_offset=proposal.rotary_offsets,
                 steering_scales=steering_scales,
+                atlas_stir_scales=atlas_stir_scales,
+                atlas_stir_tools=atlas_stir_tools,
             )
         else:
             if (
@@ -1822,6 +1827,8 @@ class PreparedParallelDraftRound:
                 proposal.candidates, o.inputs.live_rows, token_capacity=self.target_token_capacity,
                 sample_count=b * w, max_query_tokens=w, rotary_offset=proposal.rotary_offsets,
                 steering_scales=steering_scales,
+                atlas_stir_scales=atlas_stir_scales,
+                atlas_stir_tools=atlas_stir_tools,
                 page_row_indices=safe,
                 fuse_decode_prologue=self.fuse_decode_prologue)
         gd = getattr(target, "grammar_delivery", None)
