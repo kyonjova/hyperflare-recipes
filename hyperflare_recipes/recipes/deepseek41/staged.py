@@ -96,6 +96,7 @@ from .decoder import (
 )
 from .draft_feedback import concatenate_stream_means
 from .engram import _engram_order_after
+from .steering import steering_structural_signature
 from .tp3_policy import DeepSeek41TP3Policy
 
 
@@ -1111,7 +1112,7 @@ def _layer_structural_signature(
         bool(getattr(layer, "defer_mlp_reduce", False)),
         bool(getattr(layer, "defer_ffn_sinkhorn", False)),
         getattr(layer, "prev_ffn_hc", None) is not None,
-        getattr(layer, "steering", None) is not None,
+        steering_structural_signature(getattr(layer, "steering", None)),
         _engram_obj_sig(getattr(layer, "engram", None)),
         bool(getattr(layer, "no_engram", False)),
         engram_side_sig,
