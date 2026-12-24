@@ -22,6 +22,12 @@ INDEX_RECORD_BYTES = 132
 PAGE_RECORDS = 64
 LOOP_SWA_WINDOW = 128
 
+VISION = dict(
+    features_per_request=8192,
+    max_images=4,
+    patches_per_feature=4,
+    patch_capacities=[64, 256, 1024, 4096, 16384, 32768],
+)
 FRONTEND = c.frontend(
     tools=p.GLM_ARGUMENT_TAGS,
     assistant_marker="<|assistant|>",
@@ -234,11 +240,36 @@ def prepare(
     rows: int = 1,
     embedding_tables=(),
     regions=(),
+    image_slots: int = 4,
     steering: bool = False,
 ):
-    """Build the Helios ``PreparedContract`` for a GLM-5.4 text rank."""
-    inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()}}
+    """Build the Helios ``PreparedContract`` for a GLM-5.4 rank."""
+    has_vision = any(s.kind == "vision" for s in signatures.values())
+    if has_vision and image_slots <= 0:
+        raise ValueError("vision graphs require positive image_slots")
+    inputs = {kind: c.text_inputs(kind) for kind in {s.kind for s in signatures.values()} if kind != "vision"}
     core_parameters = bind_steering_contract(inputs, enabled=steering)
+    vision = None
+    frontend = FRONTEND
+    if has_vision:
+        inputs["vision"] = c.vision_inputs(
+            {field for s in signatures.values() if s.kind == "vision" for field in s.inputs}
+        )
+        vision = {**VISION, "feature_slots": image_slots}
+        frontend = {
+            **FRONTEND,
+            "position_dimensions": 3,
+            # Image (154830/154831/154854) and video (154832/154833/154855) markers are active;
+            # audio markers (154834/154835) remain rejected.
+            "rejected_tokens": [154834, 154835],
+            "image_preparation": p.GLM_IMAGE_PREPARATION,
+            "image_layout": p.GLM_IMAGE_LAYOUT,
+            "image_tokens": dict(feature_token=154854, video_feature_token=154855, span=None),
+        }
+    else:
+        for values in inputs.values():
+            for field in ("prefill_positions", "vision_token_indices", "vision_feature_slot"):
+                values.pop(field, None)
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
     consumed = pool.layout.region("consumed_tokens")
     cursor = (
@@ -278,7 +309,7 @@ def prepare(
             *regions,
         ],
         graphs=graphs,
-        vision=None,
-        frontend=FRONTEND,
+        vision=vision,
+        frontend=frontend,
         core_parameters=core_parameters,
     )

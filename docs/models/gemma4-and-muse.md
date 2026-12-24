@@ -50,10 +50,10 @@
   planning tests (neither has been served through `flare run`), while two-host
   TP2 (`ignition export --ranks 2` and `ignition join`) and
   `--kv-cache-dtype bf16` are implemented and CPU-tested but not yet
-  GPU-qualified. Default context is 262,144 tokens (up to 1,048,576),
-  128-token pages, concurrency 4 (up to 32), 2,048-token prefill chunks, and
-  `--prompt-logprobs`. Sampling follows the model card (`temperature=1.0`,
-  `top_p=0.95`, `top_k=64`).
+  GPU-qualified. Native context is 1,048,576 tokens (capped to available GPU KV
+  pages during planning and serving), 128-token pages, concurrency 4 (up to 32),
+  2,048-token prefill chunks, and `--prompt-logprobs`. Sampling follows the
+  model card (`temperature=1.0`, `top_p=0.95`, `top_k=64`).
 - **Text precision and KV storage:** Target text layers use `W4A16_NVFP4`
   attention/output projections, `NVFP4` (W4A4) SwiGLU MLPs, and BF16 embeddings
   expanded on load. Each continuation stores 39 circular sliding windows of

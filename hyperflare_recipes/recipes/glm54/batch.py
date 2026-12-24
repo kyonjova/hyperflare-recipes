@@ -38,6 +38,7 @@ class BatchInputs:
     token_ids: torch.Tensor
     page_tables: torch.Tensor
     sample_enabled: torch.Tensor
+    prefill_positions: torch.Tensor | None = field(default=None, kw_only=True)
     steering_scales: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
@@ -48,6 +49,7 @@ class BatchInputs:
         device,
         *,
         capacity: int = 4,
+        prefill_positions: bool = False,
         steering: bool = False,
         persistent: bool = False,
     ) -> BatchInputs:
@@ -71,6 +73,7 @@ class BatchInputs:
             token_ids=zeros((tokens,), torch.int64),
             page_tables=zeros((capacity, blocks), torch.int32).fill_(-1),
             sample_enabled=zeros((capacity,), torch.int32),
+            prefill_positions=zeros((tokens, 3), torch.int64).fill_(-1) if prefill_positions else None,
             steering_scales=zeros((capacity,), torch.float32) if steering else None,
         )
 
@@ -691,6 +694,18 @@ class PreparedBatch:
                 torch.where(mrope_positions >= 0, mrope_positions, fallback_3d),
                 -1,
             ).contiguous()
+        elif self.mode == "prefill" and b.prefill_positions is not None:
+            uploaded_pos = (
+                b.prefill_positions[: self.tokens]
+                if source_offsets is None
+                else b.prefill_positions[source_offsets]
+            )
+            uploaded_3d = uploaded_pos.transpose(0, 1)
+            resolved_mrope = torch.where(
+                live_token[None, :],
+                torch.where(uploaded_3d >= 0, uploaded_3d, fallback_3d),
+                -1,
+            ).contiguous()
         else:
             resolved_mrope = fallback_3d.contiguous()
 
@@ -759,6 +774,8 @@ class PreparedBatch:
         )
 
     def finish(self, metadata: DecoderMetadata) -> None:
+        if self.mode == "prefill" and self.mrope_delta is not None and self.inputs.prefill_positions is not None:
+            self.commit_mrope_delta(metadata)
         self.token_state.consume(metadata.token_ids, metadata.indexed.query_start_loc)
 
 

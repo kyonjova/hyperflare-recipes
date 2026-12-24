@@ -19,6 +19,7 @@ from ignition.parameters import (
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
+    VisionParameters,
     param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
@@ -31,7 +32,7 @@ from hyperflare_recipes.parameters import (
     TieredMoeOffloadParameters,
 )
 
-# GLM-5.4 text geometry constants kept free of PyTorch imports.
+# GLM-5.4 text and vision geometry constants kept free of PyTorch imports.
 _VOCAB_SIZE = 154_880
 _HIDDEN_SIZE = 6_144
 _NUM_LAYERS = 78
@@ -65,9 +66,12 @@ _LOOP_SWA_PAGE_BYTES = _NUM_LOOP_LAYERS * _LATENT_PAGE_BYTES  # 1,175,552
 # Exact continuation row byte counts from continuation_layout() in default ring-SWA mode
 # (replicated 64-token pages; each loop layer holds a full 128-record ring in state_pool).
 _PLAIN_STATE_ROW_BYTES = 5_816_064
-_MTP_STATE_ROW_BYTES = 5_916_928
+_MTP_STATE_ROW_BYTES = 5_917_184
 
-# Operator scratch, CUDA graphs, collectives, and CUDA context.
+# Fixed VisionInputs upload buffers (32,768 patches) and per-slot 8,192-vector BF16 feature arenas.
+_VISION_INPUT_BYTES = 32_768 * 1_176 * 4 + 32_768 * 2 * 8 + 24
+_VISION_SLOT_BYTES = 8_192 * _HIDDEN_SIZE * 2  # 100,663,296 (96 MiB)
+# Operator scratch, CUDA graphs, collectives, and CUDA context excluding vision upload/slot storage.
 _BASE_GRAPH_BYTES = 6_144 << 20
 
 # Exact stored byte groups for RadixArk/GLM-5.4-NVFP4 (466,107,107,332 B total).
@@ -115,7 +119,7 @@ _TARGET_REPLICATED_FIXED_BYTES = (
     _TARGET_INDEXER_BYTES + _TARGET_ROUTER_NORM_BYTES + _LOOP_GATE_BYTES + _TARGET_EXPERT_SCALAR_BYTES
 )  # 632,440,324
 
-# Vision encoder tensors stored in the checkpoint (1,311,815,680 B BF16); omitted by text-only loading.
+# Replicated 24-layer vision encoder weights retained in checkpoint BF16 (1,311,815,680 B = 1.22 GiB).
 _VISION_TOTAL_BYTES = 1_311_815_680
 
 # Exact MTP layer-78 BF16 checkpoint bytes (19,905,841,664 B total).
@@ -187,6 +191,8 @@ def _costs(*, speculating: bool) -> RankCosts:
         _MTP_PAGE_BYTES if speculating else _TARGET_PAGE_BYTES,
         _BASE_GRAPH_BYTES,
         page_tokens=_PAGE_RECORDS,
+        vision_bytes=_VISION_INPUT_BYTES,
+        vision_slot_bytes=_VISION_SLOT_BYTES,
     )
 
 
@@ -202,7 +208,7 @@ class _Glm54OnlineMXFP8Parameters(OnlineMXFP8Parameters):
         dict_key="online_mxfp8",
         scope=ParameterScope.TARGET_WEIGHT,
         default_label="enabled",
-        help="quantize eligible BF16 linear projections to MXFP8 while loading"
+        help="quantize eligible BF16 text linear projections to MXFP8 while loading"
              " (pass --no-online-mxfp8 to retain checkpoint BF16 weights)",
     )
 
@@ -420,9 +426,12 @@ class Glm54Parameters(RecipeParameters):
         )
         mtp_csf = self.compress_expert_scales and not is_sm103
         online_mxfp8 = self.online_mxfp8.enabled
+        language_model_only = bool(
+            self.vision is not None and self.vision.effective_image_concurrency(self.max_concurrency) == 0
+        )
 
         # Base estimation divides every checkpoint tensor by world_size; adjust for replicated tensors,
-        # load-time MXFP8/NVFP4/CSF conversions, optional mapped host embedding, and unloaded vision weights.
+        # load-time MXFP8/NVFP4/CSF conversions, optional mapped host embedding, and separable vision.
         if self.host_embedding:
             weights_bytes -= _EMBED_BYTES // world_size
         else:
@@ -445,7 +454,10 @@ class Glm54Parameters(RecipeParameters):
         lm_loaded = _mxfp8_bytes(lm_bf16) if online_mxfp8 else lm_bf16
         weights_bytes += lm_loaded - _LM_HEAD_BYTES // world_size
 
-        weights_bytes -= _VISION_TOTAL_BYTES // world_size
+        if language_model_only:
+            weights_bytes -= _VISION_TOTAL_BYTES // world_size
+        else:
+            weights_bytes += _VISION_TOTAL_BYTES - _VISION_TOTAL_BYTES // world_size
 
         scratch_added = False
         if target_csf:
@@ -656,9 +668,12 @@ RECIPE = Recipe(
         max_concurrency_limit=64,
         prefill_chunk=4096,
         speculation=SpeculationParameters(draft_tokens=5, max_draft_tokens=7, token_capacity=128),
+        vision=VisionParameters(separable_encoder=True),
         prompt_logprobs=PromptLogprobsParameters(),
     ),
     verification_rows=0,
+    max_images=4,
+    image_bytes=32 << 20,
     # b12x retains activation scales for A4 prefill launches in W4A16 expert paths when set.
     b12x_environment=MappingProxyType({"B12X_W4A16_A4_PREFILL": "1"}),
     ranks=MappingProxyType({

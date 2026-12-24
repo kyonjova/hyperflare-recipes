@@ -547,6 +547,10 @@ class PreparationConfig(BasePreparationConfig):
         return base
 
     @property
+    def lm_head_quantization(self) -> str | None:
+        return self.parameters.lm_head_quantization.lm_head_quantization
+
+    @property
     def mtp(self) -> bool:
         return (
             self.parameters.speculation is not None
@@ -657,6 +661,10 @@ class PreparationConfig(BasePreparationConfig):
         if self.gdp_quantization not in (None, "mxfp8"):
             raise ValueError(
                 f"gdp_quantization must be None or 'mxfp8', got {self.gdp_quantization!r}"
+            )
+        if self.lm_head_quantization not in (None, "bf12"):
+            raise ValueError(
+                f"lm_head_quantization must be None or 'bf12', got {self.lm_head_quantization!r}"
             )
         if self.mtp_only and (not self.mtp or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled MTP speculation with positive draft depth")
@@ -789,7 +797,7 @@ class _ResumeWeights:
     """Adapter exposing ``shard`` and ``head`` to shared ``PreparedResume``."""
 
     shard: TensorParallelShard
-    head: torch.Tensor
+    head: torch.Tensor | object
 
 
 class _Mistral5Maintenance:
@@ -2795,6 +2803,9 @@ def _preparation_identities(
     if config.mtp_local_window is not None:
         tuning_payload["mtp_local_window"] = config.mtp_local_window
         forward_namespace["mtp_local_window"] = config.mtp_local_window
+    if config.lm_head_quantization is not None:
+        tuning_payload["lm_head_quantization"] = config.lm_head_quantization
+        forward_namespace["lm_head_quantization"] = config.lm_head_quantization
     tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
     identity = hashlib.sha256(
         json.dumps({**tuning_payload, **forward_namespace}, sort_keys=True).encode()
@@ -2989,12 +3000,14 @@ def prepare_rank(
                 prepare_b12x_moe=True,
                 draft_head_quantization=config.draft_head_quantization,
                 gdp_quantization=config.gdp_quantization,
+                lm_head_quantization=config.lm_head_quantization,
                 steering_sidecar=config.steering_sidecar,
                 tiered_packer=tiered.packer,
                 host_allocator=host_weight_allocator,
                 mtp_overlay=config.mtp_overlay,
                 load_mtp_indexer=(config.mtp_local_window is None),
                 core_storage=core_storage,
+                group=group,
                 progress=progress,
             )
             if config.language_model_only:

@@ -19,6 +19,7 @@ import torch.nn.functional as F
 EXPECTED_MODEL_TYPE = "glm_loop"
 EXPECTED_ARCHITECTURE = "GlmLoopForConditionalGeneration"
 DEFAULT_TEXT_ROPE_THETA = 8_000_000.0
+DEFAULT_VISION_ROPE_THETA = 10_000.0
 DEFAULT_MROPE_SECTION = (8, 12, 12)
 DEFAULT_EOS_TOKEN_IDS = (154820, 154827, 154829)
 
@@ -34,6 +35,16 @@ def _normalize_eos(value: int | list[int] | tuple[int, ...] | None) -> tuple[int
     if isinstance(value, int):
         return (value,)
     return tuple(int(token) for token in value)
+
+
+def _normalize_int_scalar(value: int | list[int] | tuple[int, ...], name: str) -> int:
+    if isinstance(value, int):
+        return value
+    if isinstance(value, (list, tuple)) and value and all(isinstance(v, int) for v in value):
+        if len(set(value)) != 1:
+            raise ValueError(f"GLM-5.4 vision {name} requires equal spatial dimensions, got {value!r}")
+        return int(value[0])
+    raise ValueError(f"GLM-5.4 vision {name} must be a positive integer, got {value!r}")
 
 
 @dataclass(frozen=True)
@@ -359,32 +370,150 @@ class Glm54TextConfig:
 
 
 @dataclass(frozen=True)
-class Glm54Config:
-    """Top-level configuration for GLM-5.4 (`GlmLoopForConditionalGeneration`)."""
+class Glm54VisionConfig:
+    """Validated vision-encoder configuration for GLM-5.4 (`glm_loop_vision`)."""
 
-    text_config: Glm54TextConfig
+    model_type: str = "glm_loop_vision"
+    depth: int = 24
+    hidden_size: int = 1024
+    intermediate_size: int = 4096
+    num_heads: int = 16
+    in_channels: int = 3
+    image_size: int = 448
+    patch_size: int = 14
+    temporal_patch_size: int = 2
+    spatial_merge_size: int = 2
+    out_hidden_size: int = 6144
+    projection_intermediate_size: int = 10240
+    rms_norm_eps: float = 1e-5
+    hidden_act: str = "silu"
+    attention_bias: bool = True
+    attention_dropout: float = 0.0
+    swiglu_limit: float | None = None
+    rope_parameters: Mapping[str, Any] = field(
+        default_factory=lambda: {"rope_type": "axial", "rope_theta": DEFAULT_VISION_ROPE_THETA}
+    )
+
+    def __post_init__(self):
+        if self.model_type != "glm_loop_vision":
+            raise ValueError(
+                f"GLM-5.4 vision config requires model_type='glm_loop_vision', got {self.model_type!r}"
+            )
+        if self.hidden_size <= 0 or self.num_heads <= 0 or self.hidden_size % self.num_heads != 0:
+            raise ValueError("GLM-5.4 vision hidden_size must be divisible by num_heads")
+        if self.depth <= 0 or self.spatial_merge_size <= 0 or self.patch_size <= 0 or self.temporal_patch_size <= 0:
+            raise ValueError("GLM-5.4 vision depth, patch_size, temporal_patch_size, and merge size must be positive")
+        if self.rope_parameters.get("rope_type") != "axial":
+            raise ValueError(
+                f"GLM-5.4 vision requires axial RoPE, got {self.rope_parameters.get('rope_type')!r}"
+            )
+
+    @property
+    def head_dim(self) -> int:
+        return self.hidden_size // self.num_heads
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> Glm54VisionConfig:
+        raw_rope = dict(raw.get("rope_parameters") or {})
+        raw_rope.setdefault("rope_type", "axial")
+        raw_rope.setdefault("rope_theta", float(raw.get("rope_theta", DEFAULT_VISION_ROPE_THETA)))
+        swiglu_limit = raw.get("swiglu_limit")
+        if swiglu_limit is not None:
+            swiglu_limit = float(swiglu_limit)
+            if swiglu_limit <= 0.0:
+                swiglu_limit = None
+        return cls(
+            model_type=str(raw.get("model_type", "glm_loop_vision")),
+            depth=int(raw.get("depth", 24)),
+            hidden_size=int(raw.get("hidden_size", 1024)),
+            intermediate_size=int(raw.get("intermediate_size", 4096)),
+            num_heads=int(raw.get("num_heads", 16)),
+            in_channels=int(raw.get("in_channels", 3)),
+            image_size=_normalize_int_scalar(raw.get("image_size", 448), "image_size"),
+            patch_size=_normalize_int_scalar(raw.get("patch_size", 14), "patch_size"),
+            temporal_patch_size=_normalize_int_scalar(raw.get("temporal_patch_size", 2), "temporal_patch_size"),
+            spatial_merge_size=int(raw.get("spatial_merge_size", 2)),
+            out_hidden_size=int(raw.get("out_hidden_size", 6144)),
+            projection_intermediate_size=int(raw.get("projection_intermediate_size", 10240)),
+            rms_norm_eps=float(raw.get("rms_norm_eps", 1e-5)),
+            hidden_act=str(raw.get("hidden_act", "silu")),
+            attention_bias=bool(raw.get("attention_bias", True)),
+            attention_dropout=float(raw.get("attention_dropout", 0.0)),
+            swiglu_limit=swiglu_limit,
+            rope_parameters=raw_rope,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model_type": self.model_type,
+            "depth": self.depth,
+            "hidden_size": self.hidden_size,
+            "intermediate_size": self.intermediate_size,
+            "num_heads": self.num_heads,
+            "in_channels": self.in_channels,
+            "image_size": self.image_size,
+            "patch_size": self.patch_size,
+            "temporal_patch_size": self.temporal_patch_size,
+            "spatial_merge_size": self.spatial_merge_size,
+            "out_hidden_size": self.out_hidden_size,
+            "projection_intermediate_size": self.projection_intermediate_size,
+            "rms_norm_eps": self.rms_norm_eps,
+            "hidden_act": self.hidden_act,
+            "attention_bias": self.attention_bias,
+            "attention_dropout": self.attention_dropout,
+            "swiglu_limit": self.swiglu_limit,
+            "rope_parameters": dict(self.rope_parameters),
+        }
+
+
+@dataclass(frozen=True)
+class Glm54Config:
+    """Top-level multimodal configuration for GLM-5.4 (`GlmLoopForConditionalGeneration`)."""
+
+    text_config: Glm54TextConfig = field(default_factory=Glm54TextConfig)
+    vision_config: Glm54VisionConfig = field(default_factory=Glm54VisionConfig)
     model_type: str = EXPECTED_MODEL_TYPE
     architectures: tuple[str, ...] = (EXPECTED_ARCHITECTURE,)
+    image_token_id: int = 154854
+    video_token_id: int = 154855
+    image_start_token_id: int = 154830
+    image_end_token_id: int = 154831
+    video_start_token_id: int = 154832
+    video_end_token_id: int = 154833
     tie_word_embeddings: bool = False
     eos_token_id: tuple[int, ...] = DEFAULT_EOS_TOKEN_IDS
 
     def __post_init__(self):
         if self.model_type != EXPECTED_MODEL_TYPE or self.architectures != (EXPECTED_ARCHITECTURE,):
             raise ValueError(f"GLM-5.4 preparation requires {EXPECTED_ARCHITECTURE} ({EXPECTED_MODEL_TYPE})")
+        if self.vision_config.out_hidden_size != self.text_config.hidden_size:
+            raise ValueError(
+                f"GLM-5.4 vision out_hidden_size ({self.vision_config.out_hidden_size}) must equal "
+                f"text hidden_size ({self.text_config.hidden_size})"
+            )
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> Glm54Config:
         if raw.get("model_type") != EXPECTED_MODEL_TYPE or raw.get("architectures") != [EXPECTED_ARCHITECTURE]:
             raise ValueError(f"GLM-5.4 preparation requires {EXPECTED_ARCHITECTURE}")
         raw_text = raw.get("text_config")
-        if not isinstance(raw_text, Mapping):
-            raise ValueError("GLM-5.4 config.json must provide a text_config mapping")
+        raw_vision = raw.get("vision_config")
+        if not isinstance(raw_text, Mapping) or not isinstance(raw_vision, Mapping):
+            raise ValueError("GLM-5.4 config.json must provide text_config and vision_config mappings")
         text_config = Glm54TextConfig.from_dict(raw_text)
+        vision_config = Glm54VisionConfig.from_dict(raw_vision)
         eos = raw.get("eos_token_id")
         return cls(
             text_config=text_config,
+            vision_config=vision_config,
             model_type=str(raw["model_type"]),
             architectures=tuple(str(arch) for arch in raw["architectures"]),
+            image_token_id=int(raw.get("image_token_id", 154854)),
+            video_token_id=int(raw.get("video_token_id", 154855)),
+            image_start_token_id=int(raw.get("image_start_token_id", 154830)),
+            image_end_token_id=int(raw.get("image_end_token_id", 154831)),
+            video_start_token_id=int(raw.get("video_start_token_id", 154832)),
+            video_end_token_id=int(raw.get("video_end_token_id", 154833)),
             tie_word_embeddings=bool(raw.get("tie_word_embeddings", text_config.tie_word_embeddings)),
             eos_token_id=text_config.eos_token_id if eos is None else _normalize_eos(eos),
         )
@@ -399,6 +528,13 @@ class Glm54Config:
             "model_type": self.model_type,
             "architectures": list(self.architectures),
             "text_config": self.text_config.to_dict(),
+            "vision_config": self.vision_config.to_dict(),
+            "image_token_id": self.image_token_id,
+            "video_token_id": self.video_token_id,
+            "image_start_token_id": self.image_start_token_id,
+            "image_end_token_id": self.image_end_token_id,
+            "video_start_token_id": self.video_start_token_id,
+            "video_end_token_id": self.video_end_token_id,
             "tie_word_embeddings": self.tie_word_embeddings,
             "eos_token_id": list(self.eos_token_id),
         }
@@ -595,22 +731,172 @@ class Glm54TextModel(nn.Module):
         self.loop_damp_gates = nn.ModuleList([Glm54DampGate(config) for _ in range(config.loop_cycles)])
 
 
-class Glm54ModelContainer(nn.Module):
-    """Structural container holding ``language_model`` under ``model`` to match checkpoint paths."""
+def _rotate_half(x: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def apply_rotary_pos_emb_vision(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply 2D axial rotary embeddings to vision queries and keys in FP32."""
+    orig_q_dtype, orig_k_dtype = q.dtype, k.dtype
+    q_f, k_f = q.float(), k.float()
+    cos_f, sin_f = cos.unsqueeze(-2).float(), sin.unsqueeze(-2).float()
+    q_embed = (q_f * cos_f) + (_rotate_half(q_f) * sin_f)
+    k_embed = (k_f * cos_f) + (_rotate_half(k_f) * sin_f)
+    return q_embed.to(orig_q_dtype), k_embed.to(orig_k_dtype)
+
+
+class Glm54VisionRotaryEmbedding(nn.Module):
+    """2D axial rotary position embedding for the GLM-5.4 vision encoder."""
+
+    def __init__(self, config: Glm54VisionConfig):
+        super().__init__()
+        self.config = config
+        base = float(config.rope_parameters["rope_theta"])
+        spatial_dim = config.head_dim // 2
+        inv_freq = 1.0 / (base ** (torch.arange(0, spatial_dim, 2, dtype=torch.float32) / spatial_dim))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    @torch.no_grad()
+    def forward(self, x: torch.Tensor, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        freqs = position_ids[..., None].float() * self.inv_freq.to(device=x.device, dtype=torch.float32)
+        cos = self._recompose(freqs.cos())
+        sin = self._recompose(freqs.sin())
+        return cos, sin
+
+    @staticmethod
+    def _recompose(freq: torch.Tensor) -> torch.Tensor:
+        flat = freq.flatten(1)
+        return torch.cat((flat, flat), dim=-1)
+
+
+class Glm54VisionPatchEmbed(nn.Module):
+    """3D patch embedding convolution for GLM-5.4 images and video frames."""
+
+    def __init__(self, config: Glm54VisionConfig):
+        super().__init__()
+        kernel_size = (config.temporal_patch_size, config.patch_size, config.patch_size)
+        self.proj = nn.Conv3d(config.in_channels, config.hidden_size, kernel_size=kernel_size, stride=kernel_size)
+
+
+class Glm54VisionAttention(nn.Module):
+    """Structural container for a GLM-5.4 vision self-attention block."""
+
+    def __init__(self, config: Glm54VisionConfig):
+        super().__init__()
+        self.dim = config.hidden_size
+        self.num_heads = config.num_heads
+        self.head_dim = config.head_dim
+        self.qkv = nn.Linear(config.hidden_size, config.hidden_size * 3, bias=config.attention_bias)
+        self.proj = nn.Linear(config.hidden_size, config.hidden_size, bias=config.attention_bias)
+        self.q_norm = Glm54RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = Glm54RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+
+
+class Glm54VisionMLP(nn.Module):
+    """Unclamped SwiGLU MLP for a GLM-5.4 vision block."""
+
+    def __init__(self, config: Glm54VisionConfig):
+        super().__init__()
+        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=config.attention_bias)
+        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=config.attention_bias)
+        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=config.attention_bias)
+        self.act_fn = nn.SiLU()
+
+    def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(self.act_fn(self.gate_proj(hidden_state)) * self.up_proj(hidden_state))
+
+
+class Glm54VisionBlock(nn.Module):
+    """Pre-norm ViT transformer block matching GLM-5.4 vision parameter paths."""
+
+    def __init__(self, config: Glm54VisionConfig):
+        super().__init__()
+        self.norm1 = Glm54RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.norm2 = Glm54RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.attn = Glm54VisionAttention(config)
+        self.mlp = Glm54VisionMLP(config)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        hidden_states = hidden_states + self.attn(
+            self.norm1(hidden_states),
+            cu_seqlens=cu_seqlens,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
+        return hidden_states
+
+
+class Glm54VisionPatchMerger(nn.Module):
+    """Post-downsample vision-to-text projection and unclamped SwiGLU merger."""
+
+    def __init__(self, config: Glm54VisionConfig):
+        super().__init__()
+        dim = config.out_hidden_size
+        context_dim = config.projection_intermediate_size
+        self.proj = nn.Linear(dim, dim, bias=False)
+        self.post_projection_norm = nn.LayerNorm(dim, eps=config.rms_norm_eps)
+        self.gate_proj = nn.Linear(dim, context_dim, bias=False)
+        self.up_proj = nn.Linear(dim, context_dim, bias=False)
+        self.down_proj = nn.Linear(context_dim, dim, bias=False)
+        self.act1 = nn.GELU()
+        self.act_fn = nn.SiLU()
+
+    def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
+        hidden_state = self.act1(self.post_projection_norm(self.proj(hidden_state)))
+        return self.down_proj(self.act_fn(self.gate_proj(hidden_state)) * self.up_proj(hidden_state))
+
+
+class Glm54VisionModel(nn.Module):
+    """Structural container for the 24-layer GLM-5.4 vision encoder (`model.visual`)."""
+
+    def __init__(self, config: Glm54VisionConfig):
+        super().__init__()
+        self.config = config
+        self.spatial_merge_size = config.spatial_merge_size
+        self.patch_size = config.patch_size
+        self.patch_embed = Glm54VisionPatchEmbed(config)
+        self.rotary_pos_emb = Glm54VisionRotaryEmbedding(config)
+        self.blocks = nn.ModuleList([Glm54VisionBlock(config) for _ in range(config.depth)])
+        self.post_layernorm = Glm54RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.downsample = nn.Conv2d(
+            in_channels=config.hidden_size,
+            out_channels=config.out_hidden_size,
+            kernel_size=config.spatial_merge_size,
+            stride=config.spatial_merge_size,
+        )
+        self.merger = Glm54VisionPatchMerger(config)
+
+
+class Glm54MultimodalModel(nn.Module):
+    """Structural container pairing ``visual`` and ``language_model`` under ``model``."""
 
     def __init__(self, config: Glm54Config):
         super().__init__()
         self.config = config
+        self.visual = Glm54VisionModel(config.vision_config)
         self.language_model = Glm54TextModel(config.text_config)
 
 
 class Glm54ForConditionalGeneration(nn.Module):
-    """Canonical meta-device module tree for GLM-5.4 text preparation."""
+    """Canonical meta-device module tree for GLM-5.4 preparation."""
 
     def __init__(self, config: Glm54Config):
         super().__init__()
         self.config = config
-        self.model = Glm54ModelContainer(config)
+        self.model = Glm54MultimodalModel(config)
         self.lm_head = nn.Linear(config.text_config.hidden_size, config.text_config.vocab_size, bias=False)
 
 

@@ -158,7 +158,12 @@ def _stage_swa_prior_kernel(
     dst_slot = req * window_size + j
     offs = tl.arange(0, BLOCK_U64)
     mask = offs < RECORD_U64
-    vals = tl.load(ring_cache_u64_ptr + src_base + offs, mask=mask, other=0)
+    vals = tl.load(
+        ring_cache_u64_ptr + src_base + offs,
+        mask=mask,
+        other=0,
+        eviction_policy="evict_first",
+    )
     tl.store(chunk_cache_u64_ptr + dst_slot * RECORD_U64 + offs, vals, mask=mask)
 
 
@@ -207,8 +212,18 @@ def _commit_swa_ring_kernel(
     dst_base = state_slot * ring_row_stride_u64 + (p % window_size) * RECORD_U64
     offs = tl.arange(0, BLOCK_U64)
     mask = offs < RECORD_U64
-    vals = tl.load(chunk_cache_u64_ptr + src_slot * RECORD_U64 + offs, mask=mask, other=0)
-    tl.store(ring_cache_u64_ptr + dst_base + offs, vals, mask=mask)
+    vals = tl.load(
+        chunk_cache_u64_ptr + src_slot * RECORD_U64 + offs,
+        mask=mask,
+        other=0,
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        ring_cache_u64_ptr + dst_base + offs,
+        vals,
+        mask=mask,
+        eviction_policy="evict_first",
+    )
 
 
 @triton.jit(do_not_specialize=("total_tokens", "window_size", "ring_row_stride_u64"))
@@ -253,8 +268,18 @@ def _commit_spec_swa_ring_kernel(
     dst_base = state_slot * ring_row_stride_u64 + (pos % window_size) * RECORD_U64
     offs = tl.arange(0, BLOCK_U64)
     mask = offs < RECORD_U64
-    vals = tl.load(records_u64_ptr + src_idx * RECORD_U64 + offs, mask=mask, other=0)
-    tl.store(ring_cache_u64_ptr + dst_base + offs, vals, mask=mask)
+    vals = tl.load(
+        records_u64_ptr + src_idx * RECORD_U64 + offs,
+        mask=mask,
+        other=0,
+        eviction_policy="evict_first",
+    )
+    tl.store(
+        ring_cache_u64_ptr + dst_base + offs,
+        vals,
+        mask=mask,
+        eviction_policy="evict_first",
+    )
 
 
 @torch.library.custom_op(
@@ -713,6 +738,7 @@ class PreparedGlm54Stack:
         max_cache_pages: int | None = None,
         vocabulary_parallel: bool = False,
         scoring=None,
+        vision=None,
         sample: bool = True,
         position_axes: int = 3,
         record_swa: bool = False,
@@ -766,6 +792,7 @@ class PreparedGlm54Stack:
         self.state = state
         self.metadata: DecoderMetadata | None = metadata
         self.mode = mode
+        self.vision = vision
         self.sample = bool(sample)
         self.full_feedback = feedback is not None
         self.need_final_norm = self.sample or self.full_feedback or scoring is not None
@@ -1126,6 +1153,8 @@ class PreparedGlm54Stack:
         hidden = self._embed(metadata)
         if self._tiered_moe is not None and self.mode == "decode":
             self._tiered_moe.embed_prefetch(hidden, num_valid_tokens)
+        if self.vision is not None:
+            self.vision.inject(metadata, hidden)
 
         # 1. Prelude layers 0 .. loop_start - 1.
         topk_indices: torch.Tensor | None = None

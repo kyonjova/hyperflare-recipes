@@ -520,6 +520,11 @@ class DecodeFusionPolicy:
     logprob_single_exchange: bool = False
     single_row_commit: bool = False
 
+    # SM120 persistent post-attention decode megakernel (b12x.decode: W4A8 MXFP4 & TrellisMX P8).
+    persistent_decode: bool = False
+    persistent_decode_max_tokens: int = 128
+    persistent_decode_wire_mode: str = "bf16"
+
     # Paced Blackwell TMA L2 weight prefetch overlapped with RoCE wait and attention.
     roce_l2_prefetch: bool = False
 
@@ -550,6 +555,14 @@ class DecodeFusionPolicy:
         ):
             raise ValueError(
                 f"engram2_stage1_layer ({self.engram2_stage1_layer}) must be < engram2_stage2_layer ({self.engram2_stage2_layer})"
+            )
+        if self.persistent_decode_max_tokens < 0 or self.persistent_decode_max_tokens > 128:
+            raise ValueError(
+                f"persistent_decode_max_tokens must be in 0..128, got {self.persistent_decode_max_tokens!r}"
+            )
+        if self.persistent_decode_wire_mode != "bf16":
+            raise ValueError(
+                f"persistent_decode_wire_mode must be 'bf16', got {self.persistent_decode_wire_mode!r}"
             )
 
     def pin_small_qproj_plans(self) -> dict[str, dict[str, Any]]:
@@ -1054,6 +1067,9 @@ class DeepSeek41TP3Policy:
                 verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
+                persistent_decode=True,
+                persistent_decode_max_tokens=128,
+                persistent_decode_wire_mode="bf16",
             )
             return cls(
                 world_size=world,
@@ -1165,6 +1181,9 @@ class DeepSeek41TP3Policy:
                 verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
+                persistent_decode=True,
+                persistent_decode_max_tokens=128,
+                persistent_decode_wire_mode="bf16",
             )
             return cls(
                 world_size=world,
@@ -1396,6 +1415,9 @@ class DeepSeek41TP3Policy:
                 verify_correction_block=256,
                 logprob_single_exchange=use_vp,
                 single_row_commit=True,
+                persistent_decode=not is_sm121,
+                persistent_decode_max_tokens=128,
+                persistent_decode_wire_mode="bf16",
             )
             return cls(
                 world_size=world,

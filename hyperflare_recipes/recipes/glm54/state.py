@@ -24,6 +24,7 @@ from .model import Glm54Config, Glm54TextConfig, is_full_indexer_layer
 
 DEFAULT_PAGE_TOKENS = PAGE_RECORDS
 MROPE_DELTA_REGION = "mrope_delta"
+LAST_MROPE_POSITION_REGION = "last_mrope_position"
 
 
 def _resolve_text_config(config: Glm54Config | Glm54TextConfig | None) -> Glm54TextConfig:
@@ -114,6 +115,8 @@ def continuation_layout(
             (MROPE_DELTA_REGION, (1,), torch.int64),
         )
     )
+    if mtp:
+        regions.append((LAST_MROPE_POSITION_REGION, (3,), torch.int64))
     return StateLayout.from_specs(regions, rotary_region=MROPE_DELTA_REGION)
 
 
@@ -356,6 +359,7 @@ __all__ = [
     "DEFAULT_PAGE_TOKENS",
     "INDEX_RECORD_BYTES",
     "LATENT_RECORD_BYTES",
+    "LAST_MROPE_POSITION_REGION",
     "LOOP_SWA_WINDOW",
     "MROPE_DELTA_REGION",
     "PAGE_RECORDS",

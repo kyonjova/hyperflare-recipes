@@ -17,7 +17,7 @@ from ignition.components.state import scatter_rows
 from ignition.components.state_transfer import PreparedStateTransfer, StateCommands
 
 from .pool import ContinuationPool
-from .state import MROPE_DELTA_REGION
+from .state import LAST_MROPE_POSITION_REGION, MROPE_DELTA_REGION
 
 
 @triton.jit
@@ -132,6 +132,15 @@ def clear_request_state(
             zeros,
             state_i64,
             last_hidden,
+            active_i32,
+            memory_capacity=pool.memory_capacity,
+        )
+    if any(region.name == LAST_MROPE_POSITION_REGION for region in pool.layout.regions):
+        pos_zeros = torch.zeros((rows, 3), dtype=torch.int64, device=device)
+        scatter_rows(
+            pos_zeros,
+            state_i64,
+            pool.reserved_region(LAST_MROPE_POSITION_REGION),
             active_i32,
             memory_capacity=pool.memory_capacity,
         )

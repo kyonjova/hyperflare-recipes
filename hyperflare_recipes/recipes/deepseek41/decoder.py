@@ -66,6 +66,13 @@ from hyperflare_recipes.components.moe import (
     RouterScratch,
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.persistent_decode import (
+    EPILOGUE_FUSED_NEXT_PRE_ATTN,
+    EPILOGUE_POST_ONLY,
+    PreparedPersistentDecodeLayer,
+    inspect_persistent_decode_layer,
+    link_persistent_decode_layers,
+)
 from hyperflare_recipes.components.ring_commit import PreparedRingCommit
 from hyperflare_recipes.components.steering import steering_output_overlaps
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -3335,6 +3342,8 @@ class PreparedLayer:
     _engram_wg_disjoint_from_prev_mlp = False
     _prev_mlp_rs_handle = -1
     _prev_mlp_1b_rs_handle = -1
+    persistent_decode = None
+    persistent_incoming = False
 
     def __init__(
         self,
@@ -3391,6 +3400,8 @@ class PreparedLayer:
         encoder_only=False,
         next_is_engram=False,
         ffn_overlaps_roce: bool | None = None,
+        prev_persistent_fused: bool = False,
+        defer_persistent_link: bool = False,
         dcp_context=None,
         dcp_gather_slot: int = 0,
     ):
@@ -3680,8 +3691,72 @@ class PreparedLayer:
         )
         from b12x.norm.mhc import compile_readonly_fn_sinkhorn, supports_split_lagged
 
+        self.persistent_decode = None
+        self.persistent_incoming = False
+        self.attn_sinkhorn_hc = None
+        _pd_side_attn_fn = False
+        _can_try_persistent = (
+            bool(decode_pol.persistent_decode)
+            and mode in ("decode", "verify", "draft")
+            and not self.pipelined_ffn
+            and not self.pipelined_attn_hc
+            and self.pipelined_attn is None
+            and not self.row_shard_dma
+            and not self.row_shard_roce
+            and boundary is None
+            and steering is None
+            and dfly_target_layer is None
+            and tokens <= int(decode_pol.persistent_decode_max_tokens)
+        )
+        if _can_try_persistent:
+            _pd_info = inspect_persistent_decode_layer(
+                weights,
+                text_config=text,
+                shard=shard,
+                tokens=tokens,
+                mode=mode,
+                runtime=runtime,
+                device=source.device,
+                max_tokens_cap=int(decode_pol.persistent_decode_max_tokens),
+                wire_mode=str(decode_pol.persistent_decode_wire_mode),
+                has_valid_tokens=getattr(metadata, "live_counts", None) is not None,
+                has_image_mask=self.image_mask is not None,
+                steering=steering,
+                boundary=boundary,
+                fuse_inv_rope=rotary is not None,
+                top_k=int(s.router.ids.shape[1]),
+            )
+            if _pd_info is not None:
+                _pd_spec, _pd_tensors, _pd_p8_att = _pd_info
+                _pd_side_attn_fn = (
+                    _pd_spec.backend != "trellismx_p8"
+                    and isinstance(workspace, ScratchArena)
+                    and workspace.overlap
+                    and weights.residual["hc_attn_fn"].dtype == torch.float32
+                    and supports_split_lagged(
+                        source.device, tokens, source.shape[-1], weights.residual["attn_norm.weight"].dtype
+                    )
+                )
+                self.persistent_decode = PreparedPersistentDecodeLayer(
+                    _pd_spec,
+                    _pd_tensors,
+                    runtime=runtime,
+                    p8_attachment=_pd_p8_att,
+                    epilogue_mode=EPILOGUE_POST_ONLY,
+                    has_attn_fn=not _pd_side_attn_fn,
+                    run_ffn_fn=True,
+                )
+                self.persistent_incoming = bool(prev_persistent_fused and self.engram is None)
+                if not defer_persistent_link:
+                    self.persistent_decode.declare_plans(
+                        session,
+                        workspace=workspace,
+                        name=f"{local_name}.persistent_decode",
+                    )
+
         self.split_mhc = (
-            mode in ("decode", "verify", "draft")
+            self.persistent_decode is None
+            and mode in ("decode", "verify", "draft")
             and not self.pipelined_ffn
             and not self.pipelined_attn_hc
             and self.pipelined_attn is None
@@ -3702,7 +3777,60 @@ class PreparedLayer:
         self.prev_ffn_hc = None
         self.fused_mhc_runtime = None
         self.attn_hc_emit_mxfp8 = False
-        if self.row_shard_dma or self.row_shard_roce:
+        if self.persistent_decode is not None:
+            if self.persistent_incoming:
+                from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+                self.attention_hc = None
+                if _pd_side_attn_fn:
+                    self.attn_sinkhorn_hc = SplitLaggedMHC(
+                        (source,),
+                        _mhc_weights(weights, "attn", "attn_norm"),
+                        session=session,
+                        workspace=workspace,
+                        compile_post_y=False,
+                        **options,
+                    )
+                else:
+                    record_numeric_tensor(weights.residual["attn_norm.weight"])
+            else:
+                incoming = (s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,)
+                _can_split_attn_hc = (
+                    isinstance(workspace, ScratchArena)
+                    and workspace.overlap
+                    and weights.residual["hc_attn_fn"].dtype == torch.float32
+                    and supports_split_lagged(
+                        source.device, tokens, source.shape[-1], weights.residual["attn_norm.weight"].dtype
+                    )
+                )
+                if _can_split_attn_hc:
+                    self.attention_hc = SplitLaggedMHC(
+                        incoming,
+                        _mhc_weights(weights, "attn", "attn_norm"),
+                        session=session,
+                        workspace=workspace,
+                        **options,
+                    )
+                    if _pd_side_attn_fn:
+                        self.attn_sinkhorn_hc = self.attention_hc
+                else:
+                    self.attention_hc = PreparedMHC(
+                        incoming,
+                        _mhc_weights(weights, "attn", "attn_norm"),
+                        s.attention_hc,
+                        session=session,
+                        name=name + ".attn_hc",
+                        workspace=workspace,
+                        pre_mix=s.pre_mix,
+                        pre_out=s.attn_mix,
+                        **(
+                            {"in_place_post_pre": True}
+                            if carry and tokens >= POST_PRE_INPLACE_MIN_TOKENS
+                            else ({"in_place_pre": True} if not carry else {})
+                        ),
+                        **options,
+                    )
+        elif self.row_shard_dma or self.row_shard_roce:
             st = self.shard_tokens
             attn_incoming = (
                 (s.mlp_output[:st], s.ffn_hc.residual[:st], s.ffn_hc.post[:st], s.ffn_hc.comb[:st])
@@ -3922,10 +4050,15 @@ class PreparedLayer:
             pin_small_qproj=bool(decode_pol.pin_small_qproj and mode != "prefill"),
             pin_mid_qkv_norm=bool(decode_pol.pin_mid_qkv_norm and mode != "prefill"),
             a16_qkv=bool(decode_pol.a16_qkv),
+            external_tail=bool(self.persistent_decode is not None),
             dcp_context=dcp_context,
             dcp_gather_slot=dcp_gather_slot,
         )
-        if self.split_mhc and hasattr(self.attention, "projections") and "qkv_a" in self.attention.projections:
+        if (
+            (self.split_mhc or (isinstance(SplitLaggedMHC, type) and isinstance(self.attention_hc, SplitLaggedMHC)))
+            and hasattr(self.attention, "projections")
+            and "qkv_a" in self.attention.projections
+        ):
             if self.attention_hc is not None:
                 self.attention_hc.dense_projection = self.attention.projections["qkv_a"]
             if self.attn_fused_mhc is not None:
@@ -3933,7 +4066,21 @@ class PreparedLayer:
         self.hot_map = getattr(weights.experts, "hot_map", None)
         device = s.attention.output.device
         dtype = s.attention.output.dtype
-        if self.row_shard_dma:
+        if self.persistent_decode is not None:
+            self.att_reduce_0 = self.att_reduce_1 = self.mlp_reduce_0 = self.mlp_reduce_1 = None
+            self.cr_att_0 = self.cr_att_1 = self.cr_mlp_0 = self.cr_mlp_1 = None
+            self.attention_reduce = None
+            self.router_projection = None
+            self.router = None
+            self.experts = None
+            self.ffn_hc = None
+            self.shared = None
+            self.concurrent_shared = None
+            self.mlp_reduce = None
+            self.post = None
+            self.dynamic_live_rows = False
+            self.has_valid_tokens = getattr(metadata, "live_counts", None) is not None
+        elif self.row_shard_dma:
             st = self.shard_tokens
             p_st = self.max_shard_tokens if self.is_asym_row_shard else st
             p_h = shard.world_size * p_st if self.is_asym_row_shard else h
@@ -6014,6 +6161,8 @@ class PreparedLayer:
         deferred_src_b=None,
         prelaunched_engram_side=None,
         residual_handoff=None,
+        stream_mean_handoff=None,
+        persistent_out=None,
         has_draft_ctx: bool = False,
         packed_engram_blk0_prefetch=None,
         dcp_recon_kv=None,
@@ -6064,6 +6213,8 @@ class PreparedLayer:
             deferred_src_b=deferred_src_b,
             prelaunched_engram_side=prelaunched_engram_side,
             residual_handoff=residual_handoff,
+            stream_mean_handoff=stream_mean_handoff,
+            persistent_out=persistent_out,
             has_draft_ctx=has_draft_ctx,
             packed_engram_blk0_prefetch=packed_engram_blk0_prefetch,
             dcp_recon_kv=dcp_recon_kv,
@@ -10366,6 +10517,8 @@ class PreparedLayer:
         deferred_src_b=None,
         prelaunched_engram_side=None,
         residual_handoff=None,
+        stream_mean_handoff=None,
+        persistent_out=None,
         has_draft_ctx: bool = False,
         packed_engram_blk0_prefetch=None,
         dcp_recon_kv=None,
@@ -10694,7 +10847,32 @@ class PreparedLayer:
                 normalized = torch.cat((norm_a, norm_b), dim=0)
                 residual = post = comb = attn_mix = None
             elif boundary is None:
-                if getattr(self, "split_mhc", False):
+                if getattr(self, "persistent_decode", None) is not None:
+                    if getattr(self, "persistent_incoming", False):
+                        if len(incoming) == 5:
+                            residual, normalized, qkv_v, qkv_sr, qkv_sm = incoming
+                            prequant_qkv_bases = (qkv_v, qkv_sr, qkv_sm)
+                        else:
+                            residual, normalized = incoming
+                        post = comb = attn_mix = None
+                    elif isinstance(self.attention_hc, SplitLaggedMHC):
+                        residual, normalized, attn_pq_0, attn_pq_1 = self.attention_hc.post_y_norm(
+                            *incoming, pre_mix=pre_mix, **({} if mma_pads is None else {"mma_pads": mma_pads})
+                        )
+                        post = comb = attn_mix = None
+                        if isinstance(attn_pq_0, tuple):
+                            prequant_qkv_bases = attn_pq_0
+                        elif attn_pq_0 is not None and attn_pq_1 is not None:
+                            hidden = normalized.shape[1]
+                            qkv_srows = attn_pq_1.view(1, normalized.shape[0], hidden // 32)
+                            qkv_smma = pack_mxfp8_scale_mma(attn_pq_1, hidden)
+                            prequant_qkv_bases = (attn_pq_0.view(torch.float8_e4m3fn), qkv_srows, qkv_smma)
+                    else:
+                        attn_mix = torch.empty_like(pre_mix)
+                        residual, post, comb, normalized = self.attention_hc(
+                            *incoming, pre_mix=pre_mix, pre_out=attn_mix
+                        )
+                elif getattr(self, "split_mhc", False):
                     attn_fused = getattr(self, "attn_fused_mhc", None)
                     prev_ffn_hc = getattr(self, "prev_ffn_hc", None)
                     if (
@@ -10765,6 +10943,18 @@ class PreparedLayer:
             if residual_handoff is not None:
                 residual_handoff.append(residual)
             attention_normalized = normalized
+            pending_pd_attn_hc = None
+            _pd_pre = getattr(self, "persistent_decode", None)
+            _pd_shc = getattr(self, "attn_sinkhorn_hc", None)
+            _use_pd_attn_hc_side = bool(
+                _pd_pre is not None and _pd_shc is not None and not _pd_pre.has_attn_fn
+            )
+
+            def _launch_pd_attn_hc(trigger):
+                nonlocal pending_pd_attn_hc
+                if pending_pd_attn_hc is None:
+                    pending_pd_attn_hc = _pd_shc.start_sinkhorn(residual, trigger)
+
             if defer_after_attn_reduce:
                 _launch_engram_side(normalized)
             pending_engram = None
@@ -10800,7 +10990,17 @@ class PreparedLayer:
             if _dcp_idx_full is not None:
                 recon_attn_kw["dcp_recon_index"] = _dcp_idx_full
             if hasattr(self.attention, "_run"):
-                after_q_b = _launch_engram_side if (defer_engram_side and side is None) else None
+                _defer_engram = defer_engram_side and side is None
+                if _defer_engram and _use_pd_attn_hc_side:
+                    def after_q_b(dep):
+                        _launch_engram_side(dep)
+                        _launch_pd_attn_hc(dep)
+                elif _defer_engram:
+                    after_q_b = _launch_engram_side
+                elif _use_pd_attn_hc_side:
+                    after_q_b = _launch_pd_attn_hc
+                else:
+                    after_q_b = None
                 attended, records, selection, observations = self.attention._run(
                     normalized,
                     metadata,
@@ -10815,7 +11015,11 @@ class PreparedLayer:
                 )
                 if defer_engram_side and side is None:
                     _launch_engram_side(attended)
+                if _use_pd_attn_hc_side and pending_pd_attn_hc is None:
+                    _launch_pd_attn_hc(attended)
             else:
+                if _use_pd_attn_hc_side:
+                    _launch_pd_attn_hc(normalized)
                 attended, records, selection = self.attention(
                     normalized,
                     metadata,
@@ -10844,6 +11048,63 @@ class PreparedLayer:
                 image_mask = metadata.token_ids >= 129280
         else:
             image_mask = None
+        pd = getattr(self, "persistent_decode", None)
+        if pd is not None:
+            pd_deps = list(att_reduce_deps)
+            pd_attn_kw = {}
+            if pending_pd_attn_hc is not None:
+                _pd_post, _pd_comb, _pd_pre_m = self.attn_sinkhorn_hc.finish_sinkhorn(
+                    pending_pd_attn_hc, attended
+                )
+                pd_attn_kw = dict(
+                    attn_post_in=_pd_post,
+                    attn_comb_in=_pd_comb,
+                    attn_pre_in=_pd_pre_m,
+                )
+            angle_key = (bool(self.attention.use_compressed_rope), 0)
+            layer_angles = (
+                indices.angles[angle_key]
+                if (indices is not None and indices.angles and angle_key in indices.angles)
+                else None
+            )
+            positions = self.attention.token_offsets[: attended.shape[0]]
+            valid = metadata.live_counts[:1] if getattr(self, "has_valid_tokens", False) else None
+            (
+                resid_out,
+                next_mix,
+                next_y_norm,
+                next_y_fp8,
+                next_y_sf_rows,
+                next_y_sf_mma,
+                stream_mean,
+                _,
+            ) = pd(
+                attended,
+                residual,
+                positions=positions,
+                cos_sin=layer_angles,
+                image_mask=image_mask,
+                num_valid_tokens=valid,
+                dependencies=pd_deps,
+                mma_pads=mma_pads,
+                **pd_attn_kw,
+                **(persistent_out or {}),
+            )
+            if stream_mean is not None and stream_mean_handoff is not None:
+                stream_mean_handoff.append(stream_mean)
+            ep = pd.epilogue_mode
+            if ep == EPILOGUE_FUSED_NEXT_PRE_ATTN:
+                if next_y_fp8 is not None:
+                    incoming = (resid_out, next_y_norm, next_y_fp8, next_y_sf_rows, next_y_sf_mma)
+                else:
+                    incoming = (resid_out, next_y_norm)
+            elif ep == EPILOGUE_POST_ONLY:
+                incoming = (resid_out,)
+            else:
+                raise ValueError(f"unsupported PreparedLayer persistent decode epilogue_mode: {ep!r}")
+            observations = {"attention." + key: value for key, value in observations.items()}
+            observations.update({"attention_hc.normalized": attention_normalized, "output": resid_out})
+            return incoming, next_mix, records, selection, observations
         if pipelined_ffn:
             if self.pipelined_attn is None:
                 if not self.pipelined_attn_hc:
@@ -12341,6 +12602,18 @@ class PreparedDecoder:
                 if (prev_defer_mlp_b and layer_row_shard_roce_asym and index > 0)
                 else None
             )
+            prev_pd = None if index == 0 else getattr(self.layers[index - 1], "persistent_decode", None)
+            prev_persistent_fused = bool(
+                prev_pd is not None
+                and layer.engram is None
+                and boundary is None
+                and isinstance(layer.residual, dict)
+                and "attn_norm.weight" in layer.residual
+                and layer.residual["attn_norm.weight"].dtype == prev_pd.norm_dtype
+                and layer.residual["attn_norm.weight"].device == prev_pd.device
+                and tuple(layer.residual["attn_norm.weight"].shape) == (prev_pd.hidden_size,)
+                and layer.residual["attn_norm.weight"].is_contiguous()
+            )
             layer_dcp_slot = 0
             if dcp_context is not None and ratios[index] > 0:
                 layer_max_sp = int(layer_metadata.page_table.shape[1])
@@ -12450,6 +12723,8 @@ class PreparedDecoder:
                 encoder_only=self.encoder_only,
                 next_is_engram=next_is_engram,
                 ffn_overlaps_roce=(index in roce_ffn_engram_targets) if layer_row_shard_roce else None,
+                prev_persistent_fused=prev_persistent_fused,
+                defer_persistent_link=True,
                 dcp_context=dcp_context,
                 dcp_gather_slot=layer_dcp_slot,
             )
@@ -12806,7 +13081,7 @@ class PreparedDecoder:
                                     )
                     self.packed_engram_blk0_prefetches[index - 1] = (index, prepared_layer.engram)
             self.layers.append(prepared_layer)
-            carry = defer
+            carry = defer and getattr(prepared_layer, "persistent_decode", None) is None
             prev_defer_mlp_b = defer_mlp_b
         recon_max_latent_pages = max(
             (
@@ -12879,6 +13154,30 @@ class PreparedDecoder:
             wg_reserve_sms = _collective_reserve_sms(runtime, moe_reserve_sms=prefill_pol.moe_reserve_sms)
             self.weight_gather.register_parallel(workspace, parallel_plans, reserve_sms=wg_reserve_sms)
             self.weight_gather.functional(session=session)
+        # DeepSeek-V4.1's final collapse contracts the 4 residual streams with the last layer's
+        # `pre_mix` (NOT an unweighted sum), then applies `RMSNorm(..., weights.norm, eps)`.
+        # `EPILOGUE_FUSED_NEXT_PRE_ATTN` with `next_norm_w=weights.norm, emit_next_mxfp8=False`
+        # matches `_collapse_and_normalize` bit-for-bit with zero extra kernel launches.
+        _final_epilogue = (
+            EPILOGUE_FUSED_NEXT_PRE_ATTN
+            if (scoring is None and not self.encoder_only and self.packing is None)
+            else None
+        )
+        self.has_persistent_decode = link_persistent_decode_layers(
+            self.layers,
+            active_layers,
+            session=session,
+            workspace=workspace,
+            name=name,
+            aux_layers=self.aux_layers,
+            final_norm_weight=weights.norm if _final_epilogue is not None else None,
+            final_epilogue_mode=_final_epilogue,
+        )
+        if self.fused_feedback and any(
+            a > 0 and getattr(self.layers[a - 1], "persistent_decode", None) is not None
+            for a in self.aux_layers
+        ):
+            self.fused_feedback = False
         _link_fused_mhc_layers(self.layers)
         configure_engram_side(
             self.layers,
@@ -12891,11 +13190,28 @@ class PreparedDecoder:
             stage2_layer=decode_pol.engram2_stage2_layer,
             runtime=runtime,
         )
-        self.mma_pad_layouts = (
+        _mma_layouts = list(
             mma_pad_layouts(layer.attention for layer in self.layers)
-            if decode_pol.mma_pad_once and mode in ("decode", "verify") and self.packing is None
+            if decode_pol.mma_pad_once and mode in ("decode", "verify", "draft") and self.packing is None
             else ()
         )
+        if decode_pol.mma_pad_once and mode in ("decode", "verify", "draft") and self.packing is None:
+            _tok_pad = metadata.positions.numel()
+            if _tok_pad % 128 != 0:
+                from b12x.quantization import mxfp8 as _b12x_mxfp8
+
+                for _layer in self.layers:
+                    _pd_l = getattr(_layer, "persistent_decode", None)
+                    if (
+                        _pd_l is not None
+                        and _pd_l.emit_next_mxfp8
+                        and _pd_l.epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN
+                    ):
+                        _, _, _pd_mma_shape = _b12x_mxfp8.dense_rows_storage_shapes(_tok_pad, _pd_l.hidden_size)
+                        _pd_layout = (tuple(_pd_mma_shape), torch.uint8)
+                        if _pd_layout not in _mma_layouts:
+                            _mma_layouts.append(_pd_layout)
+        self.mma_pad_layouts = tuple(_mma_layouts)
         self._mma_pads = persistent_mma_pads(self.mma_pad_layouts, scratch.embedding.device)
         self.encoder_boundary = None
         if self.encoder_only:
@@ -13453,6 +13769,7 @@ class PreparedDecoder:
             else None
         )
         decoder_start = self.weights.config.decoder_start
+        captured_aux_layers: set[int] = set()
         for index, layer in enumerate(self.layers):
             boundary = None
             if layer.boundary is not None:
@@ -13472,8 +13789,14 @@ class PreparedDecoder:
                     else (None, None, None)
                 )
                 image_mask = torch.ops.flare.snapshot(metadata.token_ids >= 129280) if has_image_mask else None
-            deferred_aux_capture = index in self.aux_layers and len(incoming) != 1
-            if index in self.aux_layers and not deferred_aux_capture:
+            already_captured_aux = index in captured_aux_layers
+            deferred_aux_capture = (
+                index in self.aux_layers
+                and not already_captured_aux
+                and len(incoming) != 1
+                and not getattr(layer, "persistent_incoming", False)
+            )
+            if index in self.aux_layers and not already_captured_aux and not deferred_aux_capture:
                 feedback = incoming[0] if getattr(self, "fused_feedback", False) else _mean_four_streams_bf16(incoming[0])
                 if suffix is not None:
                     feedback = torch.where(suffix.live[:, None], feedback, 0)
@@ -13553,9 +13876,17 @@ class PreparedDecoder:
                 engram_partial_by_consumer.pop(stage2_consumer, None) if stage2_consumer is not None else None
             )
             residual_handoff = [] if deferred_aux_capture else None
+            layer_pd = getattr(layer, "persistent_decode", None)
+            stream_mean_handoff = (
+                []
+                if (layer_pd is not None and layer_pd.write_stream_mean and (index + 1) in self.aux_layers)
+                else None
+            )
             layer_kw = {}
             if residual_handoff is not None:
                 layer_kw["residual_handoff"] = residual_handoff
+            if stream_mean_handoff is not None:
+                layer_kw["stream_mean_handoff"] = stream_mean_handoff
             if ffn_engram_overlaps is not None:
                 layer_kw["ffn_engram_overlaps"] = ffn_engram_overlaps
             if ffn_proj_weight_overlaps is not None:
@@ -13637,6 +13968,16 @@ class PreparedDecoder:
                     feedbacks[column] = feedback
                 else:
                     auxiliary[:, column * 5120 : (column + 1) * 5120].copy_(feedback)
+            if stream_mean_handoff:
+                feedback = stream_mean_handoff[0]
+                if suffix is not None:
+                    feedback = torch.where(suffix.live[:, None], feedback, 0)
+                column = self.aux_layers.index(index + 1)
+                if self.concatenated_feedback:
+                    feedbacks[column] = feedback
+                else:
+                    auxiliary[:, column * 5120 : (column + 1) * 5120].copy_(feedback)
+                captured_aux_layers.add(index + 1)
             defer_publish_layer = getattr(self, "_defer_l15_publish_layer", None)
             if defer_publish_layer is None and defer_l15_publish:
                 defer_publish_layer = getattr(self, "_first_engram_layer", 0)
@@ -13672,7 +14013,16 @@ class PreparedDecoder:
             self.encoder_boundary(incoming, pre_mix, metadata, indices)
             self.table_requests.commit(source_metadata.lengths, raw_history, source_metadata)
             return None, None, None, (staging, tuple(records), raw_history)
-        (residual,) = incoming
+        last_pd = getattr(self.layers[-1], "persistent_decode", None) if self.layers else None
+        if (
+            last_pd is not None
+            and last_pd.epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN
+            and len(incoming) == 2
+        ):
+            residual, precomputed_final_hidden = incoming
+        else:
+            (residual,) = incoming
+            precomputed_final_hidden = None
         if self.concatenated_feedback:
             values = tuple(feedbacks[column] for column in range(len(self.aux_layers)))
             auxiliary = (
@@ -13686,6 +14036,8 @@ class PreparedDecoder:
             normalized = _collapse_and_normalize(residual, pre_mix, self.weights.norm, eps)
             self.scoring(normalized)
             hidden = normalized[samples]
+        elif precomputed_final_hidden is not None:
+            hidden = precomputed_final_hidden if self.compact_head else precomputed_final_hidden[samples]
         else:
             hidden = _collapse_and_normalize(
                 residual, pre_mix, self.weights.norm, eps, samples=None if self.compact_head else samples

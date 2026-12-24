@@ -23,6 +23,7 @@ from hyperflare_recipes.components.collectives import (
 )
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
+from hyperflare_recipes.components.image_specs import GLM54_IMAGE_SPEC, GLM54_VIDEO_SPEC
 from hyperflare_recipes.components.paged_resume import PreparedResume
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.prompt_logprobs import (
@@ -45,6 +46,7 @@ from ignition.components.capacity import (
 from ignition.components.completion import VECTOR_TOKENS_FIELD, CompletionOutputs
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
+from ignition.components.vision_state import PrefillVisionInputs, VisionState
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import capture_forwards, reset_captured_graphs
@@ -66,13 +68,21 @@ from .frontend import chat_template_asset
 from .generation import PreparedGeneration
 from .maintenance import PreparedMaintenance
 from .mla import _projection_activation_mode
-from .model import Glm54Config
+from .model import Glm54Config, Glm54VisionModel
 from .moe import SUPPORTED_WORLD_SIZES
 from .pool import ContinuationPool, page_bytes
 from .recipe import RECIPE, Glm54Parameters
 from .speculative import PreparedPrefill, PreparedSpeculativeDecode, SpeculativePreparation
 from .stack import DecoderScratch, PreparedGlm54Stack
 from .state import DecoderMetadata, continuation_layout
+from .vision import PreparedVision, VisionMetadata, VisionScratch
+from .vision_state import (
+    FEATURES,
+    PATCH_CAPACITIES,
+    VISION_OUTPUT_HIDDEN,
+    PreparedVisionGeneration,
+    VisionInputs,
+)
 from .weights import ModelWeights
 
 _COMPILED_KINDS = (
@@ -82,6 +92,7 @@ _COMPILED_KINDS = (
     "decode",
     "resume",
     "speculative",
+    "vision",
     "init",
     "restore",
     "snapshot",
@@ -267,6 +278,14 @@ class PreparationConfig(BasePreparationConfig):
         if not 64 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 64:
             raise ValueError("prefill chunk size must be 64-aligned in [64,context]")
         request_capacity(self.max_active)
+        if type(self.language_model_only) is not bool:
+            raise TypeError("language_model_only must be a boolean")
+        if self.language_model_only and self.image_concurrency:
+            raise ValueError("--language-model-only cannot accompany positive image concurrency")
+        if self.image_concurrency:
+            from ignition.components.capacity import image_capacity
+
+            image_capacity(self.max_active, self.image_concurrency)
         if self.pages is not None and (type(self.pages) is not int or not 0 < self.pages <= 2_147_483_647):
             raise ValueError("page capacity must be a positive signed 32-bit integer")
         if self.minimum_pages is not None and (
@@ -515,6 +534,7 @@ def prepare_rank(
             draft_expert_quantization=config.draft_expert_quantization if config.mtp else None,
             draft_projection_quantization=config.draft_projection_quantization if config.mtp else None,
             draft_head_quantization=config.draft_head_quantization if draft_active else None,
+            language_model_only=config.language_model_only,
             tiered_packer=tiered.packer,
             peers=peers,
         )
@@ -585,11 +605,13 @@ def prepare_rank(
                 virtual=virtual_pages,
             )
             requests = DeviceRequestState.allocate(device, vocab_size=vocab_size, capacity=slots)
+            has_vision = weights.vision is not None
             inputs = BatchInputs.allocate(
                 config.token_capacity,
                 blocks,
                 device,
                 capacity=slots,
+                prefill_positions=has_vision,
                 steering=False,
             )
             admission = AdmissionBuffers.allocate(device, vocab_size=vocab_size, capacity=slots)
@@ -672,6 +694,7 @@ def prepare_rank(
                 "headers": [s.header_sha256 for s in manifest.shards],
                 "world_size": shard.world_size,
                 "contract": "glm54.graph-inputs.v1",
+                "vision": has_vision,
                 "online_mxfp8": config.online_mxfp8,
                 "compress_expert_scales": config.compress_expert_scales,
                 "expand_expert_scales": config.expand_expert_scales,
@@ -736,6 +759,24 @@ def prepare_rank(
                 **completion.buffers(),
             )
             tiered.register_buffers(buffers)
+
+            vision_state = vision_inputs = vision_prefill = vision_storage = None
+            vision_owners: list[object] = []
+            if has_vision:
+                vision_inputs = VisionInputs.allocate(device)
+                vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
+                vision_state = VisionState(
+                    inputs,
+                    vision_prefill,
+                    requests,
+                    image_token=weights.config.image_token_id,
+                    video_token=weights.config.video_token_id,
+                    features=FEATURES,
+                    hidden=VISION_OUTPUT_HIDDEN,
+                    image_slots=config.image_concurrency,
+                )
+                vision_storage = VisionScratch.allocate(max(PATCH_CAPACITIES), device)
+                buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
 
             forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
             prefill_storage = DecoderScratch.allocate(
@@ -813,6 +854,7 @@ def prepare_rank(
             )
             + (len(config.batch_capacities) if False in graph_modes else 0)
             + (len(config.speculative_shapes) if config.mtp else 0)
+            + (len(PATCH_CAPACITIES) if vision_state is not None else 0)
         )
         swa_blocks = blocks if config.paged_swa else 1
         memory(f"after model state (continuation {pool.backing.nbytes >> 20} MiB, {state_rows} rows)")
@@ -827,6 +869,43 @@ def prepare_rank(
                     kind, rows, tokens, tuple(fields), speculation_enabled=enabled
                 )
                 stage.update(advance=1)
+
+            if vision_state is not None:
+                for capacity in reversed(PATCH_CAPACITIES):
+                    name = f"vision{capacity}"
+                    storage = vision_storage.rows(capacity)
+                    vision_metadata = VisionMetadata.allocate(capacity, 1, device)
+                    with torch.device("meta"):
+                        module = Glm54VisionModel(weights.config.vision_config)
+                    module.eval().requires_grad_(False)
+                    encoder = PreparedVision(
+                        module,
+                        storage,
+                        vision_metadata,
+                        weights.vision,
+                        session=session,
+                        name=name,
+                        projection_workspace=arena,
+                        attention_workspace=arena,
+                    )
+                    encoder.functional(session=session)
+                    forward = PreparedVisionGeneration(
+                        encoder,
+                        vision_inputs,
+                        vision_state,
+                        completion,
+                        frame,
+                        sequence,
+                    )
+                    add(
+                        name,
+                        forward,
+                        "vision",
+                        1,
+                        capacity,
+                        (*vision_inputs.buffers(), "vision_feature_slot"),
+                    )
+                    vision_owners.extend((vision_metadata, encoder, forward))
 
             prefill_feedback = (
                 torch.empty((config.prefill_chunk_size, hidden_size), dtype=torch.bfloat16, device=device)
@@ -889,6 +968,7 @@ def prepare_rank(
                                 feedback=feedback,
                                 max_cache_pages=max_cache_pages,
                                 scoring=scoring if graph_kind == "scored_prefill" else None,
+                                vision=vision_state if mode == "prefill" else None,
                                 sample=sample,
                                 memory_capacity=pool.memory_capacity,
                             )
@@ -899,6 +979,11 @@ def prepare_rank(
                                 mode=mode,
                                 shard=shard,
                                 pool=pool,
+                                validate_prefill=(
+                                    vision_state.validate_prefill
+                                    if vision_state is not None and mode == "prefill"
+                                    else None
+                                ),
                             )
                             forward = PreparedGeneration(
                                 decoders[name],
@@ -917,12 +1002,16 @@ def prepare_rank(
                                 assert speculation is not None
                                 forward = PreparedPrefill(speculation, forward, name)
                             if mode == "prefill":
-                                fields = mode_inputs
+                                fields = (
+                                    (*mode_inputs, "vision_token_indices", "vision_feature_slot")
+                                    if vision_state is not None
+                                    else mode_inputs
+                                )
                             else:
                                 fields = tuple(
                                     field
                                     for field in mode_inputs
-                                    if field not in ("token_ids", "query_lengths")
+                                    if field not in ("token_ids", "query_lengths", "prefill_positions")
                                 )
                             add(
                                 name,
@@ -936,7 +1025,7 @@ def prepare_rank(
 
             if speculation is not None:
                 spec_inputs = tuple(
-                    field for field in forward_inputs if field != "token_ids"
+                    field for field in forward_inputs if field not in ("token_ids", "prefill_positions")
                 )
                 for batch_size, width in sorted(
                     config.speculative_shapes,
@@ -1014,8 +1103,8 @@ def prepare_rank(
 
         scratch.clear()
         metadata.clear()
-        decoder_storage = prefill_storage = None
-        storage = feedback = prefill_feedback = None
+        decoder_storage = prefill_storage = vision_storage = None
+        storage = vision_metadata = feedback = prefill_feedback = None
         if speculation is not None:
             speculation.release_examples()
         torch.cuda.empty_cache()
@@ -1266,7 +1355,8 @@ def prepare_rank(
             "frontend": prepare_frontend(
                 snapshot,
                 eos_token_ids=eos_token_ids,
-                image_spec=None,
+                image_spec=GLM54_IMAGE_SPEC if vision_state is not None else None,
+                video_spec=GLM54_VIDEO_SPEC if vision_state is not None else None,
                 preprocessor=snapshot / "processor_config.json",
             ),
             "sampling_defaults": RECIPE.sampling_defaults.as_dict(),
@@ -1278,6 +1368,7 @@ def prepare_rank(
                 page_tokens=page_tokens,
                 draft_lag=1 if config.mtp else None,
                 regions=cache_regions,
+                image_slots=config.image_concurrency,
                 steering=False,
             ),
         }
@@ -1316,6 +1407,11 @@ def prepare_rank(
             vocabulary_collective,
             coordinator,
             speculation,
+            vision_state,
+            vision_inputs,
+            vision_prefill,
+            vision_storage,
+            vision_owners,
             *tiered.resources(),
         )
         rebuild_components = {
@@ -1324,6 +1420,7 @@ def prepare_rank(
             "head": "head",
             "loop_gates": "loop_gates",
             "mtp": "mtp",
+            "vision": "vision",
         }
         host_embed_close = (
             weights.host_embedding_owner

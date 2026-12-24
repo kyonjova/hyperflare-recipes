@@ -17,7 +17,7 @@ from ignition.components.state import scatter_rows
 
 from .batch import PreparedBatch
 from .stack import PreparedGlm54Stack
-from .state import DecoderMetadata
+from .state import LAST_MROPE_POSITION_REGION, DecoderMetadata
 
 
 @dataclass(frozen=True)
@@ -64,6 +64,9 @@ class PreparedGeneration:
         self.decoder = decoder
         self.batch = batch
         self.pool = pool
+        self._has_last_mrope = any(
+            region.name == LAST_MROPE_POSITION_REGION for region in pool.layout.regions
+        )
         self.sequence = submission_sequence
         self._rows = batch.rows
         self.sample = bool(sample)
@@ -151,6 +154,18 @@ class PreparedGeneration:
                 hidden,
                 state_slots,
                 self.pool.reserved_region("last_hidden"),
+                (state_slots > 0).to(torch.int32),
+                memory_capacity=self.pool.memory_capacity,
+            )
+        if self._has_last_mrope:
+            state_slots = metadata.indexed.state_slots
+            last_mrope = (
+                metadata.indexed.mrope_positions[:, metadata.sample_indices].transpose(0, 1).contiguous()
+            )
+            scatter_rows(
+                last_mrope,
+                state_slots,
+                self.pool.reserved_region(LAST_MROPE_POSITION_REGION),
                 (state_slots > 0).to(torch.int32),
                 memory_capacity=self.pool.memory_capacity,
             )

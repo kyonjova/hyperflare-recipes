@@ -32,6 +32,7 @@ from hyperflare_recipes.recipes.glm54 import contract as glm54_contract
 from hyperflare_recipes.recipes.glm54.model import (
     Glm54Config,
     Glm54TextConfig,
+    Glm54VisionConfig,
     create_model_tree,
     indexer_owner_layer,
     is_full_indexer_layer,
@@ -42,9 +43,19 @@ from hyperflare_recipes.recipes.glm54.recipe import (
     Glm54Parameters,
     _EMBED_BYTES,
     _OFFLOADED_EXPERT_BYTES,
+    _VISION_INPUT_BYTES,
+    _VISION_SLOT_BYTES,
+    _VISION_TOTAL_BYTES,
     _nvfp4_draft_head_bytes,
 )
-from hyperflare_recipes.recipes.glm54.state import continuation_layout
+from hyperflare_recipes.recipes.glm54.state import LAST_MROPE_POSITION_REGION, continuation_layout
+from hyperflare_recipes.recipes.glm54.vision import (
+    VisionMetadata,
+    VisionScratch,
+    compute_mrope_axes,
+    compute_mrope_positions,
+)
+from hyperflare_recipes.recipes.glm54.vision_state import PATCH_CAPACITIES, VisionInputs
 
 ROOT = Path(__file__).resolve().parents[2]
 GIB = 1 << 30
@@ -148,6 +159,9 @@ def test_glm54_cached_checkpoint_bytes_match_declaration():
         and not name.startswith("model.language_model.layers.78.")
         and (name.endswith(".weight") or name.endswith(".weight_scale"))
     )
+    assert _VISION_TOTAL_BYTES == sum(
+        t.nbytes for name, t in tensors.items() if name.startswith("model.visual.")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -161,7 +175,7 @@ def test_planner_rejects_tp4_resident_on_95g_sm120_and_accepts_offload():
 
     resident_fit = planning.fit(model.recipe, model.checkpoint, gpus_4x96, parameters=model.recipe.parameters, reserve_bytes=0)
     assert not resident_fit.fits
-    assert 99.0 * GIB < resident_fit.weights_bytes < 100.5 * GIB
+    assert 100.5 * GIB < resident_fit.weights_bytes < 101.5 * GIB
 
     with pytest.raises(CapacityError) as exc_info:
         planning.plan(model.recipe, model.checkpoint, gpus_4x96, selected=(0, 1, 2, 3), parameters=model.recipe.parameters, reserve_bytes=0)
@@ -176,7 +190,23 @@ def test_planner_rejects_tp4_resident_on_95g_sm120_and_accepts_offload():
     )
     assert offload_plan.fits
     assert offload_plan.world_size == 4
-    assert 8.5 * GIB < offload_plan.weights_bytes < 10.0 * GIB
+    assert 10.0 * GIB < offload_plan.weights_bytes < 11.0 * GIB
+
+    # --language-model-only omits the replicated BF16 vision encoder (1.22 GiB) and vision arenas.
+    lm_offload_params = _resolve_cli(
+        ["export", "glm-5.4-nvfp4", "--enable-offload", "--offload-only", "--language-model-only"]
+    )
+    lm_offload_plan = planning.plan(
+        model.recipe, model.checkpoint, gpus_4x96, selected=(0, 1, 2, 3), parameters=lm_offload_params, reserve_bytes=0
+    )
+    assert lm_offload_plan.fits
+    assert offload_plan.weights_bytes - lm_offload_plan.weights_bytes == _VISION_TOTAL_BYTES
+    assert offload_plan.costs.vision_bytes == _VISION_INPUT_BYTES
+    assert offload_plan.costs.vision_slot_bytes == _VISION_SLOT_BYTES
+    assert (
+        offload_plan.fixed_bytes - lm_offload_plan.fixed_bytes
+        == _VISION_TOTAL_BYTES + _VISION_INPUT_BYTES + 4 * _VISION_SLOT_BYTES
+    )
 
     # Export with --enable-offload --offload-only also fits on 4x 95.59 GiB SM120.
     export_offload = _resolve_cli(["export", "glm-5.4-nvfp4", "--enable-offload", "--offload-only"])
@@ -195,7 +225,7 @@ def test_planner_accepts_tp8_resident_on_95g_sm120_and_tp4_resident_on_180g():
     tp8_plan = planning.plan(model.recipe, model.checkpoint, gpus_8x96, parameters=model.recipe.parameters, reserve_bytes=0)
     assert tp8_plan.fits
     assert tp8_plan.world_size == 8
-    assert 51.0 * GIB < tp8_plan.weights_bytes < 52.5 * GIB
+    assert 52.5 * GIB < tp8_plan.weights_bytes < 53.5 * GIB
     assert tp8_plan.page_tokens == 64
 
     # 4x 180 GiB SM120 and 4x 180 GiB SM103 both accept TP4 resident.
@@ -343,6 +373,24 @@ def test_glm54_adjust_weights_bytes_tracks_every_diet_component(world_size):
         replace(base, tiered_moe_offload=replace(base.tiered_moe_offload, enabled=True, offload_only=True)),
     )
     assert offload < diet_dev // 4
+
+    lm_only = RECIPE.weights_bytes(
+        ckpt,
+        world_size,
+        replace(base, vision=replace(base.vision, language_model_only=True)),
+    )
+    assert diet_dev - lm_only == _VISION_TOTAL_BYTES
+
+    no_mxfp8_lm_only = RECIPE.weights_bytes(
+        ckpt,
+        world_size,
+        replace(
+            base,
+            online_mxfp8=replace(base.online_mxfp8, enabled=False),
+            vision=replace(base.vision, language_model_only=True),
+        ),
+    )
+    assert no_mxfp8 - no_mxfp8_lm_only == _VISION_TOTAL_BYTES
 
 
 def test_glm54_manifest_reproduction_and_to_dict(monkeypatch):
@@ -674,3 +722,221 @@ def test_glm54_chat_template_annotation_patch(tmp_path):
             assert asset["text"].count("{%- mark -%}") == 6
             assert asset["text"].replace("{%- mark -%}", "").encode("utf-8") == raw
             break
+
+
+# ---------------------------------------------------------------------------
+# Multimodal vision config, MRoPE indexing, Helios contract, and frontend
+# ---------------------------------------------------------------------------
+
+
+def test_glm54_vision_config_tree_and_geometry(tmp_path):
+    cfg = Glm54Config()
+    vis = cfg.vision_config
+    assert vis.model_type == "glm_loop_vision"
+    assert vis.depth == 24
+    assert vis.hidden_size == 1024
+    assert vis.intermediate_size == 4096
+    assert vis.num_heads == 16
+    assert vis.head_dim == 64
+    assert vis.out_hidden_size == 6144
+    assert vis.projection_intermediate_size == 10240
+    assert vis.rms_norm_eps == 1e-5
+    assert vis.swiglu_limit is None
+
+    (tmp_path / "config.json").write_text(json.dumps(cfg.to_dict()))
+    tree = create_model_tree(tmp_path)
+    visual = tree.model.visual
+    assert len(visual.blocks) == 24
+    assert visual.post_layernorm.variance_epsilon == 1e-5
+    assert visual.merger.post_projection_norm.eps == 1e-5
+    for block in visual.blocks:
+        assert block.norm1.variance_epsilon == 1e-5
+        assert block.norm2.variance_epsilon == 1e-5
+        assert block.attn.q_norm.variance_epsilon == 1e-5
+        assert block.attn.k_norm.variance_epsilon == 1e-5
+    assert len(list(visual.named_parameters())) == 347
+
+    meta = VisionMetadata.allocate(256, 2, "cpu")
+    scratch = VisionScratch.allocate(1024, "cpu").rows(256)
+    assert meta.position_ids.shape == (256, 2)
+    assert meta.cu_seqlens.shape == (3,)
+    assert scratch.patches.shape == (256, 1176)
+    assert scratch.output.shape == (64, 6144)
+    with pytest.raises(ValueError):
+        scratch.rows(255)
+    with pytest.raises(ValueError):
+        Glm54VisionConfig(model_type="glm5_next_vision")
+    with pytest.raises(ValueError):
+        Glm54Config(vision_config=Glm54VisionConfig(out_hidden_size=4096))
+
+
+def test_glm54_mrope_positions_image_and_video():
+    axes = compute_mrope_axes((8, 12, 12))
+    assert tuple(axes.shape) == (32,)
+    assert int((axes == 0).sum()) == 8
+    assert int((axes == 1).sum()) == 12
+    assert int((axes == 2).sum()) == 12
+    # First 24 pairs interleave (T, H, W) cyclically; remaining 8 advance from (pair % 3) skipping exhausted T.
+    assert axes[:24].tolist() == [0, 1, 2] * 8
+    assert axes[24:].tolist() == [1, 1, 2, 1, 1, 2, 2, 2]
+
+    # Single image (T=1, H=4, W=6 -> 2x3 = 6 merged tokens) surrounded by text.
+    img_id, vid_id = 154854, 154855
+    seq_img = torch.tensor([10, 11, img_id, img_id, img_id, img_id, img_id, img_id, 12], dtype=torch.long)
+    pos_img, delta_img = compute_mrope_positions(
+        seq_img,
+        image_grid_thw=torch.tensor([[1, 4, 6]], dtype=torch.long),
+    )
+    assert tuple(pos_img.shape) == (3, 9)
+    # Text [0, 1], image starts at 2 (h in 2..3, w in 2..4, max span 3 -> next text at 5).
+    assert pos_img[:, 0].tolist() == [0, 0, 0]
+    assert pos_img[:, 1].tolist() == [1, 1, 1]
+    assert pos_img[:, 2:8].tolist() == [
+        [2, 2, 2, 2, 2, 2],
+        [2, 2, 2, 3, 3, 3],
+        [2, 3, 4, 2, 3, 4],
+    ]
+    assert pos_img[:, 8].tolist() == [5, 5, 5]
+    assert delta_img.item() == 6 - 9
+
+    # Timestamped 2-chunk video (T=2, H=4, W=4 -> two 2x2=4-token spans separated by timestamp tokens).
+    seq_vid = torch.tensor(
+        [
+            10,
+            154830, vid_id, vid_id, vid_id, vid_id, 154831, 90,
+            154830, vid_id, vid_id, vid_id, vid_id, 154831, 91,
+            12,
+        ],
+        dtype=torch.long,
+    )
+    pos_vid, delta_vid = compute_mrope_positions(
+        seq_vid,
+        video_grid_thw=torch.tensor([[2, 4, 4]], dtype=torch.long),
+    )
+    # Token 0 -> 0; token 1 (<|begin_of_image|>) -> 1; chunk 0 spans pos 2..3 (max 3), next -> 4.
+    assert pos_vid[:, 2:6].tolist() == [
+        [2, 2, 2, 2],
+        [2, 2, 3, 3],
+        [2, 3, 2, 3],
+    ]
+    # <|end_of_image|> -> 4, timestamp -> 5, <|begin_of_image|> -> 6; chunk 1 spans pos 7..8, next -> 9.
+    assert pos_vid[:, 6:9].tolist() == [[4, 5, 6], [4, 5, 6], [4, 5, 6]]
+    assert pos_vid[:, 9:13].tolist() == [
+        [7, 7, 7, 7],
+        [7, 7, 8, 8],
+        [7, 8, 7, 8],
+    ]
+    # <|end_of_image|> -> 9, timestamp -> 10, trailing text -> 11.
+    assert pos_vid[:, 13:16].tolist() == [[9, 10, 11], [9, 10, 11], [9, 10, 11]]
+    assert delta_vid.item() == 12 - 16
+
+
+def test_glm54_multimodal_contract_and_frontend():
+    from hyperflare_recipes.components.image_specs import GLM54_IMAGE_SPEC, GLM54_VIDEO_SPEC
+    from ignition.components.vision_state import PrefillVisionInputs
+    from ignition.preparation.frontend import prepare_frontend
+
+    cfg = Glm54Config()
+    pt = 64
+    pool = ContinuationPool.allocate(cfg, slots=5, pages=4, device="meta", page_tokens=pt, mtp=True, paged_swa=False)
+    assert any(r.name == LAST_MROPE_POSITION_REGION for r in pool.layout.regions)
+    plain_pool = ContinuationPool.allocate(cfg, slots=5, pages=4, device="meta", page_tokens=pt, mtp=False, paged_swa=False)
+    assert not any(r.name == LAST_MROPE_POSITION_REGION for r in plain_pool.layout.regions)
+
+    vision_inputs = VisionInputs.allocate("meta")
+    prefill_vision = PrefillVisionInputs.allocate(64, "meta")
+    buffers: dict[str, torch.Tensor] = {
+        "state_pool": pool.backing,
+        "request_pending_token": torch.empty((5,), dtype=torch.int64, device="meta"),
+        "page_tables": torch.empty((4, 16), dtype=torch.int32, device="meta"),
+        "draft_page_tables": torch.empty((4, 16), dtype=torch.int32, device="meta"),
+        "prefill_positions": torch.empty((64, 3), dtype=torch.int64, device="meta"),
+        **vision_inputs.buffers(),
+        **prefill_vision.buffers(),
+    }
+    regions = pool.history_regions(buffers, replicated=True)
+    prefill_fields = (
+        "request_state_rows",
+        "row_slot_ids",
+        "row_generations",
+        "live_rows",
+        "query_lengths",
+        "token_ids",
+        "page_tables",
+        "draft_page_tables",
+        "sample_enabled",
+        "prefill_positions",
+        "vision_token_indices",
+        "vision_feature_slot",
+    )
+    vision_fields = (*vision_inputs.buffers(), "vision_feature_slot")
+    signatures = {
+        "prefill64": GraphSignature("prefill", 1, 64, prefill_fields, speculation_enabled=True),
+        "terminal_prefill64": GraphSignature("terminal_prefill", 1, 64, prefill_fields, speculation_enabled=True),
+        "decode1": GraphSignature(
+            "decode",
+            1,
+            1,
+            ("request_state_rows", "row_slot_ids", "row_generations", "live_rows", "page_tables", "sample_enabled"),
+            speculation_enabled=False,
+        ),
+        **{
+            f"vision{cap}": GraphSignature("vision", 1, cap, vision_fields)
+            for cap in PATCH_CAPACITIES
+        },
+    }
+    model_contract = glm54_contract.prepare(
+        signatures,
+        buffers,
+        pool,
+        page_tokens=pt,
+        draft_lag=1,
+        rows=1,
+        regions=regions,
+        image_slots=4,
+    )
+    parsed = json_format.ParseDict(model_contract, proto.ModelContract())
+    assert parsed.frontend.position_dimensions == 3
+    assert parsed.frontend.image_preparation == proto.GLM_IMAGE_PREPARATION
+    assert parsed.frontend.image_layout == proto.GLM_IMAGE_LAYOUT
+    assert parsed.frontend.image_tokens.feature_token == 154854
+    assert parsed.frontend.image_tokens.video_feature_token == 154855
+    assert list(parsed.frontend.rejected_tokens) == [154834, 154835]
+    assert parsed.vision.feature_slots == 4
+    assert parsed.vision.features_per_request == 8192
+    assert parsed.vision.max_images == 4
+    assert parsed.vision.patches_per_feature == 4
+    assert list(parsed.vision.patch_capacities) == list(PATCH_CAPACITIES)
+
+    graphs_by_name = {g.graph: g for g in parsed.graphs}
+    for name in ("prefill64", "terminal_prefill64"):
+        bound_names = {b.buffer for b in graphs_by_name[name].inputs}
+        assert {"prefill_positions", "vision_token_indices", "vision_feature_slot"} <= bound_names
+    decode_names = {b.buffer for b in graphs_by_name["decode1"].inputs}
+    assert not ({"prefill_positions", "vision_token_indices", "vision_feature_slot"} & decode_names)
+
+    # When vision graphs are present, image_slots <= 0 fails closed.
+    with pytest.raises(ValueError, match="image_slots"):
+        glm54_contract.prepare(signatures, buffers, pool, page_tokens=pt, draft_lag=1, regions=regions, image_slots=0)
+
+    # Verify prepare_frontend against the cached RadixArk/GLM-5.4-NVFP4 snapshot when present.
+    model = resolve("glm-5.4-nvfp4")
+    hub = _find_cached_hub(model)
+    if hub is not None:
+        snap = model.snapshot(hub)
+        frontend_cfg = prepare_frontend(
+            snap,
+            eos_token_ids=[154820, 154827, 154829],
+            image_spec=GLM54_IMAGE_SPEC,
+            video_spec=GLM54_VIDEO_SPEC,
+            preprocessor=snap / "processor_config.json",
+        )
+        assert "glm" in frontend_cfg["image"]
+        assert frontend_cfg["video"]["temporal_patch_size"] == 2
+        assert frontend_cfg["video"]["chunk_frames"] == 2
+        assert frontend_cfg["video"]["fps"] == 2.0
+        assert frontend_cfg["video"]["min_frames"] == 2
+        assert frontend_cfg["video"]["max_frames"] == 2048
+        assert frontend_cfg["video"]["min_pixels"] == 16 * 2 * 28 * 28
+        assert frontend_cfg["video"]["max_pixels"] == 240_000 * 2 * 28 * 28
+        assert frontend_cfg["video"]["framing"] == proto.TIMESTAMPED_BRACKETED_VIDEO_FRAMING

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -426,7 +427,7 @@ class Mistral5Weights:
     embedding: torch.Tensor
     readout_logit: torch.Tensor
     norm: torch.Tensor
-    lm_head: torch.Tensor
+    lm_head: torch.Tensor | object
     blocks: tuple[BlockWeights, ...]
     mtp: MTPWeights | None
     allocated_bytes: int
@@ -444,12 +445,14 @@ class Mistral5Weights:
         prepare_b12x_moe: bool = True,
         draft_head_quantization: str | None = None,
         gdp_quantization: str | None = None,
+        lm_head_quantization: str | None = None,
         steering_sidecar: str | Path | None = None,
         tiered_packer: TieredExpertExtentPacker | None = None,
         host_allocator: HostWeightAllocator | None = None,
         mtp_overlay: str | Path | None = None,
         load_mtp_indexer: bool = True,
         core_storage=None,
+        group: torch.distributed.ProcessGroup | None = None,
         progress=None,
     ) -> Mistral5Weights:
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
@@ -458,6 +461,10 @@ class Mistral5Weights:
             )
         if gdp_quantization not in (None, "mxfp8"):
             raise ValueError(f"gdp_quantization must be None or 'mxfp8', got {gdp_quantization!r}")
+        if lm_head_quantization not in (None, "bf12"):
+            raise ValueError(
+                f"lm_head_quantization must be None or 'bf12', got {lm_head_quantization!r}"
+            )
         load_mtp = bool(include_mtp and manifest.config.mtp is not None)
         if draft_head_quantization is not None and not load_mtp:
             raise ValueError("draft_head_quantization requires include_mtp=True and an MTP-enabled config")
@@ -472,10 +479,31 @@ class Mistral5Weights:
             load_mtp_indexer=load_mtp_indexer,
             progress=progress,
         ) as loader:
+            draft_head: object | None = None
             with transient_storage_context(core_storage):
                 embedding = loader.load_embeddings()
                 readout_logit, norm = loader.load_readout()
-                lm_head = loader.load_lm_head()
+                if lm_head_quantization == "bf12":
+                    from hyperflare_recipes.components.bf12_csr import pack_bf12_csr_head
+
+                    raw_lm_head = loader.load_lm_head(temporary=True)
+                    if load_mtp and draft_head_quantization is not None:
+                        mtp_norm = loader.load_tensor("mtp_norm.weight", temporary=True)
+                        draft_head = _quantize_draft_head(
+                            raw_lm_head,
+                            draft_head_quantization,
+                            norm_weight=mtp_norm,
+                        )
+                        del mtp_norm
+                    lm_head: torch.Tensor | object = pack_bf12_csr_head(
+                        raw_lm_head, group=group if shard.world_size > 1 else None
+                    )
+                    del raw_lm_head
+                else:
+                    lm_head = loader.load_lm_head()
+            if lm_head_quantization == "bf12" and torch.device(device).type == "cuda":
+                gc.collect()
+                torch.cuda.empty_cache()
             # Group 4 MoE blocks per transient scope to bound repacking scratch without per-block MemPool churn.
             block_groups: list[list[FusedBlockSpec]] = []
             current_group: list[FusedBlockSpec] = []
@@ -519,10 +547,14 @@ class Mistral5Weights:
                     if draft_head_quantization is not None:
                         mtp = replace(
                             mtp,
-                            draft_head=_quantize_draft_head(
-                                lm_head,
-                                draft_head_quantization,
-                                norm_weight=mtp.norm,
+                            draft_head=(
+                                draft_head
+                                if draft_head is not None
+                                else _quantize_draft_head(
+                                    lm_head,
+                                    draft_head_quantization,
+                                    norm_weight=mtp.norm,
+                                )
                             ),
                         )
             else:

@@ -26,7 +26,7 @@ from .contract import LOOP_SWA_WINDOW
 from .mla import HIDDEN_SIZE
 from .mtp import DraftMetadata, MTPScratch, PreparedGlm54MTP
 from .stack import PreparedGlm54Stack
-from .state import MROPE_DELTA_REGION, DecoderMetadata
+from .state import LAST_MROPE_POSITION_REGION, MROPE_DELTA_REGION, DecoderMetadata
 
 
 def _append_draft_slot(
@@ -209,7 +209,8 @@ class PreparedPrefill:
         before = o.requests.consumed_tokens[slot]
         previous = torch.empty((1, HIDDEN_SIZE), dtype=torch.bfloat16, device=device)
         gather_rows(o.pool.reserved_region("last_hidden"), state_row, previous)
-        prev_delta = gather_mrope_delta(o.pool.reserved_region(MROPE_DELTA_REGION), state_row)
+        prev_pos = torch.empty((1, 3), dtype=torch.int64, device=device)
+        gather_rows(o.pool.reserved_region(LAST_MROPE_POSITION_REGION), state_row, prev_pos)
 
         target = g.forward()
         target_metadata, feedback = target.metadata, target.feedback
@@ -227,7 +228,7 @@ class PreparedPrefill:
 
         target_mrope = target_metadata.indexed.mrope_positions
         shifted_mrope = target_mrope[:, (indices - 1).clamp_min(0)]
-        prev_mrope = (start_pos[0] + prev_delta[0]).reshape(1, 1).expand(3, self.tokens)
+        prev_mrope = prev_pos[0].reshape(3, 1).expand(3, self.tokens)
         draft_mrope = torch.where(((rows == 0) & (before[0] > 0))[None, :], prev_mrope, shifted_mrope)
 
         metadata = DraftMetadata.pack(
@@ -616,6 +617,19 @@ class PreparedSpeculativeDecode:
             selected_hidden,
             live,
             o.pool.reserved_region("last_hidden"),
+            (counts > 0).to(torch.int32),
+            memory_capacity=o.pool.memory_capacity,
+        )
+        # Packed speculative metadata places each row's active candidates at starts[row] + col.
+        row_starts = metadata.indexed.query_start_loc[:-1].to(torch.int64)
+        endpoint_idx = (row_starts + (counts - 1).clamp_min(0).to(torch.int64)).clamp(
+            0, metadata.indexed.mrope_positions.shape[1] - 1
+        )
+        selected_mrope = metadata.indexed.mrope_positions[:, endpoint_idx].transpose(0, 1).contiguous()
+        scatter_rows(
+            selected_mrope,
+            live,
+            o.pool.reserved_region(LAST_MROPE_POSITION_REGION),
             (counts > 0).to(torch.int32),
             memory_capacity=o.pool.memory_capacity,
         )

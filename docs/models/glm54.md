@@ -1,14 +1,16 @@
 # GLM-5.4 (`glm54`)
 
-GLM-5.4 (`GlmLoopForConditionalGeneration`) prepares the language-model stack
-across TP4 and TP8 with a 1,048,576-token logical context, replicated 64-record
-per-rank KV pages (`page_tokens=64`), 4,096-token default prefill chunks, and
-rectangular multi-token prediction (MTP) speculation (5 drafts default, max 7,
-128-row token capacity). Sampling defaults follow the `zai-org/GLM-5.4` /
-`RadixArk/GLM-5.4-NVFP4` model card: `temperature=1.0`, `top_p=0.95`,
-`top_k=-1`. Multimodal vision and video preparation are not implemented in this
-recipe; multimodal special tokens are rejected at admission until Helios 3D
-`ImageLayoutKind::Glm` position emission lands.
+GLM-5.4 (`GlmLoopForConditionalGeneration`) prepares the multimodal language
+and vision stack across TP4 and TP8 with a 1,048,576-token logical context,
+replicated 64-record per-rank KV pages (`page_tokens=64`), 4,096-token default
+prefill chunks, rectangular multi-token prediction (MTP) speculation (5 drafts
+default, max 7, 128-row token capacity), and a separable 24-layer
+`glm_loop_vision` encoder supporting images and timestamped video chunks
+(`--language-model-only` omits vision preparation and rejects visual markers).
+Sampling defaults follow the `zai-org/GLM-5.4` / `RadixArk/GLM-5.4-NVFP4` model
+card: `temperature=1.0`, `top_p=0.95`, `top_k=-1`. Serving multimodal prompts
+requires Helios 3D `ImageLayoutKind::Glm` position emission and GLM video
+preprocessing (`NVIDIA/hyperflare-inference#1406`).
 
 ## Architecture summary
 
@@ -34,6 +36,24 @@ recipe; multimodal special tokens are rejected at admission until Helios 3D
   cycle 1, layers `26..53` read and write a separate 128-token sliding-window
   latent bank (`loop_swa_window=128`) rather than the full-context bank used in
   cycle 0.
+- **Vision encoder, 3D MRoPE, and video framing (`glm_loop_vision`):** A
+  replicated 24-layer ViT (`hidden_size=1024`, `intermediate_size=4096`,
+  `num_heads=16`, `patch_size=14`, `temporal_patch_size=2`,
+  `spatial_merge_size=2`, `rms_norm_eps=1e-5` across all block, Q/K, final, and
+  merger norms, unclamped SwiGLU) downsamples `2×2` patch groups through a
+  `6144 × 4096` projection and SwiGLU merger (`projection_intermediate_size=10240`)
+  into the 6,144-wide language hidden space. Vision graphs cover patch
+  capacities `(64, 256, 1024, 4096, 16384, 32768)` with up to 8,192 visual
+  features per request (`96.00 MiB` per `--image-concurrency` slot, default 4;
+  `147.50 MiB` fixed upload buffers). Prefill graphs bind `prefill_positions`
+  (`int64[tokens, 3]`), inject published features for `<|image|>` (`154854`)
+  and `<|video|>` (`154855`) placeholders, and commit both `mrope_delta` and
+  (with MTP) `last_mrope_position` (`int64[3]`) into continuation storage so
+  multi-chunk mid-image boundaries and subsequent decode steps preserve exact
+  3D rotary alignment. Video frontend metadata configures `Glm5NextVideoProcessor`
+  defaults (`fps=2.0`, `2..2048` frames, 2-frame chunks, `16..240,000` tokens,
+  timestamped `<|begin_of_image|>`/`<|end_of_image|>` framing); audio markers
+  (`154834`, `154835`) remain rejected at admission.
 - **KV and continuation storage:** Each replicated 64-record rank page occupies
   `3.29 MiB` (`3,452,160` bytes: 78 latent planes × `64 × 656` B + 21 index
   planes × `64 × 132` B) without MTP and `3.34 MiB` (`3,502,592` bytes) with
@@ -41,19 +61,20 @@ recipe; multimodal special tokens are rejected at admission until Helios 3D
   `SWA=128` rings (`128 × 656` B = `82.00 KiB` per loop layer, `2.24 MiB` total)
   is stored directly inside `state_pool` (`CONTINUATION_STATE`) as a strided
   view spanning Helios's dynamic `STATE_ROWS` virtual extent, giving `5.64 MiB`
-  (`5,916,928` bytes) per MTP continuation row (`5.55 MiB` / `5,816,064` bytes
-  without MTP) and native init/snapshot/restore transfers without a fixed SWA
-  slot cap. Enabling `--paged-swa` moves the 28 cycle-1 SWA banks into
-  `KV_PAGES`, adding `1.12 MiB` (`1,175,552` bytes) per KV page (`4.46 MiB` with
-  MTP, `4.41 MiB` without) and reducing each continuation row by `1.12 MiB` to
-  one partial 64-record page per loop layer (`4.52 MiB` with MTP, `4.43 MiB`
+  (`5,917,184` bytes, including `last_mrope_position`) per MTP continuation row
+  (`5.55 MiB` / `5,816,064` bytes without MTP) and native init/snapshot/restore
+  transfers without a fixed SWA slot cap. Enabling `--paged-swa` moves the 28
+  cycle-1 SWA banks into `KV_PAGES`, adding `1.12 MiB` (`1,175,552` bytes) per
+  KV page (`4.46 MiB` with MTP, `4.41 MiB` without) and reducing each
+  continuation row by `1.12 MiB` to one partial 64-record page per loop layer
+  (`4.52 MiB` / `4,741,632` bytes with MTP, `4.43 MiB` / `4,640,512` bytes
   without).
 
 ## Checkpoint precision and load-time weight diet
 
 | Alias | Repository | Revision | Stored / Draft | Checkpoint precision |
 | --- | --- | --- | ---: | --- |
-| `glm-5.4-nvfp4` | `RadixArk/GLM-5.4-NVFP4` | `846b0582a7c70ddbfc435c6f4a974833139c2c97` | `434.10 GiB` / `18.54 GiB` | Experts-only NVFP4 W4A4 (`group_size=16`) on target MoE layers `3..77` (`379.69 GiB` raw: `337.50 GiB` weights + `42.19 GiB` E4M3 scales); all non-expert target projections, embeddings, `lm_head`, and MTP layer `78` (`18.00 GiB` routed experts + `551.69 MiB` dense/attention weights) are stored in BF16. Checkpoint `model.visual.*` tensors (`1.22 GiB`) are skipped by text-only loading. |
+| `glm-5.4-nvfp4` | `RadixArk/GLM-5.4-NVFP4` | `846b0582a7c70ddbfc435c6f4a974833139c2c97` | `434.10 GiB` / `18.54 GiB` | Experts-only NVFP4 W4A4 (`group_size=16`) on target MoE layers `3..77` (`379.69 GiB` raw: `337.50 GiB` weights + `42.19 GiB` E4M3 scales); all non-expert target projections, embeddings, `lm_head`, `model.visual.*` (`1.22 GiB`, 347 tensors), and MTP layer `78` (`18.00 GiB` routed experts + `551.69 MiB` dense/attention weights) are stored in BF16. |
 
 By default on SM120/SM121, load-time conversion applies four memory reductions
 before graph capture:
@@ -66,13 +87,16 @@ before graph capture:
    one shared per-rank scale-expansion scratch buffer (`144 MiB` at TP4,
    `72 MiB` at TP8). SM103 and shared-slab offload paths keep expanded scales
    automatically.
-2. **Online MXFP8 for BF16 linear projections (`--online-mxfp8`, default on):**
+2. **Online MXFP8 for BF16 text linear projections (`--online-mxfp8`, default on):**
    Quantizes eligible BF16 target attention (`qkv_a_proj`, `q_b_proj`,
    `o_proj`), dense MLPs (`0..2`), shared experts, and padded `lm_head` to
    MXFP8 (`33/32` B/element with swizzled UE8M0 scales) to stay within TP4/TP8
    resident and offload memory budgets; pass `--no-online-mxfp8` to retain
    checkpoint BF16 weights. Absorbed `kv_b_proj`, indexers, routers, norms,
-   loop damping gates, and `embed_tokens` remain in checkpoint precision.
+   loop damping gates, `embed_tokens`, and the 24-layer `model.visual.*` tower
+   (`1.22 GiB` replicated; online MXFP8 amplifies error across 24 unclamped-SwiGLU
+   blocks to `25.8%` relative L2 / `0.966` cosine for only `604 MiB` savings)
+   remain in checkpoint precision.
 3. **MTP layer-78 load-time quantization (defaults:
    `--draft-expert-quantization nvfp4_w4a16`,
    `--draft-projection-quantization nvfp4`,
@@ -101,16 +125,18 @@ weights on 64 real-embedding token activations (`RTX PRO 6000 Blackwell Max-Q`,
 | `lm_head` (154,880 rows, MXFP8) | `0.99929` | `3.77%` | `89.1%` top-1, `92.2%` top-5 on layer-0 activations |
 | `draft_head` (154,880 rows, NVFP4) | `0.99667` | `8.15%` | `87.5%` top-1, `86.9%` top-5 (draft proposal only) |
 | MTP layer `78` (`eh_proj` NVFP4 / 256-expert MoE NVFP4 W4A16+CSF) | `0.99828` / `0.98722` | `5.86%` / `15.96%` | Draft proposal only; target verifies all tokens |
+| Vision tower (`model.visual.*`, 24 blocks + merger, BF16 vs FP32) | `0.99617`–`0.99929` | `4.25%`–`8.92%` | Across 64–1,024 patches (single and 2-image varlen); beats canonical PyTorch BF16 eager/SDPA (`6.54%`–`11.61%` vs FP32) with `0.0` padding diff |
 
-### Planned per-rank resident weight budgets (text-only)
+### Planned per-rank resident weight budgets
 
 | Configuration | TP4 per rank | TP8 per rank | Target GPU fit |
 | --- | ---: | ---: | --- |
-| Default diet (device `embed_tokens`) | `99.75 GiB` | `51.69 GiB` | TP4 requires `--enable-offload` on `95.59 GiB` SM120 GPUs and runs resident on `>= 128 GiB` GPUs; TP8 runs resident on 8× `95.59 GiB` SM120 GPUs. |
-| Default diet (`--host-embedding`) | `97.98 GiB` | `49.92 GiB` | Saves `1.77 GiB`/rank of VRAM on both TP4 and TP8. |
-| Default diet (`--no-mtp`) | `98.32 GiB` | `50.94 GiB` | Omits MTP layer `78` and the NVFP4 proposal head. |
-| Default diet + `--enable-offload --offload-only` | `9.26 GiB` | `6.45 GiB` | Non-expert + MTP resident weights after offloading `379.69 GiB` (`407,686,348,800` B) of target routed experts; fits 4× `95.59 GiB` SM120 GPUs. |
-| Raw precision (`--no-online-mxfp8 --no-compress-expert-scales --draft-expert-quantization bf16 --draft-projection-quantization bf16 --draft-head-quantization bf16`) | `111.89 GiB` | `58.39 GiB` | Retains checkpoint BF16 projections, BF16 MTP layer `78`, and uncompressed E4M3 scales. |
+| Default multimodal diet (BF16 vision, device `embed_tokens`) | `100.97 GiB` | `52.92 GiB` | TP4 requires `--enable-offload` on `95.59 GiB` SM120 GPUs and runs resident on `>= 128 GiB` GPUs; TP8 runs resident on 8× `95.59 GiB` SM120 GPUs. |
+| Default diet + `--language-model-only` | `99.75 GiB` | `51.69 GiB` | Drops `1.22 GiB`/rank vision weights plus `147.50 MiB` upload buffers and `96.00 MiB`/slot vision arenas. |
+| Default multimodal diet (`--host-embedding`) | `99.20 GiB` | `51.14 GiB` | Saves `1.77 GiB`/rank of VRAM on both TP4 and TP8. |
+| Default multimodal diet (`--no-mtp`) | `99.54 GiB` | `52.17 GiB` | Omits MTP layer `78` and the NVFP4 proposal head. |
+| Default multimodal diet + `--enable-offload --offload-only` | `10.48 GiB` | `7.67 GiB` | Non-expert + vision + MTP resident weights after offloading `379.69 GiB` (`407,686,348,800` B) of target routed experts (`9.26 GiB` TP4 / `6.45 GiB` TP8 with `--language-model-only`); fits 4× `95.59 GiB` SM120 GPUs. |
+| Raw precision (`--no-online-mxfp8 --no-compress-expert-scales --draft-expert-quantization bf16 --draft-projection-quantization bf16 --draft-head-quantization bf16`) | `113.11 GiB` | `59.61 GiB` | Retains checkpoint BF16 projections, BF16 vision, BF16 MTP layer `78`, and uncompressed E4M3 scales. |
 
 ## Recipe-specific flags (`Glm54Parameters`)
 
@@ -134,18 +160,28 @@ weights on 64 real-embedding token activations (`RTX PRO 6000 Blackwell Max-Q`,
   routed-expert offloading on SM120/SM121 (`auto` resolves to demand-only
   `none` unless `--offload-predictor-weights` or `--offload-predictor direct`
   is specified).
+- `--image-concurrency N` / `--language-model-only`: configure active visual
+  request feature slots (default `min(4, max_concurrency)`, `96.00 MiB`/slot)
+  or omit the separable `1.22 GiB` vision encoder and vision graphs.
 - `--no-stream-overlap`, `--native-dense-activations`, `--prompt-logprobs`.
 
 ## Qualification status
 
 - **Verified on 4× NVIDIA RTX PRO 6000 Blackwell Max-Q (`SM120`, `95.59 GiB`/GPU):**
-  CPU recipe, planning, contract, cached-checkpoint byte, and chat-template
-  patch tests; SM120 CUDA loop-op and dual-bank sparse-MLA component suites;
-  SM120 CUDA synthetic looped-stack, dynamic `STATE_ROWS` ring-SWA, and 4-GPU
-  TP4 collective parity suites; and single-rank real-checkpoint BF16-vs-MXFP8,
-  NVFP4, and lossless CSF parity on `RadixArk/GLM-5.4-NVFP4`.
+  CPU recipe, planning, multimodal contract, frontend spec, cached-checkpoint
+  byte, and chat-template patch tests; SM120 CUDA loop-op and dual-bank
+  sparse-MLA component suites; SM120 CUDA real-checkpoint `model.visual.*`
+  BF16 parity (64–1,024 patches, single and multi-image varlen, compiled
+  `CUDAGraph` replay, zero allocator delta, bit-exact padding invariance),
+  `PreparedVisionGeneration` publication and fault rejection, and end-to-end
+  multimodal prefill/MTP mid-image chunk-boundary `last_mrope_position` +
+  `mrope_delta` + decode parity; SM120 CUDA synthetic looped-stack, dynamic
+  `STATE_ROWS` ring-SWA, and 4-GPU TP4 collective parity suites; and
+  single-rank real-checkpoint BF16-vs-MXFP8, NVFP4, and lossless CSF parity on
+  `RadixArk/GLM-5.4-NVFP4`.
 - **Unqualified / unsupported:** Full 78-layer exported-core `flare run`
-  serving (TP4 `--enable-offload --offload-only` on 4× SM120, resident TP8 on
-  8× SM120, resident TP4 on `>= 128 GiB` GPUs, SM121, and SM103), `--paged-swa`,
-  `--host-embedding`, `--prompt-logprobs` live serving, decode context
-  parallelism (DCP), and multimodal vision/video preparation.
+  serving (text, image, and MP4/NVDEC video; TP4 `--enable-offload --offload-only`
+  on 4× SM120, resident TP8 on 8× SM120, resident TP4 on `>= 128 GiB` GPUs,
+  SM121, and SM103), vision capacities `4096`–`32768` live serving,
+  `--paged-swa`, `--host-embedding`, `--prompt-logprobs` live serving, and
+  decode context parallelism (DCP).

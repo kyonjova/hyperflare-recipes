@@ -207,6 +207,7 @@ class ModelWeights:
     expert_scale_scratch: tuple[torch.Tensor, torch.Tensor] | None
     allocated_bytes: int
     mtp: MTPWeights | None = None
+    vision: object | None = None
     host_embedding: bool = False
     host_embedding_owner: object | None = None
 
@@ -243,6 +244,7 @@ class ModelWeights:
         draft_expert_quantization: str | None = "nvfp4_w4a16",
         draft_projection_quantization: str | None = "nvfp4",
         draft_head_quantization: str | None = "nvfp4",
+        language_model_only: bool = False,
         tiered_packer=None,
         peers=None,
     ) -> ModelWeights:
@@ -335,6 +337,19 @@ class ModelWeights:
                 )
             draft = loader.load_mtp(scales, draft_head=draft_head) if mtp else None
 
+        vision = None
+        if not language_model_only:
+            from .vision import VisionWeights
+
+            with DirectWeightLoader(
+                manifest,
+                device,
+                prefixes=("model.visual.",),
+                progress=progress if shard.rank == 0 else None,
+                progress_label="Load vision weights",
+            ) as vision_loader:
+                vision = VisionWeights.load(tree.model.visual, vision_loader)
+
         torch.cuda.synchronize(device)
         return cls(
             tree=tree,
@@ -348,6 +363,7 @@ class ModelWeights:
             expert_scale_scratch=scales,
             allocated_bytes=allocated_tensor_bytes(device) - before,
             mtp=draft,
+            vision=vision,
             host_embedding=bool(host_embedding),
             host_embedding_owner=host_embedding_owner,
         )

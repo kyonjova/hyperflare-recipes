@@ -284,6 +284,20 @@ def _mxfp8_gdp_weight_savings(
     return gdp_layers * ((qkv_bf16 - qkv_mx) + (wo_bf16 - wo_mx))
 
 
+def _bf12_lm_head_weight_savings(
+    world_size: int,
+    *,
+    hidden_size: int = _NANO_HIDDEN_SIZE,
+) -> int:
+    """Conservative per-rank device bytes saved by lossless BF12 + CSR lm_head packing."""
+    local_rows = _VOCAB_SIZE // world_size
+    bf16_bytes = local_rows * hidden_size * 2
+    # 12-bit dense payload (1.5 B/weight) plus int32 row_ptr and 4 MiB per-rank CSR headroom
+    # (cross-rank all_reduce(MAX) pads every rank to the maximum rank nnz).
+    bf12_bytes = (local_rows * hidden_size * 3) // 2 + (local_rows + 1) * 4 + (4 << 20)
+    return max(0, bf16_bytes - bf12_bytes)
+
+
 @dataclass(frozen=True)
 class GDPQuantizationParameters(ParameterGroup):
     """Optional MXFP8 quantization for Mistral 5 Gated DeltaProduct linear projections."""
@@ -568,6 +582,30 @@ class _Mistral5MixedPrefillParameters(MixedPrefillParameters):
 
 
 @dataclass(frozen=True)
+class LMHeadQuantizationParameters(ParameterGroup):
+    """Optional bit-exact BF12 + CSR packing for Mistral 5 vocabulary projection."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    lm_head_quantization: str | None = param(
+        None,
+        flag="--lm-head-quantization",
+        choices=("bf12",),
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="checkpoint precision",
+        help="losslessly pack lm_head into bit-exact BF12 + CSR storage on SM120/SM121;"
+        " saves ~380 MiB / world_size and accelerates bandwidth-bound vocabulary projection",
+        status_label=lambda v: f"lm_head {v}" if v else None,
+    )
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        if self.lm_head_quantization == "bf12":
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--lm-head-quantization bf12 requires SM120 or SM121 GPUs")
+
+
+@dataclass(frozen=True)
 class Mistral5Parameters(RecipeParameters):
     """Preparation parameters for Mistral 5."""
 
@@ -584,6 +622,7 @@ class Mistral5Parameters(RecipeParameters):
         ),
     )
     gdp_quantization: GDPQuantizationParameters = GDPQuantizationParameters()
+    lm_head_quantization: LMHeadQuantizationParameters = LMHeadQuantizationParameters()
     steering_sidecar: str | None = param(
         None,
         flag="--steering-sidecar",
@@ -725,6 +764,8 @@ class Mistral5Parameters(RecipeParameters):
                 qkv_gate_rows=qkv_gate_rows,
                 out_cols=out_cols,
             )
+        if self.lm_head_quantization.lm_head_quantization == "bf12" and context.world_size is not None:
+            weights_bytes -= _bf12_lm_head_weight_savings(context.world_size, hidden_size=hidden_size)
         if self.uses_low_vram_host_mapped_weights(context):
             embed_bytes = _FLASH_EMBEDDING_BYTES if is_flash else _NANO_EMBEDDING_BYTES
             world = max(1, context.world_size or 1)
@@ -885,6 +926,8 @@ RECIPE = Recipe(
 )
 
 __all__ = [
+    "GDPQuantizationParameters",
+    "LMHeadQuantizationParameters",
     "LocalSparkParameters",
     "Mistral5Parameters",
     "RECIPE",

@@ -369,12 +369,17 @@
     atomic-reduction paths: component bounds on matched operands and measured
     repeatability. See NVIDIA/hyperflare-inference/docs/performance-work.md.
 
-[ ] Qualify schema-v2 `post_o_proj` steering for Qwen3.8 Flash Next and
-    Qwen4-35B-A3B at TP1, TP2 and TP4. Export rank-3 sidecars with vector
-    strengths and unnormalized read bases, then compare native `flare run`
-    prefill and decode against reference projections at request scales 0,
-    0.5 and 1. Verify `--reuse-weights` with unchanged and replaced sidecars.
-    Close when replay matches the reference and no stale weights are reused.
+[ ] Complete schema-v2 `post_o_proj` steering qualification for Qwen3.8 Flash
+    Next (TP1, TP2, TP4) and remaining Qwen4-35B-A3B targets (multimodal export,
+    TP2, TP4, SM121, SM103, rank-3 sidecars with vector strengths and
+    unnormalized read bases in exported-core serving, and `--reuse-weights` with
+    unchanged and replaced sidecars). Isolated SM120 RTX 5090 TP1
+    `qwen4-35b-a3b` `--language-model-only` export and native `flare run` with
+    a 15-layer rank-2 oblique schema-v2 sidecar (exact token parity at `0.0` vs
+    omitted, mixed batches, `0.0 -> 1.0 -> 0.0` prefix-cache isolation) plus
+    SM120 CUDA parity for rank-1..3 and unnormalized read bases are verified.
+    Close when remaining targets match references and no stale weights are
+    reused.
 
 [ ] Qualify Ergo attention and shared-expert steering on TP4, TP8 and TP16
     for both checkpoints. Compare GPU replay and native serving with and
@@ -656,7 +661,7 @@
     discrete SM120 GPUs (including `M=33..64` reachability and `split_k in
     (1, 2, 4)`), verify SM103 rejection, wire the contract into
     `PreparedHyperconnection.prepare_combine_norm` in
-    `hyperflare_recipes/recipes/qwen38/hyperconnection.py` once the sibling
+    `hyperflare_recipes/recipes/qwen38/hyperconnection.py` (preserving `steer_rank`/`steer_oblique` inline Schema-v2 steering) once the sibling
     prefill hyperconnection contract wiring merges, and run Layer-2
     `qualify/gpu_replay.py --check-compiled` on `qwen38` plus Layer-3
     exported-core `ignition export` and live `flare run` qualification under
@@ -876,21 +881,21 @@
     exported-core parity and matched throughput measurements pass across those
     topologies.
 
-[ ] Add GLM-5.4 (`glm54`) multimodal vision and video preparation (24-layer
-    `glm_loop_vision` encoder, 64–32,768 patch capacities, 3D MRoPE
-    `prefill_positions` + per-request continuation delta) once Helios
-    `ImageLayoutKind::Glm` 3D position emission (`NVIDIA/hyperflare-inference#1386`)
-    lands, add decode context parallelism (DCP) over sharded KV/index/SWA planes
-    when needed for multi-rank long-context capacity, add `glm54` to the pinned
-    offline template fixture generator (`prepare_templates.py` in
-    `NVIDIA/hyperflare-inference`) and re-enable its CI parametrization in
-    `.github/workflows/python-cpu.yml`, and qualify full 78-layer exported-core
-    GLM-5.4 text serving across target configurations (SM120 TP4
-    `--enable-offload --offload-only`, resident TP8 on 8× SM120, resident TP4 on
-    >= 128 GiB GPUs, SM121, SM103, `--paged-swa`, `--host-embedding`, and
-    `--prompt-logprobs` live serving). Close once multimodal export/serving,
-    DCP, template fixture coverage, and each target configuration pass hardware
-    qualification.
+[ ] Qualify full 78-layer exported-core GLM-5.4 (`glm54`) text, image, and
+    MP4/NVDEC video serving through `ignition export` and live `flare run`
+    across target configurations (SM120 TP4 `--enable-offload --offload-only`,
+    resident TP8 on 8× SM120, resident TP4 on >= 128 GiB GPUs, SM121, SM103,
+    vision capacities 4096–32768, `--language-model-only`, `--paged-swa`,
+    `--host-embedding`, and `--prompt-logprobs`) once Helios 3D
+    `ImageLayoutKind::Glm` / video support (`NVIDIA/hyperflare-inference#1406`)
+    and persistent NVDEC preallocation (`NVIDIA/hyperflare-inference#1393`)
+    land, add decode context parallelism (DCP) over sharded KV/index/SWA planes
+    when needed for multi-rank long-context capacity, and add `glm54` to the
+    pinned offline template fixture generator (`prepare_templates.py` in
+    `NVIDIA/hyperflare-inference`) so its CI parametrization in
+    `.github/workflows/python-cpu.yml` can be re-enabled. Close once multimodal
+    and text exported-core serving, DCP, and offline template fixture coverage
+    pass qualification.
 
 [ ] Qualify `eviction_policy="evict_first"` streaming loads of `cycle_input`
     and `cycle_output` in `hyperflare_recipes/components/loop_gate.py`
@@ -1041,3 +1046,27 @@
     A/B/B/A timings on discrete SM120 and SM103 hardware. Close once
     exported-core serving and cross-architecture CUDA runs pass without
     regression.
+
+[ ] Qualify `eviction_policy="evict_first"` streaming transfers in
+    `hyperflare_recipes/recipes/glm54/stack.py` (`_stage_swa_prior_kernel`,
+    `_commit_swa_ring_kernel`, and `_commit_spec_swa_ring_kernel`) through
+    Layer-3 `ignition export` and live `flare run CORE` serving on a GLM-5.4
+    checkpoint, and run `tests/recipes/test_glm54_stack_cuda.py` plus
+    interleaved cold-DRAM A/B/B/A latency on discrete SM120 and SM103
+    hardware (SM121 Layer-2 ring-SWA continuity, 4096-token prefill/decode,
+    graph-capture/scratch-poisoning/speculative, and dynamic-state-rows tests
+    passed; `test_looped_stack_parity_and_inactive_rows` hits an identical
+    pre-existing SM121 argmax tie `149507 == 7567` on unmodified `origin/main`
+    for both `ring_swa` and `paged_swa`). Close once exported-core serving and
+    SM120/SM103 CUDA runs pass.
+
+[ ] Qualify DeepSeek-V4.1 decode, verify, and draft exact SM reservation
+    (`exact_reserve_sms=mode in ("decode", "verify", "draft")` in
+    `hyperflare_recipes/recipes/deepseek41/decoder.py`) with full Layer-3
+    `ignition export` and live `flare run CORE` multi-GPU TP serving across
+    RoCE SM121 and PCIe DMA SM120/SM103 topologies; CPU reservation contracts,
+    `packed_engram_blk0_prefetches` prefill-only / fail-closed checks, and
+    single-GPU GB10 CUDA Graph parity and combined `ConcurrentSharedExpert`
+    timings are verified. Close when exported-core multi-GPU decode, verify,
+    and draft serving pass deadlock, numerical parity, and A/B throughput
+    checks on target topologies.
