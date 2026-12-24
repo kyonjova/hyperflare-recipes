@@ -557,6 +557,7 @@ def test_pre_o_proj_sm120_cubin(width, rank, tensor_strength, inplace):
         "AddendPtr": "constexpr",
         "BasisPtr": "*fp32", "ReadBasisPtr": "*fp32", "GainPtr": "*fp32", "ScalePtr": "*fp32",
         "StrengthPtr": "*fp32", "GateDirPtr": "*fp32", "GateParamsPtr": "*fp32",
+        "GateTauPtr": "*fp32", "GateTempPtr": "*fp32",
         "strength": "fp32", "in_row_stride": "i32", "read_row_stride": "i32",
         "out_row_stride": "i32", "addend_row_stride": "i32",
         "basis_row_stride": "i32", "read_basis_row_stride": "i32",
@@ -564,7 +565,7 @@ def test_pre_o_proj_sm120_cubin(width, rank, tensor_strength, inplace):
     }
     constants = dict(AddendPtr=None, HIDDEN=4096, READ_WIDTH=width, RANK=rank, HAS_STRENGTH=True,
                      STRENGTH_IS_TENSOR=tensor_strength, HAS_GAIN=False, HAS_ADDEND=False,
-                     HAS_GATE=False, CLAMP_NEGATIVE=False, BLOCK_D=1024)
+                     HAS_GATE=False, HAS_DIR_GATE=False, CLAMP_NEGATIVE=False, BLOCK_D=1024)
     if inplace:
         constants["InPtr"] = None
     source = ASTSource(fn=kernel, signature=signature, constexprs=constants)
