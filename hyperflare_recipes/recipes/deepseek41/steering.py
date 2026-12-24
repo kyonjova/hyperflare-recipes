@@ -29,7 +29,11 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 _KEY_RE = re.compile(r"^layers\.([0-9]+)\.(alpha|attn_row_gain|direction)$")
 _V2_KEY_RE = re.compile(r"^layers\.([0-9]+)\.([a-z_]+)$")
-_V2_ATTN_FIELDS = ("basis", "strength", "read_basis", "attn_row_gain", "gate_dir", "gate_params", "clamp_negative")
+_V2_ATTN_FIELDS = (
+    "basis", "strength", "read_basis", "attn_row_gain",
+    "gate_dir", "gate_params", "gate_tau", "gate_temp",
+    "clamp_negative", "mlp_strength",
+)
 _V2_SHARED_FIELDS = ("basis", "strength", "read_basis")
 
 
@@ -66,6 +70,7 @@ def _branch_structural_signature(branch: LayerSteeringV2 | None) -> tuple | None
         branch.read_basis is not None,
         branch.attention_gain_delta is not None,
         branch.gate_dir is not None,
+        branch.gate_tau is not None,
         bool(branch.clamp_negative),
         strength_numel,
     )
@@ -98,6 +103,8 @@ def _persist_branch_with_tensor_strength(branch: LayerSteeringV2 | None, device:
         read_basis=branch.read_basis,
         gate_dir=branch.gate_dir,
         gate_params=branch.gate_params,
+        gate_tau=branch.gate_tau,
+        gate_temp=branch.gate_temp,
         clamp_negative=branch.clamp_negative,
         attention_gain_delta=branch.attention_gain_delta,
     ).persist(device)
@@ -129,7 +136,7 @@ class SteeringSidecar:
             raw_meta.get("schema_version") == "2"
             or raw_meta.get("format") == "flare-runtime-steering-v2"
             or any(
-                k.endswith((".basis", ".strength", ".read_basis", ".gate_dir", ".gate_params", ".clamp_negative"))
+                k.endswith((".basis", ".strength", ".read_basis", ".gate_dir", ".gate_params", ".gate_tau", ".gate_temp", ".clamp_negative", ".mlp_strength"))
                 for k in tensors_peek
             )
         )
@@ -217,7 +224,7 @@ class SteeringSidecar:
                 effective |= active
             shared_prefix = prefix + "shared_"
             shared_branch = None
-            for forbidden in ("gate_dir", "gate_params", "clamp_negative", "attn_row_gain"):
+            for forbidden in ("gate_dir", "gate_params", "gate_tau", "gate_temp", "clamp_negative", "attn_row_gain"):
                 if shared_prefix + forbidden in tensors:
                     raise ValueError(
                         f"{shared_prefix}{forbidden} is invalid: shared-expert steering runs before "
@@ -234,6 +241,36 @@ class SteeringSidecar:
                     allow_gain=False,
                 )
                 effective |= active
+            elif prefix + "mlp_strength" in tensors and attn_branch is not None:
+                mlp_strength = tensors[prefix + "mlp_strength"]
+                rank = int(attn_branch.basis.shape[0])
+                if (
+                    mlp_strength.dtype != torch.float32
+                    or mlp_strength.shape not in ((), (rank,))
+                    or not bool(torch.isfinite(mlp_strength).all())
+                    or bool((mlp_strength < 0.0).any())
+                    or bool((mlp_strength > 2.0).any())
+                ):
+                    raise ValueError(f"{prefix}mlp_strength must be finite FP32 scalar or [{rank}] in [0, 2]")
+                mlp_vec = (
+                    mlp_strength.float().reshape(1).expand(rank).clone()
+                    if mlp_strength.ndim == 0
+                    else mlp_strength.float().clone()
+                )
+                # Shared-expert steering executes on TP partials before mlp_reduce and must remain
+                # strictly linear: mask out directions with active per-direction gating (tau > -50)
+                # so gated directions run only on post-reduce attention while ungated directions
+                # (e.g. tau == -100) apply linearly across both attention and shared expert.
+                if attn_branch.gate_tau is not None:
+                    gated_mask = attn_branch.gate_tau > -50.0
+                    mlp_vec = torch.where(gated_mask, torch.zeros_like(mlp_vec), mlp_vec)
+                if bool((mlp_vec > 0.0).any()):
+                    shared_branch = LayerSteeringV2(
+                        basis=attn_branch.basis,
+                        strength=mlp_vec.contiguous(),
+                        read_basis=attn_branch.read_basis,
+                    )
+                    effective = True
             return SmartLayerSteering(attention=attn_branch, shared=shared_branch)
 
         layers, digest = load_sidecar_layers(
@@ -286,6 +323,8 @@ def steer_attention(
             read_basis=branch.read_basis,
             gate_dir=branch.gate_dir,
             gate_params=branch.gate_params,
+            gate_tau=branch.gate_tau,
+            gate_temp=branch.gate_temp,
             clamp_negative=branch.clamp_negative,
             inplace=inplace,
         )
