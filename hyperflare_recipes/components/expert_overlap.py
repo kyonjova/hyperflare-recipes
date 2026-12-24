@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import gc
 import hashlib
 import json
 from contextlib import nullcontext
@@ -2270,6 +2271,9 @@ def select_shared_expert_schedule(
         compiled.clear()
         forwards.clear()
         expected_outputs.clear()
+        if owns_compiled and is_cuda:
+            gc.collect()
+            torch.cuda.empty_cache()
 
     record = dict(chosen)
     session_cache[cache_key] = record
@@ -2523,6 +2527,9 @@ class SharedExpertScheduleTuning:
                         entry.apply_schedule(str(chosen["implementation"]))
                     report.append({"geometry": key.to_geometry(), "targets": len(entries), **chosen})
         finally:
+            used_cuda = any(device.type == "cuda" for device in by_device_forwards) or any(
+                device.type == "cuda" for device in captured_by_device
+            )
             for device, (dev_graphs, dev_compiled) in captured_by_device.items():
                 if dev_graphs:
                     reset_captured_graphs(
@@ -2530,6 +2537,19 @@ class SharedExpertScheduleTuning:
                     )
                 for forward in dev_compiled.values():
                     forward.retire_after_capture()
+            captured_by_device.clear()
+            by_device_forwards.clear()
+            by_device_signatures.clear()
+            prepared_groups.clear()
+            dev_graphs = None
+            dev_compiled = None
+            group_graphs = None
+            group_compiled = None
+            forward = None
+            trial = None
+            gc.collect()
+            if used_cuda:
+                torch.cuda.empty_cache()
         return report
 
 
