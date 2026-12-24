@@ -665,6 +665,38 @@ def test_tables_prepare_from_core_validates_sharding_and_roundtrips_metadata(mon
             engram_staging_host=True,
         )
 
+    # Single-TP rebuild from a unified 12-bucket source core (lcm_shards=None) preserves 12-bucket sharding.
+    manifest_lcm12 = _make_engram_manifest(world_size=4, lcm_shards=12)
+    importer_lcm12 = SimpleNamespace(engram_manifest=lambda: manifest_lcm12)
+    tables_r1 = Tables.prepare_from_core(
+        importer_lcm12,
+        cfg,
+        tokens=8,
+        device=torch.device("cpu"),
+        sequence=torch.zeros(1, dtype=torch.int64),
+        frame=torch.zeros(1, dtype=torch.int32),
+        host_allocator=host_allocator,
+        shard=TensorParallelShard(1, 4),
+        lcm_shards=None,
+        engram_staging_host=True,
+    )
+    assert tables_r1.lcm_shards == 12
+    assert (tables_r1.columns[::256] // 256).tolist() == [3, 15, 4, 16, 5, 17]
+    assert len(tables_r1.export_metadata()["tables"][0]["shards"]) == 12
+    with pytest.raises(ValueError, match="do not match target sharding"):
+        Tables.prepare_from_core(
+            importer_lcm12,
+            cfg,
+            tokens=8,
+            device=torch.device("cpu"),
+            sequence=torch.zeros(1, dtype=torch.int64),
+            frame=torch.zeros(1, dtype=torch.int32),
+            host_allocator=host_allocator,
+            shard=TensorParallelShard(1, 4),
+            lcm_shards=4,
+            engram_staging_host=True,
+        )
+
 
 def _make_zero_exception_csf_storage(rows: int, columns: int, num_experts: int, device: torch.device) -> torch.Tensor:
     layout = BlockStorageLayout(rows, columns, num_experts, "mxfp4", True)

@@ -2861,6 +2861,10 @@ def _prepare_rank_impl(
     lcm_shards = config.lcm_shards
     if lcm_shards is None:
         lcm_shards = core_snapshot.current_lcm_shards()
+    if lcm_shards is None and importer is not None:
+        from .engram import infer_source_lcm_shards
+
+        lcm_shards = infer_source_lcm_shards(importer.engram_manifest(), shard.world_size)
     if lcm_shards is not None:
         from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 
@@ -3813,7 +3817,7 @@ def _prepare_rank_impl(
                             context_factory=ctx_factory,
                             sample=sample)
                         if getattr(decoder, "is_asym_row_shard", False):
-                            forward.compilation_variant = f"rank{shard.rank}"
+                            forward.compilation_variant = f"{forward.compilation_variant}.rank{shard.rank}"
                         fields = (*forward_inputs, "vision_token_indices", "vision_feature_slot") if mode == "prefill" and vision_state is not None else forward_inputs
                         if graph_kind == "prefill" and lookahead_inputs is not None:
                             fields = (*fields, "lookahead_token_ids", "lookahead_query_lengths")

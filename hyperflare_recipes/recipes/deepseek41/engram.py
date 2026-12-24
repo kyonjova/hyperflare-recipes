@@ -286,6 +286,32 @@ class LookaheadInputs:
         }
 
 
+def infer_source_lcm_shards(
+    engram_manifest: dict | None,
+    world_size: int,
+    explicit_lcm_shards: int | None = None,
+) -> int | None:
+    """Resolve effective ``lcm_shards`` for a core-backed rebuild from the source Engram manifest."""
+    if explicit_lcm_shards is not None:
+        return explicit_lcm_shards
+    if not engram_manifest:
+        return None
+    tables = engram_manifest.get("tables") or ()
+    if not tables:
+        return None
+    shard_counts = {len(entry.get("shards") or ()) for entry in tables}
+    if len(shard_counts) != 1:
+        raise ValueError(
+            f"source core Engram tables disagree on shard counts: {sorted(shard_counts)}"
+        )
+    count = next(iter(shard_counts))
+    if count <= 1 or count == world_size:
+        return None
+    if world_size > 0 and count % world_size == 0 and 24 % count == 0:
+        return count
+    return None
+
+
 @dataclass(frozen=True)
 class Tables:
     geometry: object
@@ -481,6 +507,9 @@ class Tables:
             raise ValueError(
                 f"source core Engram layers {sorted(tables_by_layer)} disagree with {geometry.layer_ids}"
             )
+        lcm_shards = infer_source_lcm_shards(engram_manifest, shard.world_size, lcm_shards)
+        buckets = EmbeddingHeadPartition.resolve_lcm_shards(24, shard.world_size, lcm_shards)
+        buckets_per_rank = buckets // shard.world_size
         compact_heads = _supports_compact_heads() and shard.world_size > 1 and 24 % shard.world_size == 0
         staged_heads = 24 // shard.world_size if compact_heads else 24
         advisory_prefetch = _supports_advisory_prefetch()
@@ -493,6 +522,33 @@ class Tables:
                 table_desc = tables_by_layer[layer]
                 if int(table_desc["rows"]) != rows:
                     raise ValueError(f"Engram layer {layer} rows {table_desc['rows']} != {rows}")
+                expected_offsets = [0] * 24
+                expected_shards = []
+                first = 0
+                for bucket, bucket_part in enumerate(
+                    EmbeddingHeadPartition.lcm_buckets(geometry.offsets[index], rows, buckets)
+                ):
+                    for head in bucket_part.heads:
+                        expected_offsets[head] = first + bucket_part.row_mapping[head][2]
+                    if buckets > 1:
+                        expected_shards.append((bucket // buckets_per_rank, first, bucket_part.rows))
+                    first += bucket_part.rows
+                actual_offsets = [int(v) for v in table_desc.get("hash", {}).get("offsets", ())]
+                if actual_offsets != expected_offsets:
+                    raise ValueError(
+                        f"Engram layer {layer} hash offsets in source core do not match target "
+                        f"sharding (world_size={shard.world_size}, lcm_shards={lcm_shards}, buckets={buckets})"
+                    )
+                actual_shards = [
+                    (int(sh["rank"]), int(sh["first_row"]), int(sh["rows"]))
+                    for sh in (table_desc.get("shards") or ())
+                ]
+                if actual_shards != expected_shards:
+                    raise ValueError(
+                        f"Engram layer {layer} shard layout in source core ({len(actual_shards)} shards) "
+                        f"does not match target sharding (world_size={shard.world_size}, "
+                        f"lcm_shards={lcm_shards}, expected {len(expected_shards)} shards)"
+                    )
                 pair = (
                     SimpleNamespace(nbytes=rows * 256),
                     SimpleNamespace(nbytes=rows * 8),
