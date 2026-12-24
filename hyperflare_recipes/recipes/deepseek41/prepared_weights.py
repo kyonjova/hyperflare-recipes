@@ -177,13 +177,21 @@ def _record_repacked_w4a8_provenance(tensor: torch.Tensor, *, weight_pack: str) 
     statistics_domain = (
         existing.get("statistics_domain", "tensor") if existing is not None else "tensor"
     )
+    normalized_pack = normalize_w4a8_weight_pack(weight_pack)
+    packing_format = (
+        "w4a8_qmma_canonical_presplit"
+        if normalized_pack == W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
+        else "w4a8_qmma"
+    )
     params = dict(existing.get("packing_parameters") or {}) if existing is not None else {}
-    params["weight_pack"] = normalize_w4a8_weight_pack(weight_pack)
+    params.pop("weight_pack", None)
+    params["format"] = packing_format
+    params.setdefault("group_size", 32)
     if sources:
         provenance.record_sources(
             tensor,
             sources,
-            packing="w4a8_qmma",
+            packing=packing_format,
             statistics_domain=statistics_domain,
             packing_parameters=params,
         )
@@ -191,7 +199,7 @@ def _record_repacked_w4a8_provenance(tensor: torch.Tensor, *, weight_pack: str) 
         provenance.record(
             tensor,
             tensor_name="w4a8_repacked",
-            packing="w4a8_qmma",
+            packing=packing_format,
             statistics_domain=statistics_domain,
             packing_parameters=params,
         )
@@ -274,9 +282,17 @@ def _infer_w4a8_weight_pack(spec) -> str | None:
     if spec is None:
         return None
     packing = getattr(spec, "packing", None)
-    params = None if packing is None else getattr(packing, "parameters", None)
-    if params is not None and "weight_pack" in params:
-        return normalize_w4a8_weight_pack(params["weight_pack"])
+    if packing is not None:
+        fmt = str(getattr(packing, "format", "") or "")
+        if "canonical_presplit" in fmt:
+            return W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
+        params = getattr(packing, "parameters", None)
+        if isinstance(params, dict):
+            if "weight_pack" in params:
+                return normalize_w4a8_weight_pack(params["weight_pack"])
+            pfmt = str(params.get("format", "") or "")
+            if "canonical_presplit" in pfmt:
+                return W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
     for src in getattr(spec, "sources", ()):
         enc = str(getattr(src, "piece_encoding", "") or "")
         if "canonical_presplit" in enc:

@@ -493,7 +493,11 @@ def test_load_prepared_model_weights_replicated_attention_engram_host_provenance
     assert all(c["synchronize"] is False for c in repack_calls)
     assert len({c["scratch_id"] for c in repack_calls}) == 1
     w1_prov = provenance.lookup(loaded.layers[0].experts.experts._impl.w1_fp4)
-    assert w1_prov is not None and w1_prov["packing_parameters"]["weight_pack"] == "canonical_presplit"
+    assert (
+        w1_prov is not None
+        and w1_prov["packing"] == "w4a8_qmma_canonical_presplit"
+        and w1_prov["packing_parameters"]["format"] == "w4a8_qmma_canonical_presplit"
+    )
     # zero_rep_attention=True retains sink_full and bare MXFP8Rows wo_b_full (when rep_wob=True) without q_b_full/output_full.
     assert loaded.replicated_attention is not None
     assert set(loaded.replicated_attention[0].keys()) == {"sink_full", "wo_b_full"}
