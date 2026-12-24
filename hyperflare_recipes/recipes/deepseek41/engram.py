@@ -286,6 +286,39 @@ class LookaheadInputs:
         }
 
 
+def infer_source_lcm_shards(
+    engram_manifest: dict | None,
+    world_size: int,
+    explicit_lcm_shards: int | None = None,
+) -> int | None:
+    """Resolve effective ``lcm_shards`` for a core-backed rebuild from the source Engram manifest.
+
+    Single-deployment rebuilds from unified multi-TP cores (for example TP4 or TP3 rebuilt
+    from a 12-bucket TP3+TP4 core) omit ``--_lcm-shards``, leaving ``explicit_lcm_shards`` as
+    ``None``. When the source Engram manifest stores a valid canonical bucket multiple of
+    ``world_size`` dividing the 24 Engram heads, preserve that bucket count so GPU row
+    mappings, local head columns, and weight annotations match the reused shard spans.
+    """
+    if explicit_lcm_shards is not None:
+        return explicit_lcm_shards
+    if not engram_manifest:
+        return None
+    tables = engram_manifest.get("tables") or ()
+    if not tables:
+        return None
+    shard_counts = {len(entry.get("shards") or ()) for entry in tables}
+    if len(shard_counts) != 1:
+        raise ValueError(
+            f"source core Engram tables disagree on shard counts: {sorted(shard_counts)}"
+        )
+    count = next(iter(shard_counts))
+    if count <= 1 or count == world_size:
+        return None
+    if world_size > 0 and count % world_size == 0 and 24 % count == 0:
+        return count
+    return None
+
+
 @dataclass(frozen=True)
 class Tables:
     geometry: object
@@ -523,6 +556,7 @@ class Tables:
             raise ValueError(
                 f"source core Engram layers {sorted(tables_by_layer)} disagree with {geometry.layer_ids}"
             )
+        lcm_shards = infer_source_lcm_shards(engram_manifest, shard.world_size, lcm_shards)
         buckets = EmbeddingHeadPartition.resolve_lcm_shards(24, shard.world_size, lcm_shards)
         buckets_per_rank = buckets // shard.world_size
         sources = {}
