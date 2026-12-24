@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared directional and schema-v2 subspace steering constants for DeepSeek V4.1 decoder layers."""
+"""Prepared directional and Schema-v2 Smart/subspace steering constants for DeepSeek V4.1 decoder layers."""
 
 from __future__ import annotations
 
@@ -11,8 +11,10 @@ import json
 import math
 from pathlib import Path
 import re
+from types import MappingProxyType
 from typing import NamedTuple
 
+from safetensors.torch import load as load_safetensors
 import torch
 
 from hyperflare_recipes.components.steering import (
@@ -20,18 +22,40 @@ from hyperflare_recipes.components.steering import (
     LayerSteeringV2,
     SteeringSidecarV2,
     load_sidecar_layers,
+    load_sidecar_metadata,
     project_subspace_steering,
+    validate_steering_branch,
 )
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 _KEY_RE = re.compile(r"^layers\.([0-9]+)\.(alpha|attn_row_gain|direction)$")
-_V2_KEY_RE = re.compile(r"^layers\.([0-9]+)\.(basis|read_basis|strength)$")
+_V2_KEY_RE = re.compile(r"^layers\.([0-9]+)\.([a-z_]+)$")
+_V2_FLAT_KEY_RE = re.compile(r"^layers\.([0-9]+)\.(basis|read_basis|strength)$")
+_V2_ATTN_FIELDS = ("basis", "strength", "read_basis", "attn_row_gain", "gate_dir", "gate_params", "clamp_negative")
+_V2_SHARED_FIELDS = ("basis", "strength", "read_basis")
+_SMART_V2_KEY_SUFFIXES = (
+    ".shared_basis",
+    ".shared_read_basis",
+    ".shared_strength",
+    ".shared_gate_dir",
+    ".shared_gate_params",
+    ".shared_gate_tau",
+    ".shared_gate_temp",
+    ".shared_clamp_negative",
+    ".gate_dir",
+    ".gate_params",
+    ".gate_tau",
+    ".gate_temp",
+    ".clamp_negative",
+    ".mlp_strength",
+    ".attn_row_gain",
+)
 
 
-def _uses_schema_v2(path: str | Path) -> bool:
-    """Detect schema-v2 subspace sidecars from bounded safetensors header metadata or tensor keys."""
+def _read_bounded_safetensors_header(path: str | Path) -> tuple[dict, dict]:
+    """Read and validate the bounded JSON header and __metadata__ of a safetensors sidecar."""
     resolved = Path(path).expanduser().resolve()
     if not resolved.is_file():
         raise ValueError(f"steering sidecar is not a file: {resolved}")
@@ -54,18 +78,39 @@ def _uses_schema_v2(path: str | Path) -> bool:
     raw_metadata = header.get("__metadata__")
     if raw_metadata is not None and not isinstance(raw_metadata, dict):
         raise ValueError(f"steering sidecar __metadata__ must be a JSON object: {resolved}")
-    metadata = raw_metadata or {}
+    return header, (raw_metadata or {})
+
+
+def _uses_schema_v2(path: str | Path) -> bool:
+    """Detect schema-v2 subspace or Smart Steering sidecars from bounded header metadata or keys."""
+    header, metadata = _read_bounded_safetensors_header(path)
     if metadata.get("schema_version") == "2" or metadata.get("format") == "flare-runtime-steering-v2":
         return True
-    return any(key != "__metadata__" and _V2_KEY_RE.match(key) is not None for key in header)
+    return any(
+        key != "__metadata__"
+        and (
+            _V2_FLAT_KEY_RE.match(key) is not None
+            or key.endswith(_SMART_V2_KEY_SUFFIXES)
+        )
+        for key in header
+    )
+
+
+def _uses_smart_steering_v2(path: str | Path) -> bool:
+    """Return True when a schema-v2 sidecar uses SmartLayerSteering branches/gating/clamping."""
+    header, metadata = _read_bounded_safetensors_header(path)
+    if "read_site" in metadata or "target_writers" in metadata:
+        return True
+    return any(
+        key != "__metadata__" and key.endswith(_SMART_V2_KEY_SUFFIXES)
+        for key in header
+    )
 
 
 def _normalize_v2_scalar_strengths(
     sidecar: SteeringSidecarV2, device: torch.device
 ) -> SteeringSidecarV2:
     """Persist scalar strengths as FP32[1] tensors to share compiled layer templates and rebuild views."""
-    from types import MappingProxyType
-
     normalized: dict[int, LayerSteeringV2] = {}
     changed = False
     for idx, branch in sidecar.layers.items():
@@ -97,11 +142,76 @@ class LayerSteering:
     attention_gain_delta: torch.Tensor
 
 
+@weight_container(("attention", "shared"))
+@dataclass(frozen=True)
+class SmartLayerSteering:
+    """Schema-v2 multi-rank / oblique / context-gated steering for one DeepSeek V4.1 layer.
+
+    ``attention`` runs after ``attention_reduce`` (full reduced activation on every rank)
+    and supports rank 1..3, oblique ``read_basis``, optional ``attn_row_gain``, one-sided
+    projection clamping, and sigmoid context gating.
+    ``shared`` runs on per-rank TP partials before ``mlp_reduce`` and is restricted to
+    strictly linear subspace projection so TP summation remains exact.
+    """
+
+    attention: LayerSteeringV2 | None
+    shared: LayerSteeringV2 | None
+
+
+def _branch_structural_signature(branch: LayerSteeringV2 | None) -> tuple | None:
+    if branch is None:
+        return None
+    strength_numel = branch.strength.numel() if isinstance(branch.strength, torch.Tensor) else 0
+    return (
+        int(branch.basis.shape[0]),
+        branch.read_basis is not None,
+        branch.attention_gain_delta is not None,
+        branch.gate_dir is not None,
+        bool(branch.clamp_negative),
+        strength_numel,
+    )
+
+
+def steering_structural_signature(steering: LayerSteering | LayerSteeringV2 | SmartLayerSteering | None):
+    """Hashable structural key for staged compilation template sharing across layers."""
+    if steering is None:
+        return None
+    if isinstance(steering, SmartLayerSteering):
+        return (
+            "v2",
+            _branch_structural_signature(steering.attention),
+            _branch_structural_signature(steering.shared),
+        )
+    if isinstance(steering, LayerSteeringV2):
+        return ("v2_linear", _branch_structural_signature(steering))
+    return "v1"
+
+
+def _persist_branch_with_tensor_strength(branch: LayerSteeringV2 | None, device: torch.device) -> LayerSteeringV2 | None:
+    if branch is None:
+        return None
+    strength_val = (
+        branch.strength
+        if isinstance(branch.strength, torch.Tensor)
+        else torch.full((1,), float(branch.strength), dtype=torch.float32)
+    )
+    return LayerSteeringV2(
+        basis=branch.basis,
+        strength=strength_val,
+        read_basis=branch.read_basis,
+        gate_dir=branch.gate_dir,
+        gate_params=branch.gate_params,
+        clamp_negative=branch.clamp_negative,
+        attention_gain_delta=branch.attention_gain_delta,
+    ).persist(device)
+
+
 @weight_container(("layers",))
 @dataclass(frozen=True)
 class SteeringSidecar:
-    layers: Mapping[int, LayerSteering]
+    layers: Mapping[int, LayerSteering | SmartLayerSteering]
     sha256: bytes
+    schema_version: str = "1"
 
     @classmethod
     def load(
@@ -112,9 +222,12 @@ class SteeringSidecar:
         hidden_size: int,
         layer_count: int | None = None,
     ) -> SteeringSidecar | SteeringSidecarV2:
-        if _uses_schema_v2(path):
+        resolved = Path(path).expanduser().resolve()
+        if _uses_schema_v2(resolved):
+            if _uses_smart_steering_v2(resolved):
+                return cls._load_v2(resolved, device, hidden_size=hidden_size, layer_count=layer_count)
             sidecar = SteeringSidecarV2.load(
-                path,
+                resolved,
                 device,
                 hidden_size=hidden_size,
                 layer_count=layer_count,
@@ -161,24 +274,120 @@ class SteeringSidecar:
             )
 
         layers, digest = load_sidecar_layers(
-            path,
+            resolved,
             _KEY_RE,
             ("alpha", "attn_row_gain", "direction"),
             _validate_layer,
             label="DeepSeek V4.1",
             layer_count=layer_count,
         )
-        return cls(layers, digest)
+        return cls(layers, digest, schema_version="1")
+
+    @classmethod
+    def _load_v2(
+        cls,
+        path: Path,
+        device: torch.device,
+        *,
+        hidden_size: int,
+        layer_count: int | None = None,
+    ) -> SteeringSidecar:
+        metadata: dict[str, str] = {}
+        effective = False
+
+        def check_metadata(header: dict[str, str]) -> None:
+            if header.get("read_site") == "pre_o_proj":
+                raise ValueError("DeepSeek V4.1 pre_o_proj steering is not implemented")
+
+        def parse(layer: int, tensors: dict[str, torch.Tensor]) -> SmartLayerSteering:
+            nonlocal effective
+            prefix = f"layers.{layer}."
+            attn_branch = None
+            if any(prefix + f in tensors for f in _V2_ATTN_FIELDS):
+                attn_branch, active = validate_steering_branch(
+                    tensors,
+                    prefix,
+                    hidden_size=hidden_size,
+                    read_width=hidden_size,
+                    metadata=metadata,
+                    allow_gating=True,
+                    allow_gain=True,
+                )
+                effective |= active
+            shared_prefix = prefix + "shared_"
+            shared_branch = None
+            for forbidden in ("gate_dir", "gate_params", "clamp_negative", "attn_row_gain"):
+                if shared_prefix + forbidden in tensors:
+                    raise ValueError(
+                        f"{shared_prefix}{forbidden} is invalid: shared-expert steering runs before "
+                        "TP all-reduce and must be strictly linear"
+                    )
+            if any(shared_prefix + f in tensors for f in _V2_SHARED_FIELDS):
+                shared_branch, active = validate_steering_branch(
+                    tensors,
+                    shared_prefix,
+                    hidden_size=hidden_size,
+                    read_width=hidden_size,
+                    metadata=metadata,
+                    allow_gating=False,
+                    allow_gain=False,
+                )
+                effective |= active
+            return SmartLayerSteering(attention=attn_branch, shared=shared_branch)
+
+        layers, digest = load_sidecar_layers(
+            path,
+            _V2_KEY_RE,
+            (),
+            parse,
+            label="DeepSeek V4.1",
+            layer_count=layer_count,
+            optional_names=(
+                *_V2_ATTN_FIELDS,
+                *("shared_" + f for f in _V2_SHARED_FIELDS),
+            ),
+            metadata=metadata,
+            validate_metadata=check_metadata,
+        )
+        if not effective:
+            raise ValueError(
+                "DeepSeek V4.1 schema-v2 steering sidecar requires at least one effective positive-strength component"
+            )
+        persisted = MappingProxyType({
+            idx: SmartLayerSteering(
+                attention=_persist_branch_with_tensor_strength(entry.attention, device),
+                shared=_persist_branch_with_tensor_strength(entry.shared, device),
+            )
+            for idx, entry in layers.items()
+        })
+        return cls(persisted, digest, schema_version="2")
 
 
 def steer_attention(
     output: torch.Tensor,
-    steering: LayerSteering | LayerSteeringV2,
+    steering: LayerSteering | LayerSteeringV2 | SmartLayerSteering,
     token_scale: torch.Tensor,
     *,
     inplace: bool = False,
 ) -> torch.Tensor:
-    """Apply scaled directional or subspace removal to attention outputs or zero-bias TP partials."""
+    """Apply scaled directional removal, optional gating/clamping, and row-gain rescaling to attention output."""
+    if isinstance(steering, SmartLayerSteering):
+        branch = steering.attention
+        if branch is None:
+            return output
+        return project_subspace_steering(
+            output,
+            branch.basis,
+            branch.strength,
+            token_scale,
+            gain_delta=branch.attention_gain_delta,
+            read_input=output if branch.read_basis is not None else None,
+            read_basis=branch.read_basis,
+            gate_dir=branch.gate_dir,
+            gate_params=branch.gate_params,
+            clamp_negative=branch.clamp_negative,
+            inplace=inplace,
+        )
     if isinstance(steering, LayerSteeringV2):
         return project_subspace_steering(
             output,
@@ -201,13 +410,29 @@ def steer_attention(
 
 def steer_shared_expert(
     output: torch.Tensor,
-    steering: LayerSteering | LayerSteeringV2,
+    steering: LayerSteering | LayerSteeringV2 | SmartLayerSteering,
     token_scale: torch.Tensor,
     *,
     addend: torch.Tensor | None = None,
     inplace: bool = False,
 ) -> torch.Tensor:
-    """Apply scaled directional or subspace removal to one rank's shared-expert partial before all-reduce."""
+    """Apply linear scaled directional removal to one rank's shared-expert partial before all-reduce."""
+    if isinstance(steering, SmartLayerSteering):
+        branch = steering.shared
+        if branch is None:
+            if addend is None:
+                return output
+            return output.add_(addend) if inplace else output + addend
+        return project_subspace_steering(
+            output,
+            branch.basis,
+            branch.strength,
+            token_scale,
+            read_input=output if branch.read_basis is not None else None,
+            read_basis=branch.read_basis,
+            addend=addend,
+            inplace=inplace,
+        )
     if isinstance(steering, LayerSteeringV2):
         return project_subspace_steering(
             output,
@@ -231,7 +456,7 @@ def steer_shared_expert(
 
 def steer_ffn(
     output: torch.Tensor,
-    steering: LayerSteering | LayerSteeringV2,
+    steering: LayerSteering | LayerSteeringV2 | SmartLayerSteering,
     token_scale: torch.Tensor,
     *,
     inplace: bool = False,
@@ -242,7 +467,7 @@ def steer_ffn(
 
 def steer_shared_expert_(
     output: torch.Tensor,
-    steering: LayerSteering | LayerSteeringV2,
+    steering: LayerSteering | LayerSteeringV2 | SmartLayerSteering,
     token_scale: torch.Tensor,
     *,
     addend: torch.Tensor | None = None,
