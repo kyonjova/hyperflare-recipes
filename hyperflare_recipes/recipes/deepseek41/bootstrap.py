@@ -2184,7 +2184,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     torch.cuda.synchronize(device)
     torch.cuda.empty_cache()
     release_unused()
-    free, total = torch.cuda.mem_get_info(device)
+    free, total = device_memory_info(device)
     assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
     server_config = {"identity": identity, "model_id": snapshot_name,
@@ -3963,7 +3963,7 @@ def _prepare_rank_impl(
     release_unused()
     if group is not None:
         torch.distributed.barrier(group=group)
-    free, total = torch.cuda.mem_get_info(device)
+    free, total = device_memory_info(device)
     assets = {"tokenizer": verified_file_asset(metadata_path / "tokenizer.json")}
     buffers["request_pending_token"] = requests.pending_token
     server_config = {"identity": identity, "model_id": snapshot.name,
