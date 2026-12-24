@@ -120,6 +120,7 @@ from .dcp import (
     dcp_recon_r1_max_superpages,
     dcp_tile_rows,
 )
+from hyperflare_recipes.components.guardrails import apply_guardrails_to_hidden
 from .decoder_prefill import PreparedDecoderSuffix
 from .draft_feedback import concatenate_stream_means
 from .engram import (
@@ -14042,6 +14043,15 @@ class PreparedDecoder:
             hidden = _collapse_and_normalize(
                 residual, pre_mix, self.weights.norm, eps, samples=None if self.compact_head else samples
             )
+        hidden = apply_guardrails_to_hidden(
+            hidden,
+            getattr(self.weights, "guardrails", None),
+            metadata,
+            samples=samples,
+            compact_head=self.compact_head,
+            has_scoring=self.scoring is not None,
+            inplace=True,
+        )
         logits = self.head(hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None)
         if self.mode != "verify":
             if self.compact_head and not self.compact_logits:

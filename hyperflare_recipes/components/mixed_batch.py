@@ -165,6 +165,12 @@ def _role_example_inputs(inputs: BatchInputs, tokens: int) -> BatchInputs:
         steering_scales=(
             None if inputs.steering_scales is None else torch.zeros_like(inputs.steering_scales)
         ),
+        atlas_stir_scales=(
+            None if inputs.atlas_stir_scales is None else torch.zeros_like(inputs.atlas_stir_scales)
+        ),
+        atlas_stir_tools=(
+            None if inputs.atlas_stir_tools is None else torch.zeros_like(inputs.atlas_stir_tools)
+        ),
     )
     if isinstance(inputs, RotaryBatchInputs):
         return RotaryBatchInputs(
@@ -299,6 +305,40 @@ def combine_mixed_metadata(
             0.0,
         )
 
+    atlas_stir_scale = None
+    atlas_stir_tool = None
+    if (
+        prompt_meta.atlas_stir_scale is not None
+        or decode_meta.atlas_stir_scale is not None
+        or prompt_meta.atlas_stir_tool is not None
+        or decode_meta.atlas_stir_tool is not None
+    ):
+        if (
+            prompt_meta.atlas_stir_scale is None
+            or decode_meta.atlas_stir_scale is None
+            or prompt_meta.atlas_stir_tool is None
+            or decode_meta.atlas_stir_tool is None
+        ):
+            raise ValueError("mixed guardrail metadata requires atlas_stir_scale and atlas_stir_tool on both roles")
+        atlas_stir_scale = torch.where(
+            live[:, None],
+            torch.where(
+                is_prompt[:, None],
+                prompt_meta.atlas_stir_scale[prompt_source],
+                decode_meta.atlas_stir_scale[decode_source],
+            ),
+            0.0,
+        )
+        atlas_stir_tool = torch.where(
+            live[:, None],
+            torch.where(
+                is_prompt[:, None],
+                prompt_meta.atlas_stir_tool[prompt_source],
+                decode_meta.atlas_stir_tool[decode_source],
+            ),
+            0.0,
+        )
+
     cols = torch.arange(width, device=device)
     decode_samples = (begins[:, None] + cols).clamp(0, tokens - 1).reshape(-1).to(torch.int64)
     prompt_sample = (ends[prompt_row] - 1).clamp(0, tokens - 1).reshape(1).to(torch.int64)
@@ -319,6 +359,8 @@ def combine_mixed_metadata(
         max_query_tokens=max(prefill, width),
         rotary_positions=rotary,
         steering_scale=steering_scale,
+        atlas_stir_scale=atlas_stir_scale,
+        atlas_stir_tool=atlas_stir_tool,
     )
 
     partitions = None
@@ -360,6 +402,7 @@ class PreparedMixedBatch:
         vision_state=None,
         build_partitions: bool = False,
         steering: bool = False,
+        guardrails: bool = False,
     ):
         if inputs.prefill_row is None:
             raise ValueError("PreparedMixedBatch requires BatchInputs allocated with mixed=True")
@@ -377,7 +420,9 @@ class PreparedMixedBatch:
 
         prompt_example = _role_example_inputs(inputs, prefill)
         decode_example = _role_example_inputs(inputs, batch * width)
-        prompt_meta = Metadata.allocate(prefill, 1, blocks, device, samples=1, steering=steering)
+        prompt_meta = Metadata.allocate(
+            prefill, 1, blocks, device, samples=1, steering=steering, guardrails=guardrails,
+        )
         decode_meta = Metadata.allocate(
             batch * width,
             batch,
@@ -386,6 +431,7 @@ class PreparedMixedBatch:
             samples=batch * width,
             max_query_tokens=width,
             steering=steering,
+            guardrails=guardrails,
         )
         self.prompt_batch = prepare_batch(
             prompt_example,
@@ -481,6 +527,12 @@ class PreparedMixedBatch:
             steering_scales=(
                 None if i.steering_scales is None else i.steering_scales[row].reshape(1)
             ),
+            atlas_stir_scales=(
+                None if i.atlas_stir_scales is None else i.atlas_stir_scales[row].reshape(1)
+            ),
+            atlas_stir_tools=(
+                None if i.atlas_stir_tools is None else i.atlas_stir_tools[row].reshape(1)
+            ),
         )
         if isinstance(i, RotaryBatchInputs):
             prompt_inputs = RotaryBatchInputs(
@@ -504,6 +556,12 @@ class PreparedMixedBatch:
             prefill_row=None,
             steering_scales=(
                 None if i.steering_scales is None else i.steering_scales[: self.batch]
+            ),
+            atlas_stir_scales=(
+                None if i.atlas_stir_scales is None else i.atlas_stir_scales[: self.batch]
+            ),
+            atlas_stir_tools=(
+                None if i.atlas_stir_tools is None else i.atlas_stir_tools[: self.batch]
             ),
         )
         if isinstance(i, RotaryBatchInputs):

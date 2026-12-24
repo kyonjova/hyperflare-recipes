@@ -12,6 +12,7 @@ import re
 
 import torch
 
+from hyperflare_recipes.components.guardrails import GuardrailSidecar
 from hyperflare_recipes.components.markov_sampling import RowScaledFP8MarkovWeight
 from hyperflare_recipes.components.weights import (
     MLPWeights,
@@ -773,6 +774,35 @@ def _load_steering_from_views(views: dict[str, torch.Tensor]) -> SteeringSidecar
     return SteeringSidecar(layers=layers, sha256=digest.digest())
 
 
+def _load_guardrails_from_views(views: dict[str, torch.Tensor]) -> GuardrailSidecar | None:
+    directions = views.get("weights.guardrails.directions")
+    alphas = views.get("weights.guardrails.alphas")
+    if directions is None and alphas is None:
+        return None
+    if directions is None or alphas is None:
+        raise ValueError(
+            "prepared weight catalog guardrails requires both `weights.guardrails.directions` and `weights.guardrails.alphas`"
+        )
+    suppress_dirs = views.get("weights.guardrails.suppress_dirs")
+    suppress_alphas = views.get("weights.guardrails.suppress_alphas")
+    gate_dirs = views.get("weights.guardrails.gate_dirs")
+    gate_taus = views.get("weights.guardrails.gate_taus")
+    digest = hashlib.sha256()
+    for t in (directions, alphas, suppress_dirs, suppress_alphas, gate_dirs, gate_taus):
+        if t is not None:
+            digest.update(t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+    return GuardrailSidecar(
+        directions=directions,
+        alphas=alphas,
+        suppress_dirs=suppress_dirs,
+        suppress_alphas=suppress_alphas,
+        gate_dirs=gate_dirs,
+        gate_taus=gate_taus,
+        sha256=digest.digest(),
+        num_tools=int(directions.shape[0]),
+    )
+
+
 def load_prepared_model_weights(
     importer,
     config: ModelConfig,
@@ -790,6 +820,7 @@ def load_prepared_model_weights(
     engram_full_projection: bool | None = None,
     shard_embed_tokens: bool = False,
     steering_sidecar: str | None = None,
+    guardrail_sidecar: str | None = None,
     lcm_shards: int | None = None,
     kernel_cache=None,
     host_allocator=None,
@@ -803,7 +834,7 @@ def load_prepared_model_weights(
     park_embed = bool(mem is not None and mem.embed_host and host_allocator is not None)
     park_vision = bool(mem is not None and mem.vision_host and host_allocator is not None)
     park_markov = bool(mem is not None and mem.markov_embed_host and host_allocator is not None)
-    before = allocated_tensor_bytes(device)
+    before = allocated_tensor_bytes(device) if device.type == "cuda" else 0
     with phase(progress, "Load prepared weights from signed core") as stage:
         catalog = importer.rank_catalog(shard.rank)
         _validate_supported_source_catalog(catalog)
@@ -1029,6 +1060,15 @@ def load_prepared_model_weights(
     else:
         steering = _load_steering_from_views(views)
 
+    if guardrail_sidecar is not None:
+        guardrails = GuardrailSidecar.load(
+            guardrail_sidecar,
+            device,
+            hidden_size=int(config.text["hidden_size"]),
+        )
+    else:
+        guardrails = _load_guardrails_from_views(views)
+
     result = ModelWeights(
         config=config,
         shard=shard,
@@ -1037,11 +1077,12 @@ def load_prepared_model_weights(
         head=head,
         layers=layers,
         draft=draft,
-        allocated_bytes=allocated_tensor_bytes(device) - before,
+        allocated_bytes=(allocated_tensor_bytes(device) - before) if device.type == "cuda" else 0,
         vision=vision,
         replicated_attention=replicated_attention,
         steering=steering,
         shard_embed_tokens=shard_embed_tokens,
+        guardrails=guardrails,
     )
     annotate_deepseek41_weights(
         result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,

@@ -152,7 +152,7 @@ from ignition.preparation.bootstrap import BasePreparationConfig
 _CONTEXT = partial(PreparedContext, compact_prefill=True)
 _CONTEXT_DFLY2 = partial(PreparedDFly2Context, compact_prefill=True)
 ENGRAM_SINGLE_CHUNK_DECODE_TOKENS = 320
-FORWARD_NAMESPACE_KEYS = ("steering",)
+FORWARD_NAMESPACE_KEYS = ("steering", "guardrails")
 
 
 def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict[str, object]:
@@ -161,6 +161,9 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict
     steering = getattr(weights, "steering", None)
     if steering is not None:
         ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
+    guardrails = getattr(weights, "guardrails", None)
+    if guardrails is not None:
+        ns["guardrails"] = (guardrails.structural_signature(), guardrails.sha256.hex())
     return ns
 
 
@@ -184,6 +187,7 @@ def forward_namespace_exclude_for(
             steering = getattr(weights, "steering", None)
             if steering is None or all(layer >= decoder_start for layer in steering.layers):
                 exclude.append("steering")
+            exclude.append("guardrails")
         return tuple(sorted(exclude))
     return ()
 
@@ -481,6 +485,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.steering_sidecar
 
     @property
+    def guardrail_sidecar(self) -> str | None:
+        return getattr(self.parameters, "guardrail_sidecar", None)
+
+    @property
     def dcp(self) -> bool:
         if hasattr(self.parameters, "dcp_enabled"):
             return bool(self.parameters.dcp_enabled)
@@ -651,6 +659,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
             if self.steering_sidecar is not None:
                 raise ValueError("reference SM103 preparation does not support --steering-sidecar")
+            if self.guardrail_sidecar is not None:
+                raise ValueError("reference SM103 preparation does not support --guardrail-sidecar")
             if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
@@ -2422,6 +2432,7 @@ def _preparation_identity_payload(
     trellismx_manifest_sha256: str | None = None,
     dfly_identity: Mapping[str, object] | None = None,
     steering_sidecar_sha256: str | None = None,
+    guardrail_sidecar_sha256: str | None = None,
     embedding_rows: int | None = None,
     zero_rep_attention: bool = False,
 ) -> dict[str, object]:
@@ -2441,6 +2452,8 @@ def _preparation_identity_payload(
         payload["dfly2"] = dfly_identity
     if steering_sidecar_sha256 is not None:
         payload["steering_sidecar_sha256"] = steering_sidecar_sha256
+    if guardrail_sidecar_sha256 is not None:
+        payload["guardrail_sidecar_sha256"] = guardrail_sidecar_sha256
     if embedding_rows is not None:
         payload["embedding_rows"] = embedding_rows
     if zero_rep_attention:
@@ -2940,6 +2953,7 @@ def _prepare_rank_impl(
             engram_full_projection=load_engram_full,
             shard_embed_tokens=config.parameters.shard_embed_tokens,
             steering_sidecar=config.steering_sidecar,
+            guardrail_sidecar=config.guardrail_sidecar,
             lcm_shards=lcm_shards,
             kernel_cache=config.kernel_cache,
             host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
@@ -3041,6 +3055,7 @@ def _prepare_rank_impl(
                                         tiered_packer=tiered.packer,
                                         share_expert_slabs=tiered.shares_resident_slabs,
                                         steering_sidecar=config.steering_sidecar,
+                                        guardrail_sidecar=config.guardrail_sidecar,
                                         lcm_shards=lcm_shards,
                                         trellismx_source=tmx_source,
                                         host_allocator=None if core_storage is None else getattr(core_storage, "host_allocate", None),
@@ -3174,6 +3189,8 @@ def _prepare_rank_impl(
         if tight_tp3_resident and policy.memory.unmap_dynamic_during_compile:
             _release_dynamic_regions(core_storage, unbacked_dynamic)
         has_steering = getattr(weights, "steering", None) is not None
+        guardrails = getattr(weights, "guardrails", None)
+        has_guardrails = guardrails is not None
         admission_host_alloc = _admission_host_allocator(policy, core_storage.host_allocate)
         requests, requests_host = _pack_dataclass_persistent(
             DeviceRequestState.allocate(device, vocab_size=129280, capacity=slots),
@@ -3182,7 +3199,8 @@ def _prepare_rank_impl(
         )
         extra_host_regions.extend(requests_host)
         inputs = BatchInputs.allocate(
-            config.prefill_chunk_size, blocks, device, capacity=slots, steering=has_steering, persistent=True,
+            config.prefill_chunk_size, blocks, device, capacity=slots,
+            steering=has_steering, guardrails=has_guardrails, persistent=True,
         )
         admission, admission_host = _pack_dataclass_persistent(
             AdmissionBuffers.allocate(device, vocab_size=129280, capacity=slots),
@@ -3462,6 +3480,7 @@ def _prepare_rank_impl(
                 trellismx_manifest_sha256=None,
                 dfly_identity=None,
                 steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
+                guardrail_sidecar_sha256=None if guardrails is None else guardrails.sha256.hex(),
                 embedding_rows=weights.embedding.shape[0] if config.parameters.shard_embed_tokens else None,
                 zero_rep_attention=config.parameters.zero_rep_attention,
             )
@@ -3474,6 +3493,7 @@ def _prepare_rank_impl(
                 trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
                 dfly_identity=dfly_identity,
                 steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
+                guardrail_sidecar_sha256=None if guardrails is None else guardrails.sha256.hex(),
                 embedding_rows=weights.embedding.shape[0] if config.parameters.shard_embed_tokens else None,
                 zero_rep_attention=config.parameters.zero_rep_attention,
             )
@@ -3756,7 +3776,7 @@ def _prepare_rank_impl(
                         rows = 1 if mode == "prefill" else capacity
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
                         metadata[name] = Metadata.allocate(
-                            capacity, rows, blocks, device, steering=has_steering,
+                            capacity, rows, blocks, device, steering=has_steering, guardrails=has_guardrails,
                         )
                         storage = prefill_storage if mode == "prefill" else decoder_storage
                         if graph_kind == "scored_prefill":
@@ -3835,7 +3855,7 @@ def _prepare_rank_impl(
                 with packed_meta_ctx:
                     metadata[name] = Metadata.allocate(
                         packed_tokens, batch_rows, blocks, device, max_query_tokens=req_tokens,
-                        steering=has_steering,
+                        steering=has_steering, guardrails=has_guardrails,
                     )
                 scratch[name] = prefill_storage.rows(packed_tokens, batch_rows)
                 from b12x.comm import pcie
@@ -3917,7 +3937,12 @@ def _prepare_rank_impl(
                 add(name, PreparedVisionGeneration(encoder, vision_state, completion, frame, sequence),
                     "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
-        resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), "sampling_grammar_mask")
+        resume_inputs = (
+            *row_inputs,
+            *(("steering_scales",) if has_steering else ()),
+            *(("atlas_stir_scales", "atlas_stir_tools") if has_guardrails else ()),
+            "sampling_grammar_mask",
+        )
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             mode_weights = weights if enabled else replace(weights, draft=None)
@@ -4171,6 +4196,7 @@ def _prepare_rank_impl(
             page_tokens=page_tokens, draft_lag=0 if config.dspark else None,
             embedding_tables=range(len(tables.sources)),
             steering=has_steering,
+            guardrail_tools=0 if guardrails is None else guardrails.num_tools,
             dcp_degree=config.dcp_degree)}
     mapped_host_bytes = (
         (weights.embedding_host_region.nbytes if getattr(weights, "embedding_host_region", None) is not None else 0)

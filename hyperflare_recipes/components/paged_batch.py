@@ -541,9 +541,22 @@ class BatchInputs:
     sample_enabled: torch.Tensor
     prefill_row: torch.Tensor | None = field(default=None, kw_only=True)
     steering_scales: torch.Tensor | None = field(default=None, kw_only=True)
+    atlas_stir_scales: torch.Tensor | None = field(default=None, kw_only=True)
+    atlas_stir_tools: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
-    def allocate(cls, tokens, blocks, device, *, capacity, steering=False, mixed=False, persistent=False):
+    def allocate(
+        cls,
+        tokens,
+        blocks,
+        device,
+        *,
+        capacity,
+        steering=False,
+        guardrails=False,
+        mixed=False,
+        persistent=False,
+    ):
         # Recipes whose graph inputs survive the preparation transient pool into
         # capture and serving back their uploads with persistent storage.
         if persistent:
@@ -566,6 +579,8 @@ class BatchInputs:
             zeros(capacity),
             prefill_row=zeros(1).fill_(-1) if mixed else None,
             steering_scales=zeros(capacity, torch.float32) if steering else None,
+            atlas_stir_scales=zeros(capacity, torch.float32) if guardrails else None,
+            atlas_stir_tools=zeros(capacity, torch.float32) if guardrails else None,
         )
 
     def buffers(self):
@@ -583,9 +598,27 @@ class RotaryBatchInputs(BatchInputs):
     prefill_positions: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens, blocks, device, *, capacity, steering=False, mixed=False, persistent=False):
+    def allocate(
+        cls,
+        tokens,
+        blocks,
+        device,
+        *,
+        capacity,
+        steering=False,
+        guardrails=False,
+        mixed=False,
+        persistent=False,
+    ):
         inputs = BatchInputs.allocate(
-            tokens, blocks, device, capacity=capacity, steering=steering, mixed=mixed, persistent=persistent
+            tokens,
+            blocks,
+            device,
+            capacity=capacity,
+            steering=steering,
+            guardrails=guardrails,
+            mixed=mixed,
+            persistent=persistent,
         )
         if persistent:
             from ignition.preparation.persistent import persistent_zeros
@@ -622,6 +655,8 @@ class Metadata:
     max_query_tokens: int
     rotary_positions: torch.Tensor | None = None
     steering_scale: torch.Tensor | None = field(default=None, kw_only=True)
+    atlas_stir_scale: torch.Tensor | None = field(default=None, kw_only=True)
+    atlas_stir_tool: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
     def allocate(
@@ -635,6 +670,7 @@ class Metadata:
         buffers=None,
         max_query_tokens=None,
         steering=False,
+        guardrails=False,
     ):
         query_capacity = (tokens + rows - 1) // rows if max_query_tokens is None else max_query_tokens
         if type(query_capacity) is not int or query_capacity < 1:
@@ -659,9 +695,23 @@ class Metadata:
             zeros(2),
             query_capacity,
             steering_scale=zeros((tokens, 1), torch.float32) if steering else None,
+            atlas_stir_scale=zeros((tokens, 1), torch.float32) if guardrails else None,
+            atlas_stir_tool=zeros((tokens, 1), torch.float32) if guardrails else None,
         )
 
-    def set(self, starts, lengths, state_rows, pages, tokens, live_rows, *, steering_scales=None):
+    def set(
+        self,
+        starts,
+        lengths,
+        state_rows,
+        pages,
+        tokens,
+        live_rows,
+        *,
+        steering_scales=None,
+        atlas_stir_scales=None,
+        atlas_stir_tools=None,
+    ):
         rows, width = tokens.shape
         offsets = torch.arange(self.token_ids.numel(), device=tokens.device)
         ends = lengths.cumsum(0)
@@ -693,6 +743,12 @@ class Metadata:
             self.steering_scale.copy_(
                 gather_token_steering_scale(steering_scales, request, self.positions >= 0)
             )
+        if self.atlas_stir_scale is not None or self.atlas_stir_tool is not None:
+            if atlas_stir_scales is None or atlas_stir_tools is None:
+                raise ValueError("guardrail metadata requires submission-row atlas_stir_scales and atlas_stir_tools")
+            valid_pos = self.positions >= 0
+            self.atlas_stir_scale.copy_(gather_token_steering_scale(atlas_stir_scales, request, valid_pos))
+            self.atlas_stir_tool.copy_(gather_token_steering_scale(atlas_stir_tools, request, valid_pos))
 
     @classmethod
     def pack(
@@ -709,6 +765,8 @@ class Metadata:
         max_query_tokens=None,
         rotary_offset=None,
         steering_scales=None,
+        atlas_stir_scales=None,
+        atlas_stir_tools=None,
         page_row_indices=None,
         fuse_decode_prologue: bool = False,
     ):
@@ -796,7 +854,11 @@ class Metadata:
                     query_capacity,
                     rotary_positions=out_rotary_positions,
                 )
-                return cls._with_steering_scale(packed, steering_scales)
+                return cls._with_guardrails(
+                    cls._with_steering_scale(packed, steering_scales),
+                    atlas_stir_scales,
+                    atlas_stir_tools,
+                )
         device = tokens.device
         sample_cols = sample_count // rows
         can_fuse = bool(
@@ -875,7 +937,7 @@ class Metadata:
             packed_pages, token_pages = cls._pack_pages_fused(
                 pages, page_row_indices, request, rows, token_capacity
             )
-            return cls(
+            packed = cls(
                 token_ids,
                 sample_indices,
                 query_start_loc,
@@ -891,6 +953,7 @@ class Metadata:
                 rotary_positions=rotary_out if rotary_offset is not None else None,
                 steering_scale=steering_out if steering_scales is not None else None,
             )
+            return cls._with_guardrails(packed, atlas_stir_scales, atlas_stir_tools)
         if page_row_indices is not None:
             pages = pages[page_row_indices]
         offsets = torch.arange(token_capacity, device=tokens.device)
@@ -918,7 +981,11 @@ class Metadata:
             torch.cat((ends[-1:].to(torch.int32), live_rows.clamp(0, rows).reshape(1).to(torch.int32))),
             query_capacity,
         )
-        packed = cls._with_steering_scale(packed, steering_scales)
+        packed = cls._with_guardrails(
+            cls._with_steering_scale(packed, steering_scales),
+            atlas_stir_scales,
+            atlas_stir_tools,
+        )
         if rotary_offset is None:
             return packed
         positions = packed.positions
@@ -983,6 +1050,8 @@ class Metadata:
         max_query_tokens=None,
         rotary_offset=None,
         steering_scales=None,
+        atlas_stir_scales=None,
+        atlas_stir_tools=None,
     ):
         """Fused verify-prologue and metadata packing in one single-warp Triton launch."""
         if tokens.ndim != 2:
@@ -1114,7 +1183,7 @@ class Metadata:
         packed_pages, token_pages = cls._pack_pages_fused(
             pages, safe_out, request, rows, token_capacity
         )
-        return cls(
+        packed = cls(
             token_ids,
             sample_indices,
             query_start_loc,
@@ -1130,6 +1199,7 @@ class Metadata:
             rotary_positions=rotary_out if rotary_offset is not None else None,
             steering_scale=steering_out if steering_scales is not None else None,
         )
+        return cls._with_guardrails(packed, atlas_stir_scales, atlas_stir_tools)
 
     @staticmethod
     def _with_steering_scale(packed: "Metadata", steering_scales: torch.Tensor | None) -> "Metadata":
@@ -1140,9 +1210,27 @@ class Metadata:
             steering_scale=gather_token_steering_scale(steering_scales, packed.requests, packed.positions >= 0),
         )
 
+    @staticmethod
+    def _with_guardrails(
+        packed: "Metadata",
+        atlas_stir_scales: torch.Tensor | None,
+        atlas_stir_tools: torch.Tensor | None,
+    ) -> "Metadata":
+        if atlas_stir_scales is None and atlas_stir_tools is None:
+            return packed
+        if atlas_stir_scales is None or atlas_stir_tools is None:
+            raise ValueError("guardrail metadata requires both atlas_stir_scales and atlas_stir_tools")
+        valid_pos = packed.positions >= 0
+        return replace(
+            packed,
+            atlas_stir_scale=gather_token_steering_scale(atlas_stir_scales, packed.requests, valid_pos),
+            atlas_stir_tool=gather_token_steering_scale(atlas_stir_tools, packed.requests, valid_pos),
+        )
+
 
 class PreparedBatch:
     _has_steering: bool = False
+    _has_guardrails: bool = False
     functional_validation: bool = False
     fuse_decode_prologue: bool = False
 
@@ -1169,6 +1257,7 @@ class PreparedBatch:
         self.sample_count = metadata.sample_indices.numel()
         self.max_query_tokens = metadata.max_query_tokens
         self._has_steering = getattr(metadata, "steering_scale", None) is not None
+        self._has_guardrails = getattr(metadata, "atlas_stir_scale", None) is not None
         self.functional_validation = bool(functional_validation)
         self.fuse_decode_prologue = bool(fuse_decode_prologue)
         if mode not in ("prefill", "decode"):
@@ -1351,6 +1440,8 @@ class PreparedBatch:
                 b.live_rows,
             )
         steering_scales = getattr(b, "steering_scales", None)
+        atlas_stir_scales = getattr(b, "atlas_stir_scales", None)
+        atlas_stir_tools = getattr(b, "atlas_stir_tools", None)
         can_fuse_decode_meta = bool(
             fuse_pro
             and self.mode == "decode"
@@ -1440,7 +1531,7 @@ class PreparedBatch:
             if self.rows == 1:
                 pages = torch.ops.flare.snapshot(pages)
                 token_pages = pages.expand(self.tokens, -1)
-            return Metadata(
+            packed = Metadata(
                 token_ids,
                 sample_indices_rows.expand(self.sample_count),
                 query_start_loc,
@@ -1454,7 +1545,12 @@ class PreparedBatch:
                 live_counts,
                 self.max_query_tokens,
                 steering_scale=steering_out if self._has_steering else None,
-            ), None
+            )
+            if self._has_guardrails:
+                if atlas_stir_scales is None or atlas_stir_tools is None:
+                    raise ValueError("guardrail metadata requires submission-row atlas_stir_scales and atlas_stir_tools")
+                packed = Metadata._with_guardrails(packed, atlas_stir_scales, atlas_stir_tools)
+            return packed, None
         active = active.bool()
         slots = b.row_slot_ids[: self.rows].long().clamp(0, r.capacity - 1)
         raw_lengths = (
@@ -1491,6 +1587,15 @@ class PreparedBatch:
             steering_scale = gather_token_steering_scale(steering_scales, request, token_positions >= 0)
         else:
             steering_scale = None
+        if self._has_guardrails:
+            if atlas_stir_scales is None or atlas_stir_tools is None:
+                raise ValueError("guardrail metadata requires submission-row atlas_stir_scales and atlas_stir_tools")
+            valid_pos = token_positions >= 0
+            atlas_stir_scale = gather_token_steering_scale(atlas_stir_scales, request, valid_pos)
+            atlas_stir_tool = gather_token_steering_scale(atlas_stir_tools, request, valid_pos)
+        else:
+            atlas_stir_scale = None
+            atlas_stir_tool = None
         metadata = Metadata(
             torch.where(live, tokens, 0),
             (ends - 1).clamp(0, self.tokens - 1).to(torch.int64).expand(self.sample_count),
@@ -1505,6 +1610,8 @@ class PreparedBatch:
             torch.cat((ends[-1:], b.live_rows.clamp(0, self.rows))),
             self.max_query_tokens,
             steering_scale=steering_scale,
+            atlas_stir_scale=atlas_stir_scale,
+            atlas_stir_tool=atlas_stir_tool,
         )
         return metadata, source_offsets
 
