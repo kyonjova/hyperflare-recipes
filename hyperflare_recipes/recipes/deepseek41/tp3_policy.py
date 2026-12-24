@@ -1532,10 +1532,16 @@ class DeepSeek41TP3Policy:
             "markov_embed_host": self.memory.markov_embed_host,
         }
 
-    def has_non_legacy_target_weight_layout(self, *, steering_sidecar_sha256: str | None = None) -> bool:
+    def has_non_legacy_target_weight_layout(
+        self,
+        *,
+        steering_sidecar_sha256: str | None = None,
+        guardrail_sidecar_sha256: str | None = None,
+    ) -> bool:
         """Return True when target weight layout diverges from legacy default cores."""
         return (
             steering_sidecar_sha256 is not None
+            or guardrail_sidecar_sha256 is not None
             or self.target_weight_fingerprint_fields() != self._LEGACY_TARGET_WEIGHT_FIELDS
         )
 
@@ -1543,11 +1549,18 @@ class DeepSeek41TP3Policy:
         """Return True when draft weight layout diverges from legacy default cores."""
         return self.draft_weight_fingerprint_fields() != self._LEGACY_DRAFT_WEIGHT_FIELDS
 
-    def target_weight_layout_fingerprint(self, *, steering_sidecar_sha256: str | None = None) -> str:
+    def target_weight_layout_fingerprint(
+        self,
+        *,
+        steering_sidecar_sha256: str | None = None,
+        guardrail_sidecar_sha256: str | None = None,
+    ) -> str:
         """Stable SHA-256 fingerprint of target-weight layout for ``--reuse-weights`` checks."""
         payload = self.target_weight_fingerprint_fields()
         if steering_sidecar_sha256 is not None:
             payload["steering_sidecar_sha256"] = steering_sidecar_sha256
+        if guardrail_sidecar_sha256 is not None:
+            payload["guardrail_sidecar_sha256"] = guardrail_sidecar_sha256
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
     def draft_weight_layout_fingerprint(self) -> str:

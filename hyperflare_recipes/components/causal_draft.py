@@ -32,7 +32,9 @@ class PreparedCausalDraftRound:
         device, blocks = o.pool.backing.device, o.inputs.page_tables.shape[1]
         self.rows = torch.arange(b, device=device)
         self.metadata = Metadata.allocate(
-            b * w, b, blocks, device, samples=b * w, steering=getattr(self.inputs, "steering_scales", None) is not None,
+            b * w, b, blocks, device, samples=b * w,
+            steering=getattr(self.inputs, "steering_scales", None) is not None,
+            guardrails=getattr(self.inputs, "atlas_stir_scales", None) is not None,
         )
         self.validator = PreparedBatch(o.inputs, o.requests, Metadata.allocate(b, b, blocks, device),
             mode="decode", shard=o.weights.shard, pool=o.pool, verification_width=w)
@@ -159,13 +161,18 @@ class PreparedCausalDraftRound:
         self.draft.finish(draft_state, before, states, active)
         candidates[:, 1:].copy_(drafts)
         steering_scales = getattr(self.inputs, "steering_scales", None)
+        atlas_stir_scales = getattr(self.inputs, "atlas_stir_scales", None)
+        atlas_stir_tools = getattr(self.inputs, "atlas_stir_tools", None)
         metadata = Metadata.allocate(
             b * w, b, self.blocks, slots.device, samples=b * w,
             steering=steering_scales is not None,
+            guardrails=atlas_stir_scales is not None,
         )
         metadata.set(
             before, limits, states, self.inputs.page_tables[safe], candidates, self.inputs.live_rows,
             steering_scales=steering_scales,
+            atlas_stir_scales=atlas_stir_scales,
+            atlas_stir_tools=atlas_stir_tools,
         )
         gd = getattr(target, "grammar_delivery", None)
         row_offsets = metadata.query_start_loc[:b]

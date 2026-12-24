@@ -20,6 +20,7 @@ from hyperflare_recipes.components.weights import (
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
+from hyperflare_recipes.components.guardrails import GuardrailSidecar
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
 from ignition.preparation.persistent import active_core_storage, persistent_copy, allocated_tensor_bytes
@@ -199,13 +200,14 @@ class ModelWeights:
     vision: dict | None = None
     replicated_attention: dict | None = None
     steering: SteeringSidecar | None = None
+    guardrails: GuardrailSidecar | None = None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
              row_shard_attention=False, tiered_packer=None, share_expert_slabs=False,
-             steering_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
+             steering_sidecar=None, guardrail_sidecar=None, lcm_shards=None, trellismx_source=_UNSET,
              host_allocator=None, policy=None, peers=None):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
@@ -291,8 +293,17 @@ class ModelWeights:
                 layer_count=len(layers),
             )
         )
+        guardrails = (
+            None
+            if guardrail_sidecar is None
+            else GuardrailSidecar.load(
+                guardrail_sidecar,
+                device,
+                hidden_size=int(config.text["hidden_size"]),
+            )
+        )
         result = cls(config, shard, embedding, norm, head, layers, draft,
-                     allocated_tensor_bytes(device) - before, vision, replicated_attention, steering)
+                     allocated_tensor_bytes(device) - before, vision, replicated_attention, steering, guardrails)
         annotate_deepseek41_weights(
             result, lcm_shards=lcm_shards, vocabulary_parallel_sampling=vocabulary_parallel_sampling,
         )
@@ -1494,3 +1505,5 @@ def annotate_deepseek41_weights(
         _annotate_tree(weights.replicated_attention, replicated)
     if weights.steering is not None:
         _annotate_tree(weights.steering, replicated)
+    if getattr(weights, "guardrails", None) is not None:
+        _annotate_tree(weights.guardrails, replicated)
