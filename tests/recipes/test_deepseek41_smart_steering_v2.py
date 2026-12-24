@@ -198,3 +198,93 @@ def test_smart_v2_triton_cuda_parity_zero_ulp_and_cuda_graph(tmp_path: Path) -> 
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(buf.view(torch.uint16), out_gpu.view(torch.uint16))
+
+
+def test_cobalt_v21_per_direction_gate_and_mlp_strength_cpu(tmp_path: Path) -> None:
+    """Verify JMNI Cobalt v2.1 schema (biorthogonal read_basis, gate_tau/gate_temp, mlp_strength)."""
+    hidden = 32
+    basis = torch.zeros((3, hidden), dtype=torch.bfloat16)
+    basis[0, 0] = 1.0
+    basis[1, 1] = 1.0
+    basis[2, 2] = 1.0
+    # Biorthogonal read_basis with ||r_k|| > 1.0 (B @ R^T == I)
+    read_basis = basis.float().clone()
+    read_basis[0, 3] = 0.5
+    read_basis[1, 4] = -0.35
+    read_basis[2, 5] = 0.25
+
+    sidecar_path = tmp_path / "cobalt_v21.safetensors"
+    save_file(
+        {
+            "layers.14.basis": basis,
+            "layers.14.read_basis": read_basis.to(torch.bfloat16),
+            "layers.14.strength": torch.tensor([1.6, 1.9, 1.9], dtype=torch.float32),
+            "layers.14.mlp_strength": torch.tensor([1.6, 1.9, 1.9], dtype=torch.float32),
+            "layers.14.gate_tau": torch.tensor([1.0, -100.0, -100.0], dtype=torch.float32),
+            "layers.14.gate_temp": torch.tensor([0.2, 1.0, 1.0], dtype=torch.float32),
+        },
+        str(sidecar_path),
+        metadata={"format": "flare-runtime-steering-v2", "schema_version": "2", "target_writers": "attn_and_mlp"},
+    )
+    loaded = SteeringSidecar.load(sidecar_path, torch.device("cpu"), hidden_size=hidden, layer_count=40)
+    assert loaded.schema_version == "2"
+    layer14 = loaded.layers[14]
+    assert isinstance(layer14, SmartLayerSteering)
+    assert layer14.attention is not None and layer14.shared is not None
+    assert layer14.attention.gate_tau is not None and layer14.attention.gate_temp is not None
+    # Shared-expert branch stays strictly linear: gated dir 0 masked to 0.0, ungated dirs 1..2 keep 1.9
+    assert layer14.shared.gate_tau is None
+    assert torch.allclose(layer14.shared.strength, torch.tensor([0.0, 1.9, 1.9]))
+
+    # Row 0: scale=0 (0-ULP); Row 1: benign (c0=-3.0 << tau=1.0 -> dir0 gated off; c1=c2=0 -> 0-ULP!);
+    # Row 2: refusal (c0=+4.0 >> tau=1.0 -> dir0 fires; c1=+1.0 -> dir1 fires).
+    x = torch.zeros((3, hidden), dtype=torch.bfloat16)
+    x[0, 0] = 5.0
+    x[1, 0] = -3.0
+    x[2, 0] = 4.0
+    x[2, 1] = 1.0
+    scales = torch.tensor([[0.0], [1.0], [1.0]], dtype=torch.float32)
+    out = steer_attention(x, layer14, scales, inplace=False)
+    assert torch.equal(out[0].view(torch.uint16), x[0].view(torch.uint16))
+    assert torch.equal(out[1].view(torch.uint16), x[1].view(torch.uint16))
+    assert abs(float(out[2, 0].item()) - (4.0 - 1.6 * 4.0)) < 0.05
+    assert abs(float(out[2, 1].item()) - (1.0 - 1.9 * 1.0)) < 0.05
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cobalt_v21_per_direction_gate_cuda_parity() -> None:
+    """Verify Triton CUDA kernel matches Torch reference for Cobalt v2.1 per-direction gate_tau/gate_temp."""
+    dev = torch.device("cuda")
+    torch.manual_seed(123)
+    hidden = 5120
+    q, _ = torch.linalg.qr(torch.randn((hidden, 3), dtype=torch.float32))
+    basis = q.t().contiguous().to(dev)
+    # Biorthogonal read_basis (B @ R^T == I, ||r_k|| > 1)
+    extra = torch.randn((3, hidden), dtype=torch.float32, device=dev)
+    extra = extra - (extra @ basis.t()) @ basis
+    read_basis = (basis + 0.35 * extra / extra.norm(dim=1, keepdim=True)).contiguous()
+    strength = torch.tensor([1.6, 1.9, 1.9], dtype=torch.float32, device=dev)
+    gate_tau = torch.tensor([1.5, -100.0, -100.0], dtype=torch.float32, device=dev)
+    gate_temp = torch.tensor([0.5, 1.0, 1.0], dtype=torch.float32, device=dev)
+
+    x = torch.randn((8, hidden), dtype=torch.bfloat16, device=dev)
+    # Row 0: scale=0 (0-ULP); Rows 1..7: scale=1.0
+    scales = torch.tensor([[0.0], [1.0], [1.0], [1.0], [1.0], [1.0], [1.0], [1.0]], dtype=torch.float32, device=dev)
+
+    out_gpu = project_subspace_steering(
+        x, basis, strength, scales,
+        read_input=x, read_basis=read_basis,
+        gate_tau=gate_tau, gate_temp=gate_temp,
+        inplace=False,
+    )
+    out_ref = project_subspace_steering(
+        x.cpu(), basis.cpu(), strength.cpu(), scales.cpu(),
+        read_input=x.cpu(), read_basis=read_basis.cpu(),
+        gate_tau=gate_tau.cpu(), gate_temp=gate_temp.cpu(),
+        inplace=False,
+    ).to(dev)
+
+    assert torch.equal(out_gpu[0].view(torch.uint16), x[0].view(torch.uint16))
+    torch.testing.assert_close(out_gpu.float(), out_ref.float(), atol=2e-2, rtol=1e-2)
+
+

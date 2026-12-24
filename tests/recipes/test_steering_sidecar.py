@@ -921,6 +921,8 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
         "StrengthPtr": "*fp32",
         "GateDirPtr": "*fp32",
         "GateParamsPtr": "*fp32",
+        "GateTauPtr": "*fp32",
+        "GateTempPtr": "*fp32",
         "strength": "fp64",  # Whole-forward compilation may widen Python floats.
         "in_row_stride": "i32",
         "read_row_stride": "i32",
@@ -962,6 +964,7 @@ def test_triton_subspace_steering_sm120_offline_compile() -> None:
                     "HAS_GAIN": has_gain,
                     "HAS_ADDEND": has_addend,
                     "HAS_GATE": False,
+                    "HAS_DIR_GATE": False,
                     "CLAMP_NEGATIVE": False,
                     "BLOCK_D": 1024,
                 }
