@@ -1114,21 +1114,20 @@ class DeepSeek41Parameters(RecipeParameters):
             entries.append(("dcp", ParameterScope.DEPLOYMENT, False))
         # Preserve the manifest of existing replicated exports, including target-weight reuse.
         entries = [item for item in entries if item[0] not in ("shard_embed_tokens", "zero_rep_attention") or item[2]]
-        steering_sha: str | None = None
         if self.steering_sidecar is not None:
             from hashlib import file_digest
 
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
-            # Weight reuse compares target-weight parameters, not the sidecar path or tuning identity.
+            # Scoped to COMBINE so multi-TP combine rejects mismatched sidecars while
+            # single-deployment --reuse-weights / rebuild can swap sidecars cleanly.
             try:
                 with sidecar_path.open("rb") as sidecar:
                     digest = file_digest(sidecar, "sha256").hexdigest()
             except OSError as exc:
                 raise UsageError(f"failed to read --steering-sidecar file {sidecar_path}: {exc}") from exc
-            steering_sha = digest
-            entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+            entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.COMBINE, digest))
         if self.engram_presharded is not None:
             from hashlib import file_digest
 
@@ -1146,7 +1145,6 @@ class DeepSeek41Parameters(RecipeParameters):
         entries = [item for item in entries if item[0] != "engram_quantization"]
         if self.engram_quantization != "fp8":
             entries.append(("engram_quantization", ParameterScope.TARGET_WEIGHT, self.engram_quantization))
-        guardrail_sha: str | None = None
         if self.guardrail_sidecar is not None:
             from hashlib import file_digest
 
@@ -1158,22 +1156,15 @@ class DeepSeek41Parameters(RecipeParameters):
                     guardrail_digest = file_digest(sidecar, "sha256").hexdigest()
             except OSError as exc:
                 raise UsageError(f"failed to read --guardrail-sidecar file {guardrail_path}: {exc}") from exc
-            guardrail_sha = guardrail_digest
-            entries.append(("deepseek41.guardrail_sidecar_sha256", ParameterScope.TARGET_WEIGHT, guardrail_digest))
+            entries.append(("deepseek41.guardrail_sidecar_sha256", ParameterScope.COMBINE, guardrail_digest))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         policy = self.resolve_policy(context)
-        if policy.has_non_legacy_target_weight_layout(
-            steering_sidecar_sha256=steering_sha,
-            guardrail_sidecar_sha256=guardrail_sha,
-        ):
+        if policy.has_non_legacy_target_weight_layout():
             entries.append((
                 "deepseek41.target_weight_layout_fingerprint",
                 ParameterScope.TARGET_WEIGHT,
-                policy.target_weight_layout_fingerprint(
-                    steering_sidecar_sha256=steering_sha,
-                    guardrail_sidecar_sha256=guardrail_sha,
-                ),
+                policy.target_weight_layout_fingerprint(),
             ))
         if policy.has_non_legacy_draft_weight_layout():
             entries.append((
