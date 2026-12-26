@@ -212,3 +212,110 @@ def test_guardrail_triton_cuda_parity_zero_ulp_norm_preserve_and_cuda_graph(tmp_
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(buf.view(torch.uint16), out_gpu.view(torch.uint16))
+
+
+def test_forward_namespace_structural_only_and_resume_includes_guardrails(tmp_path: Path) -> None:
+    from ignition.preparation.rebuild_manifest import declare_weights, declared_views
+
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+        build_forward_namespace,
+        forward_namespace_exclude_for,
+    )
+
+    # Two guardrails with identical structure but different float weights / sha256
+    p1 = _write_guardrail_sidecar(tmp_path / "g1.safetensors", num_tools=16, with_suppress=True, with_gate=True)
+    p2 = tmp_path / "g2.safetensors"
+    save_file(
+        {
+            "tools.direction": _unit_rows(16, HIDDEN, seed=555).to(torch.bfloat16),
+            "tools.alpha": torch.linspace(1.0, 2.5, 16, dtype=torch.float32),
+            "tools.suppress_dir": _unit_rows(16, HIDDEN, seed=666).to(torch.bfloat16),
+            "tools.suppress_alpha": torch.full((16,), 0.8, dtype=torch.float32),
+            "tools.gate_dir": _unit_rows(16, HIDDEN, seed=777),
+            "tools.gate_tau": torch.full((16,), -1.0, dtype=torch.float32),
+        },
+        str(p2),
+        metadata={"format": "flare-runtime-guardrails-v1", "schema_version": "1", "hook_site": "pre_lm_head", "norm_preserve": "true"},
+    )
+    sc1 = GuardrailSidecar.load(p1, torch.device("cpu"), hidden_size=HIDDEN)
+    sc2 = GuardrailSidecar.load(p2, torch.device("cpu"), hidden_size=HIDDEN)
+    assert sc1.sha256 != sc2.sha256
+    assert build_forward_namespace(SimpleNamespace(steering=None, guardrails=sc1), None) == build_forward_namespace(
+        SimpleNamespace(steering=None, guardrails=sc2), None
+    )
+
+    # Different structural signature (num_tools=3 vs 16) MUST invalidate forward_ns
+    p3 = _write_guardrail_sidecar(tmp_path / "g3.safetensors", num_tools=3, with_suppress=True, with_gate=False)
+    sc3 = GuardrailSidecar.load(p3, torch.device("cpu"), hidden_size=HIDDEN)
+    assert build_forward_namespace(SimpleNamespace(steering=None, guardrails=sc1), None) != build_forward_namespace(
+        SimpleNamespace(steering=None, guardrails=sc3), None
+    )
+
+    # PreparedResume executes guardrails so resume MUST NOT exclude "guardrails"!
+    assert forward_namespace_exclude_for("resume") == ("steering",)
+    assert "guardrails" in forward_namespace_exclude_for("vision")
+
+    # Sidecars map into dedicated "sidecars" payload group in declared_views
+    from dataclasses import dataclass
+
+    @dataclass
+    class _W:
+        guardrails: GuardrailSidecar
+
+    decl = declare_weights(_W(guardrails=sc1), components={"guardrails": "sidecars"})
+    views = list(declared_views(decl))
+    assert len(views) == 6
+    assert all(group == "sidecars" for _, _, _, group, _ in views)
+
+
+def test_prepared_resume_guardrail_preserves_gathered_hidden_and_dtype_sig(tmp_path: Path) -> None:
+    from hyperflare_recipes.components.guardrails import apply_guardrail_early_exit
+    from hyperflare_recipes.components.paged_resume import PreparedResume
+    from hyperflare_recipes.components.steering import LayerSteeringV2
+    from hyperflare_recipes.recipes.deepseek41.steering import SmartLayerSteering, steering_structural_signature
+
+    p = _write_guardrail_sidecar(tmp_path / "g_res.safetensors", num_tools=2, with_suppress=True, with_gate=False)
+    sc = GuardrailSidecar.load(p, torch.device("cpu"), hidden_size=HIDDEN)
+    gathered = torch.randn((2, HIDDEN), dtype=torch.bfloat16)
+    gathered_orig = gathered.clone()
+
+    seen_proj: list[torch.Tensor] = []
+    resume = object.__new__(PreparedResume)
+    resume._rows = 2
+    resume.guardrails = sc
+    resume.grammar_delivery = None
+    resume.inputs = SimpleNamespace(
+        atlas_stir_scales=torch.tensor([1.0, 0.0], dtype=torch.float32),
+        atlas_stir_tools=torch.tensor([1.0, 0.0], dtype=torch.float32),
+    )
+    resume.state = SimpleNamespace(
+        validate=lambda: (None, None),
+        gather=lambda totals, present=None: gathered,
+    )
+    resume.validation = lambda v: v
+    resume.projection = lambda h: (seen_proj.append(h), torch.zeros((2, 8), dtype=torch.float32))[1]
+    resume.completion = SimpleNamespace(run=lambda logits: None)
+
+    out_hidden, _ = resume.forward()
+    # Original gathered hidden tensor is untouched (inplace=False)
+    assert torch.equal(gathered, gathered_orig)
+    # Row 0 was steered, row 1 (scale=0.0) stayed bit-identical
+    assert not torch.equal(seen_proj[0][0], gathered_orig[0])
+    assert torch.equal(seen_proj[0][1], gathered_orig[1])
+    assert torch.equal(out_hidden, seen_proj[0])
+
+    # Non-inplace helper preserves input tensor directly
+    x = torch.randn((2, HIDDEN), dtype=torch.bfloat16)
+    x_before = x.clone()
+    y = apply_guardrail_early_exit(x, sc, torch.tensor([1.0, 0.0]), torch.tensor([1.0, 0.0]), inplace=False)
+    assert torch.equal(x, x_before)
+    assert not torch.equal(y[0], x_before[0])
+
+    # steering_structural_signature distinguishes basis dtype (bf16 vs fp16)
+    b_bf16 = LayerSteeringV2(basis=torch.zeros((3, HIDDEN), dtype=torch.bfloat16), strength=torch.ones(3))
+    b_fp16 = LayerSteeringV2(basis=torch.zeros((3, HIDDEN), dtype=torch.float16), strength=torch.ones(3))
+    assert steering_structural_signature(SmartLayerSteering(attention=b_bf16, shared=None)) != steering_structural_signature(
+        SmartLayerSteering(attention=b_fp16, shared=None)
+    )
+
+

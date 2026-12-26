@@ -9,6 +9,7 @@ import torch
 from hyperflare_recipes.components.bpe_shadow_guard import apply_bpe_shadow_guard_slots
 from hyperflare_recipes.components.collectives import PreparedAllReduce, prepare_sampling_broadcast
 from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
+from hyperflare_recipes.components.guardrails import apply_guardrail_early_exit
 from hyperflare_recipes.components.resume import PreparedResumeState
 from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
 from ignition.components.sampling import PreparedSampling
@@ -51,6 +52,7 @@ class PreparedResume:
             if (bpe_shadow_guard is not None and bpe_shadow_guard.enabled)
             else None
         )
+        self.guardrails = getattr(weights, "guardrails", None)
         self.grammar_delivery = resolve_grammar_delivery(requests, grammar_delivery)
         self.state = PreparedResumeState(
             requests,
@@ -123,6 +125,16 @@ class PreparedResume:
         validation, present = self.state.validate()
         totals = self.validation(validation)
         hidden = self.state.gather(totals, present=present)
+        stir_scales = getattr(self.inputs, "atlas_stir_scales", None)
+        stir_tools = getattr(self.inputs, "atlas_stir_tools", None)
+        if self.guardrails is not None and stir_scales is not None and stir_tools is not None:
+            hidden = apply_guardrail_early_exit(
+                hidden,
+                self.guardrails,
+                stir_scales[:self._rows],
+                stir_tools[:self._rows],
+                inplace=False,
+            )
         if self.grammar_delivery is not None:
             publish_single_token_grammar_proposals(
                 self.requests,

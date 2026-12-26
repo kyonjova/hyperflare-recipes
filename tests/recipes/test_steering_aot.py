@@ -83,14 +83,14 @@ def test_weight_reuse_distinguishes_sidecar_contents_at_same_path(tmp_path):
     from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
     from ignition.parameters import ParameterContext, ParameterScope
 
-    def target_weights(path):
+    def combine_sidecars(path):
         params = DeepSeek41Parameters(steering_sidecar=str(path) if path else None)
         return {k: v for k, scope, v in params.manifest_parameters(ParameterContext())
-                if scope is ParameterScope.TARGET_WEIGHT}
+                if scope is ParameterScope.COMBINE}
 
-    unsteered = target_weights(None)
-    first = target_weights(_write_sidecar(tmp_path))
-    second = target_weights(_write_sidecar(tmp_path, alphas=(1.75, 3.26)))
+    unsteered = combine_sidecars(None)
+    first = combine_sidecars(_write_sidecar(tmp_path))
+    second = combine_sidecars(_write_sidecar(tmp_path, alphas=(1.75, 3.26)))
     assert first != unsteered
     assert second != first
 
