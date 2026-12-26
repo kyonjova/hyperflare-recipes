@@ -14043,16 +14043,16 @@ class PreparedDecoder:
             hidden = _collapse_and_normalize(
                 residual, pre_mix, self.weights.norm, eps, samples=None if self.compact_head else samples
             )
-        hidden = apply_guardrails_to_hidden(
+        head_hidden = apply_guardrails_to_hidden(
             hidden,
             getattr(self.weights, "guardrails", None),
             metadata,
             samples=samples,
             compact_head=self.compact_head,
             has_scoring=self.scoring is not None,
-            inplace=True,
+            inplace=False,
         )
-        logits = self.head(hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None)
+        logits = self.head(head_hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None)
         if self.mode != "verify":
             if self.compact_head and not self.compact_logits:
                 hidden = hidden[samples]

@@ -8,6 +8,7 @@ import torch
 
 from hyperflare_recipes.components.collectives import PreparedAllReduce, prepare_sampling_broadcast
 from hyperflare_recipes.components.grammar_delivery import resolve_grammar_delivery
+from hyperflare_recipes.components.guardrails import apply_guardrail_early_exit
 from hyperflare_recipes.components.resume import PreparedResumeState
 from ignition.components.grammar_delivery import publish_single_token_grammar_proposals
 from ignition.components.sampling import PreparedSampling
@@ -42,6 +43,7 @@ class PreparedResume:
         if logits_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError("resume logits require BF16 or FP32 storage")
         self.requests, self.inputs, self.sequence, self._rows = requests, inputs, sequence, rows
+        self.guardrails = getattr(weights, "guardrails", None)
         self.grammar_delivery = resolve_grammar_delivery(requests, grammar_delivery)
         self.state = PreparedResumeState(
             requests,
@@ -110,6 +112,14 @@ class PreparedResume:
         validation, present = self.state.validate()
         totals = self.validation(validation)
         hidden = self.state.gather(totals, present=present)
+        if self.guardrails is not None and self.inputs.atlas_stir_scales is not None and self.inputs.atlas_stir_tools is not None:
+            hidden = apply_guardrail_early_exit(
+                hidden,
+                self.guardrails,
+                self.inputs.atlas_stir_scales[:self._rows],
+                self.inputs.atlas_stir_tools[:self._rows],
+                inplace=True,
+            )
         if self.grammar_delivery is not None:
             publish_single_token_grammar_proposals(
                 self.requests,

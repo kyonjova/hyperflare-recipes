@@ -212,3 +212,58 @@ def test_guardrail_triton_cuda_parity_zero_ulp_norm_preserve_and_cuda_graph(tmp_
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(buf.view(torch.uint16), out_gpu.view(torch.uint16))
+
+
+def test_forward_namespace_structural_only_and_resume_includes_guardrails(tmp_path: Path) -> None:
+    from ignition.preparation.rebuild_manifest import declare_weights, declared_views
+
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+        build_forward_namespace,
+        forward_namespace_exclude_for,
+    )
+
+    # Two guardrails with identical structure but different float weights / sha256
+    p1 = _write_guardrail_sidecar(tmp_path / "g1.safetensors", num_tools=16, with_suppress=True, with_gate=True)
+    p2 = tmp_path / "g2.safetensors"
+    save_file(
+        {
+            "tools.direction": _unit_rows(16, HIDDEN, seed=555).to(torch.bfloat16),
+            "tools.alpha": torch.linspace(1.0, 2.5, 16, dtype=torch.float32),
+            "tools.suppress_dir": _unit_rows(16, HIDDEN, seed=666).to(torch.bfloat16),
+            "tools.suppress_alpha": torch.full((16,), 0.8, dtype=torch.float32),
+            "tools.gate_dir": _unit_rows(16, HIDDEN, seed=777),
+            "tools.gate_tau": torch.full((16,), -1.0, dtype=torch.float32),
+        },
+        str(p2),
+        metadata={"format": "flare-runtime-guardrails-v1", "schema_version": "1", "hook_site": "pre_lm_head", "norm_preserve": "true"},
+    )
+    sc1 = GuardrailSidecar.load(p1, torch.device("cpu"), hidden_size=HIDDEN)
+    sc2 = GuardrailSidecar.load(p2, torch.device("cpu"), hidden_size=HIDDEN)
+    assert sc1.sha256 != sc2.sha256
+    assert build_forward_namespace(SimpleNamespace(steering=None, guardrails=sc1), None) == build_forward_namespace(
+        SimpleNamespace(steering=None, guardrails=sc2), None
+    )
+
+    # Different structural signature (num_tools=3 vs 16) MUST invalidate forward_ns
+    p3 = _write_guardrail_sidecar(tmp_path / "g3.safetensors", num_tools=3, with_suppress=True, with_gate=False)
+    sc3 = GuardrailSidecar.load(p3, torch.device("cpu"), hidden_size=HIDDEN)
+    assert build_forward_namespace(SimpleNamespace(steering=None, guardrails=sc1), None) != build_forward_namespace(
+        SimpleNamespace(steering=None, guardrails=sc3), None
+    )
+
+    # PreparedResume executes guardrails so resume MUST NOT exclude "guardrails"!
+    assert forward_namespace_exclude_for("resume") == ("steering",)
+    assert "guardrails" in forward_namespace_exclude_for("vision")
+
+    # Sidecars map into dedicated "sidecars" payload group in declared_views
+    from dataclasses import dataclass
+
+    @dataclass
+    class _W:
+        guardrails: GuardrailSidecar
+
+    decl = declare_weights(_W(guardrails=sc1), components={"guardrails": "sidecars"})
+    views = list(declared_views(decl))
+    assert len(views) == 6
+    assert all(group == "sidecars" for _, _, _, group, _ in views)
+

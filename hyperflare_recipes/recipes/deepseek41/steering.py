@@ -67,6 +67,7 @@ def _branch_structural_signature(branch: LayerSteeringV2 | None) -> tuple | None
     strength_numel = branch.strength.numel() if isinstance(branch.strength, torch.Tensor) else 0
     return (
         int(branch.basis.shape[0]),
+        str(branch.basis.dtype),
         branch.read_basis is not None,
         branch.attention_gain_delta is not None,
         branch.gate_dir is not None,
