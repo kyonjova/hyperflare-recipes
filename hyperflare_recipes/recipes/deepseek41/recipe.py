@@ -887,22 +887,20 @@ class DeepSeek41Parameters(RecipeParameters):
                 )
         else:
             entries.append(("dcp", ParameterScope.DEPLOYMENT, False))
-        steering_sha: str | None = None
         if self.steering_sidecar is not None:
             from hashlib import file_digest
 
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
-            # Weight reuse compares target-weight parameters, not the sidecar path or tuning identity.
+            # Scoped to COMBINE so multi-TP combine rejects mismatched sidecars while
+            # single-deployment --reuse-weights / rebuild can swap sidecars cleanly.
             try:
                 with sidecar_path.open("rb") as sidecar:
                     digest = file_digest(sidecar, "sha256").hexdigest()
             except OSError as exc:
                 raise UsageError(f"failed to read --steering-sidecar file {sidecar_path}: {exc}") from exc
-            steering_sha = digest
-            entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
-        guardrail_sha: str | None = None
+            entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.COMBINE, digest))
         if self.guardrail_sidecar is not None:
             from hashlib import file_digest
 
@@ -914,22 +912,15 @@ class DeepSeek41Parameters(RecipeParameters):
                     guardrail_digest = file_digest(sidecar, "sha256").hexdigest()
             except OSError as exc:
                 raise UsageError(f"failed to read --guardrail-sidecar file {guardrail_path}: {exc}") from exc
-            guardrail_sha = guardrail_digest
-            entries.append(("deepseek41.guardrail_sidecar_sha256", ParameterScope.TARGET_WEIGHT, guardrail_digest))
+            entries.append(("deepseek41.guardrail_sidecar_sha256", ParameterScope.COMBINE, guardrail_digest))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         policy = self.resolve_policy(context)
-        if policy.has_non_legacy_target_weight_layout(
-            steering_sidecar_sha256=steering_sha,
-            guardrail_sidecar_sha256=guardrail_sha,
-        ):
+        if policy.has_non_legacy_target_weight_layout():
             entries.append((
                 "deepseek41.target_weight_layout_fingerprint",
                 ParameterScope.TARGET_WEIGHT,
-                policy.target_weight_layout_fingerprint(
-                    steering_sidecar_sha256=steering_sha,
-                    guardrail_sidecar_sha256=guardrail_sha,
-                ),
+                policy.target_weight_layout_fingerprint(),
             ))
         if policy.has_non_legacy_draft_weight_layout():
             entries.append((

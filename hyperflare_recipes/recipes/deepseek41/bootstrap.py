@@ -161,14 +161,24 @@ FORWARD_NAMESPACE_KEYS = ("steering", "guardrails")
 
 
 def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict[str, object]:
-    """Return forward-only compilation namespace keys isolated from b12x kernel tuning."""
+    """Return forward-only compilation namespace keys isolated from b12x kernel tuning.
+
+    Keys strictly on structural signatures (layer sets, ranks, dtypes, branch/gate modes,
+    and tool counts) rather than weight SHA-256 digests so float-only sidecar iterations
+    reuse compiled forwards without a full `torch.compile` rebuild.
+    """
+    from .steering import steering_structural_signature
+
     ns: dict[str, object] = {}
     steering = getattr(weights, "steering", None)
     if steering is not None:
-        ns["steering"] = (tuple(sorted(steering.layers)), steering.sha256.hex())
+        ns["steering"] = tuple(
+            (layer, steering_structural_signature(steering.layers[layer]))
+            for layer in sorted(steering.layers)
+        )
     guardrails = getattr(weights, "guardrails", None)
     if guardrails is not None:
-        ns["guardrails"] = (guardrails.structural_signature(), guardrails.sha256.hex())
+        ns["guardrails"] = guardrails.structural_signature()
     return ns
 
 
@@ -179,8 +189,10 @@ def forward_namespace_exclude_for(
     weights=None,
 ) -> tuple[str, ...]:
     """Return ``compilation_namespace_exclude`` keys for a DS41 forward of ``kind``."""
-    if kind in ("vision", "resume", "init", "restore", "snapshot"):
+    if kind in ("vision", "init", "restore", "snapshot"):
         return FORWARD_NAMESPACE_KEYS
+    if kind == "resume":
+        return ("steering",)
     if kind in ("prefill", "terminal_prefill", "scored_prefill"):
         exclude: list[str] = []
         decoder_start = (
@@ -3255,6 +3267,8 @@ def _prepare_rank_impl(
             lcm_shards=lcm_shards,
             trellismx=tmx_source is not None,
         )
+        steering_sha = None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex()
+        guardrail_sha = None if guardrails is None else guardrails.sha256.hex()
         tuning_payload = _preparation_identity_payload(
             json.loads((metadata_path / "config.json").read_text()),
             [s.header_sha256 for s in manifest.shards],
@@ -3262,13 +3276,17 @@ def _prepare_rank_impl(
             expert_scale_compression=effective_scale_compression,
             trellismx_manifest_sha256=None if tmx_source is None else tmx_source.manifest_sha256,
             dfly_identity=dfly_identity,
-            steering_sidecar_sha256=None if getattr(weights, "steering", None) is None else weights.steering.sha256.hex(),
-            guardrail_sidecar_sha256=None if guardrails is None else guardrails.sha256.hex(),
+            steering_sidecar_sha256=None,
+            guardrail_sidecar_sha256=None,
         )
         if config.dcp_degree > 1:
             tuning_payload["dcp_degree"] = config.dcp_degree
         tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
         identity_payload = {**tuning_payload, **tiered.identity_fields()}
+        if steering_sha is not None:
+            identity_payload["steering_sidecar_sha256"] = steering_sha
+        if guardrail_sha is not None:
+            identity_payload["guardrail_sidecar_sha256"] = guardrail_sha
         if getattr(weights, "vision_host_region", None) is not None:
             identity_payload["host_vision_weights"] = True
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
@@ -4006,11 +4024,19 @@ def _prepare_rank_impl(
             forward = forward.forward
         if hasattr(forward, "completion") and hasattr(forward.completion, "scratch_tensors"):
             disposable.append(forward.completion.scratch_tensors)
-    weight_components = ("embedding", "norm", "head", "vision", "draft")
+    weight_components: dict[str, str] = {
+        "embedding": "embedding",
+        "norm": "norm",
+        "head": "head",
+        "vision": "vision",
+        "draft": "draft",
+    }
     if getattr(weights, "steering", None) is not None:
-        weight_components += ("steering",)
+        weight_components["steering"] = "sidecars"
+    if getattr(weights, "guardrails", None) is not None:
+        weight_components["guardrails"] = "sidecars"
     if weights.replicated_attention is not None:
-        weight_components += ("replicated_attention",)
+        weight_components["replicated_attention"] = "replicated_attention"
     model = PreparedModel(rebuild_weights=declare_weights(weights, components=weight_components), device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         **tiered_export,
