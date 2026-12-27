@@ -870,3 +870,78 @@ def test_rebuild_rank_outer_handler_drains_before_closing_dcp(monkeypatch, drain
     else:
         assert events == [("sync", device), "gather", "destroy"]
 
+
+@pytest.mark.parametrize(
+    ("packing_format", "piece_encoding", "presplit_supported", "expected_pack"),
+    [
+        ("w4a8_qmma", "", True, "canonical_presplit"),
+        ("w4a8_qmma", "", False, "standard"),
+        ("w4a8_qmma", "w4a8_qmma_n256_k128_v1", True, "standard"),
+        ("w4a8_qmma", "w4a8_qmma_canonical_presplit_n256_k128_v1", True, "canonical_presplit"),
+        ("mxfp4_native", "", True, "standard"),
+    ],
+)
+def test_build_prepared_experts_infers_canonical_presplit_for_bare_w4a8_qmma(
+    monkeypatch,
+    packing_format: str,
+    piece_encoding: str,
+    presplit_supported: bool,
+    expected_pack: str,
+):
+    from ignition.preparation.prepared_weights import PackingSpec
+    from hyperflare_recipes.recipes.deepseek41 import prepared_weights as ds41_pw
+
+    monkeypatch.setattr(
+        ds41_pw,
+        "supports_w4a8_canonical_presplit",
+        lambda: presplit_supported,
+    )
+    prefix = "layers.0.moe.experts"
+    impl_prefix = f"{prefix}._impl"
+    num_experts, hidden_size, local_intermediate = 2, 256, 576
+    views = {
+        f"{impl_prefix}.a1_gscale": torch.ones(num_experts, dtype=torch.float32),
+        f"{impl_prefix}.a2_gscale": torch.ones(num_experts, dtype=torch.float32),
+        f"{impl_prefix}.w1_fp4": torch.zeros(
+            (num_experts, 2 * local_intermediate, hidden_size // 2), dtype=torch.uint8
+        ),
+        f"{impl_prefix}.w2_fp4": torch.zeros(
+            (num_experts, hidden_size, local_intermediate // 2), dtype=torch.uint8
+        ),
+        f"{impl_prefix}.w1_blockscale": torch.zeros(
+            (num_experts, 2 * local_intermediate, hidden_size // 32), dtype=torch.uint8
+        ),
+        f"{impl_prefix}.w2_blockscale": torch.zeros(
+            (num_experts, hidden_size, local_intermediate // 32), dtype=torch.uint8
+        ),
+        f"{impl_prefix}.w1_alphas": torch.ones(num_experts, dtype=torch.float32),
+        f"{impl_prefix}.w2_alphas": torch.ones(num_experts, dtype=torch.float32),
+    }
+    sources = (
+        (SimpleNamespace(tensor="model.layers.0.mlp.experts.0.gate_proj.weight", piece_encoding=piece_encoding),)
+        if piece_encoding
+        else ()
+    )
+    w1_spec = SimpleNamespace(
+        packing=PackingSpec(format=packing_format, group_size=32),
+        sources=sources,
+    )
+    catalog = SimpleNamespace(views={f"{impl_prefix}.w1_fp4": w1_spec})
+
+    experts = ds41_pw._build_prepared_experts(
+        views,
+        prefix,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        local_intermediate=local_intermediate,
+        swiglu_limit=None,
+        scale_compression=None,
+        scale_scratch=None,
+        canonical_repack_available=False,
+        catalog=catalog,
+        device=torch.device("cpu"),
+        world_size=4,
+    )
+    assert experts._impl.representation.value.weight_pack == expected_pack
+
+

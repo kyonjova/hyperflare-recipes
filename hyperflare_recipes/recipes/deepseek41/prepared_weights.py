@@ -502,7 +502,20 @@ def _build_prepared_experts(
         _record_repacked_w4a8_provenance(w2_fp4, weight_pack=weight_pack)
     else:
         inferred = _infer_w4a8_weight_pack(w1_spec)
-        weight_pack = inferred if inferred is not None else W4A8_WEIGHT_PACK_STANDARD
+        if inferred is not None:
+            weight_pack = inferred
+        elif (
+            w1_spec is not None
+            and getattr(getattr(w1_spec, "packing", None), "format", "") == "w4a8_qmma"
+            and supports_w4a8_canonical_presplit()
+        ):
+            # Native single-TP cores exported on presplit-capable b12x builds write
+            # canonical_presplit bytes (components/weights.py:prepare_experts_weights),
+            # while PackingSpec omits packing_parameters['weight_pack'] and non-256-aligned
+            # shards (such as DeepSeek-V4.1 TP4 local=576) omit piece_encoding.
+            weight_pack = W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT
+        else:
+            weight_pack = W4A8_WEIGHT_PACK_STANDARD
 
     csf1_storage = views.get(f"{impl_prefix}.nvfp4_csf.first.scales.storage")
     csf2_storage = views.get(f"{impl_prefix}.nvfp4_csf.second.scales.storage")
