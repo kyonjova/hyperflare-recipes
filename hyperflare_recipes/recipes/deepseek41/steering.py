@@ -88,6 +88,18 @@ def steering_structural_signature(steering: LayerSteering | SmartLayerSteering |
     return "v1"
 
 
+def has_nonlinear_attention_steering(steering: LayerSteering | SmartLayerSteering | None) -> bool:
+    """True when attention steering is nonlinear (gated or one-sided clamped) and must run post-all-reduce."""
+    if not isinstance(steering, SmartLayerSteering):
+        return False
+    attn = steering.attention
+    return attn is not None and (
+        attn.gate_tau is not None
+        or attn.gate_dir is not None
+        or bool(attn.clamp_negative)
+    )
+
+
 def _persist_branch_with_tensor_strength(branch: LayerSteeringV2 | None, device: torch.device) -> LayerSteeringV2 | None:
     if branch is None:
         return None
