@@ -147,6 +147,7 @@ from .engram import (
 from .steering import (
     LayerSteering,
     half_steering_scales,
+    has_nonlinear_attention_steering,
     shard_steering_scale,
     steer_attention,
     steer_shared_expert,
@@ -5840,6 +5841,7 @@ class PreparedLayer:
             use_plain_reduce = use_padded_dma or _runtime_accepts(runtime, s.attention.output)
             use_ffn_fused_mhc = (
                 self.split_mhc
+                and not has_nonlinear_attention_steering(steering)
                 and use_plain_reduce
                 and not use_padded_dma
                 and PreparedFusedMhcAllReducePostYNorm.fits(
@@ -11539,6 +11541,10 @@ class PreparedLayer:
         ffn_fused = getattr(self, "ffn_fused_mhc", None)
         if split_mhc and ffn_fused is not None:
             if steering is not None:
+                if has_nonlinear_attention_steering(steering):
+                    raise RuntimeError(
+                        "nonlinear attention steering must execute post-all-reduce, not before ffn_fused_mhc"
+                    )
                 attended = steer_attention(attended, steering, token_scale)
             if getattr(ffn_fused, "wait_sinkhorn_flag", False):
                 start_trigger2 = att_reduce_deps[0] if att_reduce_deps else None
