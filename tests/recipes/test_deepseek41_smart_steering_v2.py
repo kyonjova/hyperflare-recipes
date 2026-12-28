@@ -13,8 +13,10 @@ import torch
 
 from hyperflare_recipes.components.steering import project_subspace_steering
 from hyperflare_recipes.recipes.deepseek41.steering import (
+    LayerSteering,
     SmartLayerSteering,
     SteeringSidecar,
+    has_nonlinear_attention_steering,
     steer_attention,
     steer_shared_expert,
     steering_structural_signature,
@@ -286,5 +288,74 @@ def test_cobalt_v21_per_direction_gate_cuda_parity() -> None:
 
     assert torch.equal(out_gpu[0].view(torch.uint16), x[0].view(torch.uint16))
     torch.testing.assert_close(out_gpu.float(), out_ref.float(), atol=2e-2, rtol=1e-2)
+
+
+def test_has_nonlinear_attention_steering_and_tp_non_additivity(tmp_path: Path) -> None:
+    """Nonlinear (gated/clamped) attention steering must disable pre-reduce ffn_fused_mhc."""
+    assert has_nonlinear_attention_steering(None) is False
+
+    # Legacy v1 linear steering commutes across TP all-reduce.
+    v1 = LayerSteering(
+        alpha_tensor=torch.tensor([1.0], dtype=torch.float32),
+        direction=_unit_vec(HIDDEN, seed=11),
+        attention_gain_delta=torch.zeros((HIDDEN,), dtype=torch.float32),
+    )
+    assert has_nonlinear_attention_steering(v1) is False
+
+    # Schema-v2 purely linear (no gate_dir, no gate_tau, clamp_negative=False) commutes.
+    lin_path = _write_smart_v2_sidecar(
+        tmp_path / "linear_v2.safetensors",
+        layers=(12,),
+        rank=2,
+        with_oblique=True,
+        with_gate=False,
+        clamp_negative=False,
+        with_gain=False,
+    )
+    sc_lin = SteeringSidecar.load(lin_path, torch.device("cpu"), hidden_size=HIDDEN, layer_count=40)
+    assert has_nonlinear_attention_steering(sc_lin.layers[12]) is False
+
+    # Schema-v2 with clamp_negative=True is nonlinear.
+    clamp_path = _write_smart_v2_sidecar(
+        tmp_path / "clamp_v2.safetensors",
+        layers=(12,),
+        rank=2,
+        with_oblique=True,
+        with_gate=False,
+        clamp_negative=True,
+        with_gain=False,
+    )
+    sc_clamp = SteeringSidecar.load(clamp_path, torch.device("cpu"), hidden_size=HIDDEN, layer_count=40)
+    assert has_nonlinear_attention_steering(sc_clamp.layers[12]) is True
+
+    # Schema-v2 with gate_tau (Metis v7e style) is nonlinear and starved by 1/TP partials pre-reduce.
+    tau_path = tmp_path / "tau_v2.safetensors"
+    basis = _orthonormal_rows(1, HIDDEN, seed=77)
+    save_file(
+        {
+            "layers.20.basis": basis,
+            "layers.20.read_basis": basis.clone(),
+            "layers.20.strength": torch.tensor([1.5], dtype=torch.float32),
+            "layers.20.gate_tau": torch.tensor([3.7], dtype=torch.float32),
+            "layers.20.gate_temp": torch.tensor([0.29], dtype=torch.float32),
+            "layers.20.clamp_negative": torch.tensor(1.0, dtype=torch.float32),
+        },
+        str(tau_path),
+        metadata={"format": "flare-runtime-steering-v2", "schema_version": "2"},
+    )
+    sc_tau = SteeringSidecar.load(tau_path, torch.device("cpu"), hidden_size=HIDDEN, layer_count=40)
+    layer20 = sc_tau.layers[20]
+    assert has_nonlinear_attention_steering(layer20) is True
+
+    # Verify the exact TP4 partial starvation failure mode: x_full = 4.5 * b crosses tau=3.7 post-reduce,
+    # whereas each 1/4 rank partial (1.125 * b) falls into the <1e-3 zero floor pre-reduce.
+    x_full = (4.5 * basis).to(torch.bfloat16)
+    x_part = (1.125 * basis).to(torch.bfloat16)
+    scale = torch.tensor([[1.0]], dtype=torch.float32)
+    post_reduce = steer_attention(x_full, layer20, scale)
+    pre_reduce_sum = sum(steer_attention(x_part, layer20, scale).float() for _ in range(4))
+    assert float((x_full.float() - post_reduce.float()).norm().item()) > 4.0
+    assert float((x_full.float() - pre_reduce_sum).norm().item()) < 1e-2
+
 
 
