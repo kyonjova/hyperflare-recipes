@@ -7014,6 +7014,7 @@ def test_tiered_moe_cuda_demand_remap_zero_miss_fast_path_skips_control_header(k
         # with an illegal memory access.
         worker.stop()
         null_control_state = [torch.empty((0,), dtype=torch.uint8, device=device), *state[1:]]
+        assert null_control_state[0].data_ptr() == 0
 
         gen = torch.Generator().manual_seed(38428)
         pick_idx = torch.randint(0, len(resident), (28, 10), generator=gen)
