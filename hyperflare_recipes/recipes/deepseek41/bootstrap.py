@@ -3155,6 +3155,7 @@ def _tuning_growth_scope(
 
 
 _TIGHT_INTEGRATED_TRELLISMX_HEADROOM_BYTES = 2 << 30
+_TIGHT_INTEGRATED_TP3_HEADROOM_BYTES = 4 << 30
 
 
 def _compile_worker_scope(
@@ -3169,16 +3170,17 @@ def _compile_worker_scope(
 
 @contextlib.contextmanager
 def _tuning_headroom_scope(
-    device, *, world_size: int, is_trellismx: bool = False
+    device, *, world_size: int, is_trellismx: bool = False, tiered_offload: bool = False
 ):
-    """Cap Ignition's integrated host headroom at 2 GiB during tuning and compile for resident TP=2 TrellisMX."""
+    """Cap Ignition's integrated host headroom during tuning and compile on tight > 64 GiB UMA ranks."""
     props = torch.cuda.get_device_properties(device)
-    if not (
-        props.is_integrated
-        and getattr(props, "total_memory", 0) > (64 << 30)
-        and is_trellismx
-        and world_size == 2
-    ):
+    cap_bytes = None
+    if props.is_integrated and getattr(props, "total_memory", 0) > (64 << 30):
+        if is_trellismx and world_size == 2:
+            cap_bytes = _TIGHT_INTEGRATED_TRELLISMX_HEADROOM_BYTES
+        elif not is_trellismx and not tiered_offload and world_size == 3:
+            cap_bytes = _TIGHT_INTEGRATED_TP3_HEADROOM_BYTES
+    if cap_bytes is None:
         yield
         return
     from ignition.preparation import host_memory as _host_memory
@@ -3186,9 +3188,7 @@ def _tuning_headroom_scope(
     prev_headroom = _host_memory._HEADROOM_BYTES
     release_unused()
     torch.cuda.empty_cache()
-    _host_memory._HEADROOM_BYTES = min(
-        prev_headroom, _TIGHT_INTEGRATED_TRELLISMX_HEADROOM_BYTES
-    )
+    _host_memory._HEADROOM_BYTES = min(prev_headroom, cap_bytes)
     try:
         yield
     finally:
@@ -4654,6 +4654,7 @@ def _prepare_rank_impl(
             device,
             world_size=shard.world_size,
             is_trellismx=is_trellismx,
+            tiered_offload=bool(config.tiered_moe_offload.enabled),
         )
         with _defer_declaration_scratch(device, decoder_scratch_pools, deferred_vision_pool), growth_scope:
             with (

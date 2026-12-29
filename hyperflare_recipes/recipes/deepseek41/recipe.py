@@ -947,6 +947,7 @@ class DeepSeek41Parameters(RecipeParameters):
             and context.world_size == 3
             and self.expert_scale_compression.encoding == "csf"
             and _trellismx_sidecar_bytes(context.checkpoint) is None
+            and not (context.gpus and any(getattr(gpu, "integrated", False) for gpu in context.gpus))
             and self.resolve_policy(context).memory.tight_vram_export
         ):
             # TP=3 all-resident (HOT=384) CSF MXFP4 with tight_vram_export (96 GiB SM120

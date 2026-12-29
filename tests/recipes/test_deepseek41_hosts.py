@@ -538,7 +538,23 @@ def test_deepseek41_roce_sm121_tp2_trellismx_policy():
     assert pol_no_vp.decode.context_side_stream is False
     assert pol_no_vp.decode.vocab_fused_summary is False
 
-    # Existing policies remain unchanged outside SM121 RoCE resident TP=2 TrellisMX.
+    # SM121 RoCE resident TP=3 (~96 GiB/rank) shares tight preparation hooks while keeping MXFP4 schedules.
+    pol_roce_tp3 = DeepSeek41TP3Policy.resolve(
+        world_size=3,
+        prefill_chunk_size=6144,
+        is_roce=True,
+        is_sm121=True,
+        trellismx=False,
+    )
+    assert pol_roce_tp3.memory.tight_vram_export is True
+    assert pol_roce_tp3.memory.indexer_bench_mib == 32
+    assert pol_roce_tp3.memory.unmap_dynamic_during_compile is True
+    assert pol_roce_tp3.memory.tuning_growth_mib is None
+    assert pol_roce_tp3.memory.compiler_worker_device_bytes is None
+    assert pol_roce_tp3.prefill.async_csf_decode is True
+    assert pol_roce_tp3.prefill.prefill_strided_ffn_a is True
+
+    # Existing policies remain unchanged outside SM121 RoCE resident TP=2 TrellisMX and TP=3.
     pol_roce_tp4 = DeepSeek41TP3Policy.resolve(
         world_size=4,
         prefill_chunk_size=8192,
@@ -547,6 +563,8 @@ def test_deepseek41_roce_sm121_tp2_trellismx_policy():
         trellismx=False,
     )
     assert pol_roce_tp4.memory.tight_vram_export is False
+    assert pol_roce_tp4.memory.indexer_bench_mib == 96
+    assert pol_roce_tp4.memory.unmap_dynamic_during_compile is False
     assert pol_roce_tp4.prefill.async_csf_decode is True
 
     pol_pcie_tmx = DeepSeek41TP3Policy.resolve(
@@ -622,16 +640,33 @@ def test_deepseek41_tuning_headroom_scope(monkeypatch):
             raise RuntimeError("boom")
     assert host_memory._HEADROOM_BYTES == original_headroom
 
-    # Non-matching devices, quantization modes, or world sizes leave _HEADROOM_BYTES untouched.
-    for props, is_tmx, world in (
-        (gb10, False, 2),
-        (gb10, True, 3),
-        (gb10, True, 1),
-        (small_soc, True, 2),
-        (discrete, True, 2),
+    # Resident TP=3 on > 64 GiB integrated GPUs caps headroom at 4 GiB (leaving ~3 GiB usable at 7 GiB free).
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _device: gb10)
+    with bootstrap._tuning_growth_scope(0, is_exl3=False, is_trellismx=False, world_size=3):
+        assert host_memory.candidate_scratch_limit(0) == 0
+        with bootstrap._tuning_headroom_scope(0, is_trellismx=False, world_size=3):
+            assert host_memory._HEADROOM_BYTES == (4 << 30)
+            assert host_memory.candidate_scratch_limit(0) == (3 << 30)
+            _, race = host_memory.tuning_limits(0, 2)
+            assert race == (3 << 30) // 4
+        assert host_memory._HEADROOM_BYTES == original_headroom
+
+    # Non-matching devices, quantization modes, offload modes, or world sizes leave _HEADROOM_BYTES untouched.
+    for props, is_tmx, world, offload in (
+        (gb10, False, 2, False),
+        (gb10, False, 4, False),
+        (gb10, False, 3, True),
+        (gb10, True, 3, False),
+        (gb10, True, 1, False),
+        (small_soc, True, 2, False),
+        (small_soc, False, 3, False),
+        (discrete, True, 2, False),
+        (discrete, False, 3, False),
     ):
         monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _device, p=props: p)
-        with bootstrap._tuning_headroom_scope(0, is_trellismx=is_tmx, world_size=world):
+        with bootstrap._tuning_headroom_scope(
+            0, is_trellismx=is_tmx, world_size=world, tiered_offload=offload
+        ):
             assert host_memory._HEADROOM_BYTES == original_headroom
 
 
