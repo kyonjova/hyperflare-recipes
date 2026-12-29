@@ -504,6 +504,9 @@ class _State:
                         q.post_norm_eps,
                     )
             else:
+                prefill_sms = int(get_active_sm_count(output.device))
+                if 0 < q.compute_sm_count < prefill_sms:
+                    prefill_sms = q.compute_sm_count
                 mod.run_prefill_down(
                     w_hbm,
                     w_host,
@@ -523,6 +526,7 @@ class _State:
                     q.prefill_block_m,
                     q.post_norm_eps,
                     ws.v_buf,
+                    prefill_sms,
                 )
 
 

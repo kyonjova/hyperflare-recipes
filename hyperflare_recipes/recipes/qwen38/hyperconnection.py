@@ -102,28 +102,30 @@ def supports_sm121_hc_mxfp8_layer01(
     lowrank: int,
     device: torch.device,
 ) -> bool:
-    """Return True when Layer 0/1 SM121 H=2048, R=256 HC-MXFP8 fusion geometry matches."""
+    """Return True when Layer 0/1 SM121 HC-MXFP8 fusion geometry matches measured win bounds."""
     from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
 
-    return (
-        _is_sm121(device)
-        and tokens >= 512
-        and tokens % 128 == 0
-        and hidden_size == 2048
-        and lowrank == 256
-    )
+    if not _is_sm121(device) or tokens % 128 != 0:
+        return False
+    if (hidden_size, lowrank) == (2048, 256):
+        return tokens >= 512
+    if (hidden_size, lowrank) == (2560, 320):
+        return tokens >= 2048
+    return False
 
 
 def embed_down_weff(module: torch.nn.Module) -> torch.Tensor:
-    """Retain one persistent BF16 folded [260, H] W_eff per immutable layer-0 mixer."""
+    """Retain one persistent BF16 folded [lowrank + 4, H] W_eff per immutable layer-0 mixer."""
     gain = normalization_gain(module)
     down_weight = packed_down_projection(module)
     device = gain.device
     cached = getattr(module, "_flare_embed_down_weff", None)
     if cached is None or cached.device != device:
         hidden_size = module.hidden_size
+        lowrank = int(module.input_mix_weight_down.weight.shape[0])
+        down_rows = lowrank + 4
         weff = (
-            down_weight[:260].float().view(260, 4, hidden_size)
+            down_weight[:down_rows].float().view(down_rows, 4, hidden_size)
             * gain.view(1, 4, hidden_size)
         ).sum(dim=1).to(torch.bfloat16).contiguous()
         cached = persistent_copy(weff)
@@ -151,7 +153,7 @@ class HyperconnectionScratch:
     @classmethod
     def allocate(cls, tokens: int, device: torch.device, *, projected=None,
                  block_input=None, lowrank: int = 320, hidden_size: int = 2560,
-                 full_lowrank: int | None = None) -> HyperconnectionScratch:
+                 full_lowrank: int | None = None, buffers=None) -> HyperconnectionScratch:
         if tokens <= 0:
             raise ValueError("hyperconnection token capacity must be positive")
         if hidden_size not in (2048, 2560):
@@ -163,6 +165,8 @@ class HyperconnectionScratch:
             raise ValueError(f"Qwen hyperconnection lowrank must be in {valid_lowranks}")
         residual_width = 4 * hidden_size
         def zeros(width):
+            if buffers is not None:
+                return buffers.zeros((tokens, width), torch.bfloat16)
             return torch.zeros((tokens, width), device=device, dtype=torch.bfloat16)
         normalized = zeros(residual_width)
         projected = zeros((lowrank + 4 + 15) // 16 * 16) if projected is None else projected
@@ -730,7 +734,7 @@ class PreparedHyperconnection:
             or not isinstance(self.gate, PreparedHyperconnectionGate)
             or not self.gate.outputs_mxfp8
             or self.down.weight.ndim != 2
-            or self.down.weight.shape[0] < 260
+            or self.down.weight.shape[0] < self.lowrank + 4
             or self.down.weight.shape[1] != 4 * self.hidden_size
             or self.down.weight.dtype != torch.bfloat16
             or not self.down.weight.is_contiguous()

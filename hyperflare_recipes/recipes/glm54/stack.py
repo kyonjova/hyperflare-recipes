@@ -819,15 +819,20 @@ class DecoderScratch:
         logit_rows: int | None = None,
         dcp_size: int = 1,
         empty: bool = False,
+        buffers=None,
     ) -> DecoderScratch:
         if type(sample_rows) is not int or not 0 < sample_rows <= tokens:
             raise ValueError("GLM-5.4 sampling capacity must be positive and fit within token capacity")
         full_logit_rows = sample_rows if logit_rows is None else logit_rows
         if type(full_logit_rows) is not int or not 0 <= full_logit_rows <= sample_rows:
             raise ValueError("GLM-5.4 full-logit capacity must be nonnegative and fit within sampling capacity")
+        if buffers is not None and empty:
+            raise ValueError("GLM-5.4 decoder scratch cannot combine GraphBuffers with empty=True")
         alloc = torch.empty if empty else torch.zeros
 
         def buf(*shape: int) -> torch.Tensor:
+            if buffers is not None:
+                return buffers.zeros(shape, torch.bfloat16)
             return alloc(shape, dtype=torch.bfloat16, device=device)
 
         dense_first, dense_last = shard.partition(dense_intermediate_size, alignment=32)
@@ -847,9 +852,10 @@ class DecoderScratch:
             has_swa=True,
             dcp_size=dcp_size,
             empty=empty,
+            buffers=buffers,
         )
-        dense = MLPScratch.allocate(tokens, HIDDEN_SIZE, local_dense, device)
-        moe = MoeScratch.allocate(tokens, shard.world_size, device)
+        dense = MLPScratch.allocate(tokens, HIDDEN_SIZE, local_dense, device, buffers=buffers)
+        moe = MoeScratch.allocate(tokens, shard.world_size, device, buffers=buffers)
         local_logits = buf(sample_rows, local_vocab)
         logits = local_logits if full_logit_rows == 0 else buf(full_logit_rows, vocab_size)
         return cls(

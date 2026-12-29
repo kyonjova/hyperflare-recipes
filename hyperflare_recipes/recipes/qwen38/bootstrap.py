@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
@@ -42,6 +44,7 @@ from hyperflare_recipes.components.collectives import (
     create_prefill_dma_all_reduce_runtime,
     create_result_broadcast_runtime,
     one_shot_all_reduce_tokens,
+    release_preparation_session_owners,
 )
 from ignition.components.capacity import speculative_token_capacity, batch_capacities, request_capacity, serving_modes
 from hyperflare_recipes.components.grammar_delivery import attach_recipe_grammar_delivery
@@ -79,7 +82,7 @@ from .qsa_sharded import (
     sharded_decode_max_rows,
     sharded_prefill_max_rows,
 )
-from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.scratch import GraphBufferPool, ScratchArena
 from ignition.progress import phase
 
 from .draft_config import draft_spec
@@ -1075,12 +1078,6 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 device, context=config.context, tokens=config.token_capacity, capacity=slots,
                 steering=has_steering, vision=has_vision,
             )
-            scratch = DecoderScratch.allocate(config.token_capacity, device, sample_rows=sample_rows,
-                world_size=shard.world_size,
-                hyperconnection_lowrank=g.hc_lowrank // shard.world_size if config.shard_hyperconnections else g.hc_lowrank,
-                geometry=g,
-                pack_gdn_ba=any("in_proj_qkvzba" in layer.attention for layer in weights.layers),
-                pack_router_and_gate=any(layer.moe.router_and_gate is not None for layer in weights.layers))
             workspaces = ScratchArena(device, overlap=config.stream_overlap)
             text_config = weights.tree.config.text_config
             _validate_rotary_context(text_config, config.context, device, geometry=g)
@@ -1123,7 +1120,31 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 else None
             )
             vision_inputs = VisionInputs.allocate(device) if has_vision else None
-            vision_scratch = {}
+            # VisionScratch holds only BF16 declaration buffers and is consumed exclusively
+            # by vision graphs, while DecoderScratch occupies a single cursor so non-BF16
+            # priming metadata (QSAScratch.selected_positions, RouterScratch) and paired
+            # hyperconnection operands remain mutually disjoint. Allocating VisionScratch
+            # first seeds the largest contiguous BF16 chunks so DecoderScratch packs into
+            # them. Both structures are functionalized and retired via scratch_pool().
+            graph_buffers = GraphBufferPool(device, chunk_bytes=2 << 20)
+            decoder_buffers = graph_buffers.cursor()
+            scratch_pool = contextlib.nullcontext() if core_storage is None else core_storage.scratch_pool()
+            vision_storage = None
+            with scratch_pool:
+                if has_vision:
+                    vision_storage = VisionScratch.allocate(
+                        16384, device, out_hidden_size=g.vision_out_hidden_size,
+                        buffers=graph_buffers.cursor(),
+                    )
+                scratch = DecoderScratch.allocate(
+                    config.token_capacity, device, sample_rows=sample_rows,
+                    world_size=shard.world_size,
+                    hyperconnection_lowrank=g.hc_lowrank // shard.world_size if config.shard_hyperconnections else g.hc_lowrank,
+                    geometry=g,
+                    pack_gdn_ba=any("in_proj_qkvzba" in layer.attention for layer in weights.layers),
+                    pack_router_and_gate=any(layer.moe.router_and_gate is not None for layer in weights.layers),
+                    buffers=decoder_buffers,
+                )
             lookahead_inputs = (
                 LookaheadInputs.allocate(config.prefill_chunk_size, config.request_capacity, device)
                 if table.prefetch_mailbox is not None else None
@@ -1196,11 +1217,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 stage.update(advance=1)
 
             if has_vision:
+                assert vision_storage is not None
                 vision_fields = (*vision_inputs.__dataclass_fields__, "vision_feature_slot")
                 for capacity in (16384, 4096, 1024, 256):
-                    s = vision_scratch[capacity] = VisionScratch.allocate(
-                        capacity, device, out_hidden_size=g.vision_out_hidden_size,
-                    )
+                    s = vision_storage.rows(capacity)
                     handoff = PreparedVisionHandoff(vision_inputs, features, requests, s.output, completion, frame, sequence,
                                                    pixels=s.patches)
                     handoff.prepare()
@@ -1371,11 +1391,16 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             progress=progress, core_storage=core_storage, report=report,
         )
         workspaces.release_preparation()
-        scratch = s = None
-        vision_scratch.clear()
+        scratch = s = vision_storage = None
+        decoder_buffers = graph_buffers = None
         if config.mixed_shapes:
             owners.remove(mixed_scratch)
             mixed_scratch = None
+        release_preparation_session_owners(session)
+        gc.collect()
+        torch.cuda.empty_cache()
+        if core_storage is not None:
+            scratch_pool.retire()
         report(f"selected prepared kernels: {tuning['selection_counts']}")
         stream = torch.cuda.Stream(device=device)
         graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id

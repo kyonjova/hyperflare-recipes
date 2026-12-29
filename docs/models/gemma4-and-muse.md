@@ -11,7 +11,22 @@
     (48.1 GiB), `gemma-4-26b-a4b-nvfp4` (`nvidia/`, 17.5 GiB), `gemma-4-31b`
     (58.3 GiB), `gemma-4-31b-nvfp4` (`nvidia/`, 30.4 GiB). Set
     `--image-concurrency` up to `max_concurrency` or use `--language-model-only`
-    to omit the tower and reclaim KV capacity.
+    to omit the vision tower and reclaim KV capacity.
+  - Audio enabled by default: `gemma-4-e2b`, `gemma-4-e4b`, and
+    `gemma-4-e4b-nvfp4` include the 12-layer, 1,024-dimensional BF16
+    clipped-linear USM Conformer audio encoder and `embed_audio` projection for
+    `/v1/audio/transcriptions` and `/v1/audio/translations` alongside
+    chat/vision/tools/reasoning (16 kHz mono up to 30 s / 750 soft tokens). Pass
+    `--no-audio` to omit the audio tower independently of
+    `--language-model-only`. On SM120 (RTX PRO 6000 Blackwell), `gemma-4-e2b`
+    (`3e22461f`) passes real-checkpoint Hugging Face mel-frontend parity
+    (`max_abs_diff = 0.01563`), `ignition export` (`32` graphs / `9.6 GiB`
+    audio-enabled vs `31` graphs / `9.0 GiB` with `--no-audio`, `--no-mtp`),
+    and live `flare run` serving across `/v1/audio/transcriptions` (`json`,
+    `text`, `verbose_json`, SSE delta/done parity, `prompt`),
+    `/v1/audio/translations`, hybrid `/v1/chat/completions`, and `--no-audio`
+    HTTP 400 rejection; real-checkpoint qualification for `gemma-4-e4b` and
+    `gemma-4-e4b-nvfp4` remains open in `docs/TODO.txt`.
   - Text-only: `gemma-4-12b` (22.3 GiB) and `gemma-4-12b-nvfp4` (`unsloth/`,
     8.7 GiB). The unified tower (`gemma4_unified_vision`) is not implemented;
     these checkpoints reject `--image-concurrency`.
@@ -19,14 +34,14 @@
   tower with checkpoint clipping bounds before and after each attention and
   MLP projection. Pooled features go directly to the multimodal embedder, and
   text attention stays causal (`use_bidirectional_attention` is unset) while
-  per-layer input embeddings look up `pad_token_id` at image positions and
-  project the injected image features. The 27-block, 1,152-dimensional 26B-A4B
-  and 31B towers instead standardize pooled features, do not clip projections,
-  and apply bidirectional image-span attention. On SM120, `gemma-4-e2b` passes
-  real-checkpoint Hugging Face encoder parity, `ignition export` (`35` graphs
-  including `5` vision graphs), and live `flare run` multimodal serving;
-  real-checkpoint qualification for `gemma-4-e4b` and `gemma-4-e4b-nvfp4`
-  remains open.
+  per-layer input embeddings look up `pad_token_id` at image and audio positions
+  and project the injected multimodal features. The 27-block, 1,152-dimensional
+  26B-A4B and 31B towers instead standardize pooled features, do not clip
+  projections, and apply bidirectional image-span attention. On SM120,
+  `gemma-4-e2b` passes real-checkpoint Hugging Face vision encoder parity,
+  `ignition export --no-audio` (`35` graphs including `5` vision graphs), and live
+  `flare run` multimodal vision and audio serving; real-checkpoint qualification
+  for `gemma-4-e4b` and `gemma-4-e4b-nvfp4` remains open.
 - **Speculation:** Rectangular verification defaulting to 5 drafts (max 7) with
   `google/gemma-4-*-it-assistant` (pinned in
   `hyperflare_recipes/recipes/gemma4/config.py`, or local `assistant/`
@@ -71,26 +86,58 @@
   pages during planning and serving), 128-token pages, concurrency 4 (up to 32),
   2,048-token prefill chunks, and `--prompt-logprobs`. Sampling follows the
   model card (`temperature=1.0`, `top_p=0.95`, `top_k=64`).
-- **Text precision and KV storage:** Target text layers use `W4A16_NVFP4`
-  attention/output projections, `NVFP4` (W4A4) SwiGLU MLPs, and BF16 embeddings
-  expanded on load. Each continuation stores 39 circular sliding windows of
-  2,048 tokens; the 13 global NoPE layers use 128-token paged KV storage.
+- **Text precision and KV storage:** Target text layers support both
+  `W4A16_NVFP4` and `MXFP8` (`weight_scale` or `weight_scale_inv`) attention
+  and output projections, `NVFP4` (W4A4) SwiGLU MLPs, `W4A16_NVFP4`/`NVFP4`
+  (expanded on load) or unquantized `BF16` embeddings, and `W4A16_NVFP4`,
+  `MXFP8`, native per-tensor `FP8`, or unquantized `BF16` `lm_head`. When the
+  checkpoint stores an unquantized `BF16` `lm_head`, `--online-mxfp8` repacks
+  `lm_head` to `MXFP8` on load (leaving the DFlash2 draft body unchanged);
+  native per-tensor `FP8` `lm_head` checkpoints (such as
+  `original-el8/Muse-Glimmer-1.5-30B-NVFP4-MXFP8-QAD` rev `b65c2b7376`,
+  qualified at TP2 on SM121 with FP8 KV, vision, and DFlash2 without
+  `--online-mxfp8`) load directly via `TensorFP8Weight`. With DFlash2 enabled,
+  opt-in `--draft-head-quantization {nvfp4,mxfp8}` builds a separate quantized
+  proposal head for `PreparedDraft` while keeping target `lm_head` verification
+  untouched (`nvfp4` applies to `BF16`, `MXFP8`, and native per-tensor `FP8`
+  target heads and adds `~721 MiB / world_size` persistent VRAM; `mxfp8` applies
+  to unquantized `BF16` target heads without `--online-mxfp8` and adds
+  `~1.3 GiB / world_size`). `--draft-head-quantization nvfp4` from a native
+  per-tensor `FP8` `lm_head` is verified on SM121 TP2 (unit/CUDA parity,
+  offline real-hidden-state acceptance, and combined-stack exported-core
+  serving); `--draft-head-quantization mxfp8` is unit- and SM121 CUDA-tested
+  but not yet live-served on exported cores. Each
+  continuation stores 39 circular sliding windows of 2,048 tokens; the 13
+  global NoPE layers use 128-token paged KV storage.
   `--kv-cache-dtype {fp8,bf16}` selects FP8 E4M3 (default: 60 MiB/row with
   DFlash2, 851,968 B/page at TP1) or BF16 (100 MiB/row with DFlash2,
-  1,703,936 B/page at TP1).
+  1,703,936 B/page at TP1). When the checkpoint sets
+  `kv_cache_quant_algo="FP8"`, required paired per-layer `k_scale`/`v_scale`
+  tensors are applied in paged KV writes, paged attention, and sliding-window
+  staging/commit (and bypassed under `--kv-cache-dtype bf16`). Two-host TP2
+  SM121 (2× GB10) qualification covers mixed-precision MXFP8/BF16 export
+  (`original-el8/Muse-Glimmer-1.5-30B-NVFP4-MXFP8-QAD`) with `--online-mxfp8`,
+  calibrated FP8 KV, 50-layer MXFP8 vision, 15-token DFlash2 (`--include-no-mtp`),
+  and `--steering-sidecar`, followed by live `flare run` serving.
 - **Multimodal vision (`PATCH_MERGE_IMAGE_PREPARATION` + `BRACKETED_IMAGE_LAYOUT`):**
   Prepares the 50-layer windowed/global vision tower (`MXFP8` attention and
-  `mlp.fc2`, `W4A16_NVFP4` `mlp.fc1`, BF16 patch embedder with `(T,C)->(C,T)`
+  `mlp.fc2`, `W4A16_NVFP4` or `MXFP8` `mlp.fc1`, BF16 patch embedder with `(T,C)->(C,T)`
   column permutation, GELU adapter, text-space projection, and weightless
   perception RMSNorm) with on-GPU 32×32 bilinear position-embedding
   interpolation and 32×32-patch window partitioning across capacities
   `1024`, `4096`, and `16384` (up to 4 images of 4,096 merged tokens per
   request). Pass `--language-model-only` to omit the vision encoder and arena.
 - **Speculation (`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant@29586efd`):**
-  5-layer `W4A16_NVFP4` DFlash2 draft (resolved from a co-located `assistant/`
-  directory when present, otherwise downloaded at its pinned revision) tapping
-  layers 1/13/25/37/49 with 2,048-token FP8 sliding windows; defaults to 7 draft
-  tokens (up to 15), 64 packed target rows, and 16 speculative graphs.
+  5-layer `W4A16_NVFP4` or unquantized `BF16` DFlash2 draft (resolved from a
+  co-located `assistant/` directory when present, otherwise downloaded at its
+  pinned `W4A16_NVFP4` revision) tapping layers 1/13/25/37/49 with 2,048-token
+  FP8 sliding windows; defaults to 7 draft tokens (up to 15), 64 packed target
+  rows, and 16 speculative graphs. Checkpoint precision (including TP-sharded
+  BF16 grouped-convolution projections) is preserved by default; passing
+  `--draft-body-quantization nvfp4` online MSE-NVFP4 quantizes unquantized BF16
+  draft linear layers and replicates NVFP4-quantized grouped-convolution
+  projections across ranks (62.3 MB/rank across all 10 convs, eliminating the
+  10 per-round TP2 conv AllGathers).
 - **Template and reasoning:** Applies
   `hyperflare_recipes/recipes/muse_glimmer/assets/chat_template.patch.json`;
   supports recipient headers (`self` reasoning, `commentary`/`user` content),

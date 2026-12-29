@@ -116,6 +116,8 @@ _TP3_PREFILL_LADDERS: dict[int, tuple[int, ...]] = {
 # Default encoder-only skip-suffix capacities for TP=3 chunks.
 SKIP_SUFFIX_DEFAULT: tuple[int, ...] = (3072, 3584, 4096)
 
+TRELLISMX_DUO_LAYOUTS: tuple[str, ...] = ("local512",)
+
 
 def default_tp3_prefill_ladder(chunk_size: int) -> tuple[int, ...] | None:
     """Return the compact prefill ladder for a TP=3 chunk size, or None for default ladder."""
@@ -179,8 +181,9 @@ def _trellismx_host_staging_kwargs(
     use_dspark_markov: bool,
     use_vp: bool,
     shard_host_embed: bool,
+    use_duo: bool,
 ) -> dict[str, Any]:
-    """Shared host-staging placement fields for TrellisMX resident and offload policies."""
+    """Shared host-staging and DUO layout fields for TrellisMX resident and offload policies."""
     return {
         "embed_host": True,
         "embed_rows": True,
@@ -195,6 +198,8 @@ def _trellismx_host_staging_kwargs(
         "markov_stage_rows": use_dspark_markov and use_vp,
         "engram_staging_host": True,
         "admission_histogram_host": True,
+        "engram_full_projection": not use_duo,
+        "indexer_bench_mib": 32 if use_duo else 96,
     }
 
 
@@ -345,6 +350,17 @@ class MemoryPlacementPolicy:
             total += VISION_ARENA_BYTES
         return total
 
+    def planner_host_offload_credit(
+        self, world_size: int | None, *, per_rank_checkpoint_only: bool = False
+    ) -> int:
+        """Return per-rank planner weight credit for host-parked tensors."""
+        if per_rank_checkpoint_only and world_size is not None:
+            # base_weights_bytes() divides checkpoint device_bytes by world_size; credit
+            # only the parked checkpoint share per rank (excluding runtime vision arena).
+            checkpoint_bytes = self.host_offload_bytes - (VISION_ARENA_BYTES if self.vision_arena_host else 0)
+            return checkpoint_bytes // world_size
+        return self.host_offload_bytes
+
 
 @dataclass(frozen=True)
 class PrefillSchedulePolicy:
@@ -411,6 +427,7 @@ class PrefillSchedulePolicy:
     defer_l0_engram_blk0: bool = False
     split_wo_wait: bool = False
     wo_micro_chunk: bool = False
+    roce_asym_half_attn: bool = False
 
     # Streamed sharded Engram prefill.
     engram_proj_stream_dual: bool = False
@@ -794,6 +811,69 @@ def validate_dcp_topology(
     return resolved
 
 
+def validate_trellismx_duo_layout(
+    *,
+    trellismx_duo_layout: str | None,
+    world_size: int | None = None,
+    trellismx: bool = False,
+    is_exl3: bool = False,
+    is_dfly2: bool = False,
+    is_sm103: bool = False,
+    is_sm121: bool = False,
+    is_roce: bool = False,
+    is_discrete_sm120: bool = True,
+    tiered_offload: bool = False,
+    allow_tp1: bool = False,
+    lcm_shards: int | None = None,
+    row_shard_prefill: bool = False,
+    row_shard_attention: bool = False,
+    prefill_chunk_size: int | None = None,
+    error_cls: type[Exception] = ValueError,
+) -> str | None:
+    """Validate DeepSeek V4.1 TrellisMX DUO layout constraints across recipe, policy, and bootstrap."""
+    if trellismx_duo_layout is None:
+        return None
+    if trellismx_duo_layout not in TRELLISMX_DUO_LAYOUTS:
+        raise error_cls(
+            f"trellismx_duo_layout must be one of {TRELLISMX_DUO_LAYOUTS} or None, got {trellismx_duo_layout!r}"
+        )
+    if is_exl3:
+        raise error_cls("--trellismx-duo-layout is not supported for DeepSeek V4.1 EXL3 checkpoints")
+    if not trellismx:
+        raise error_cls("--trellismx-duo-layout requires a TrellisMX checkpoint")
+    if is_dfly2:
+        raise error_cls("--trellismx-duo-layout is not supported with --speculative-method dfly2")
+    if is_sm103 or is_sm121 or is_roce or not is_discrete_sm120:
+        raise error_cls(
+            "--trellismx-duo-layout is supported only on single-host discrete SM120 GPUs"
+        )
+    if world_size is not None:
+        world = int(world_size)
+        if world > 2 or (world == 1 and not (tiered_offload or allow_tp1)):
+            raise error_cls(
+                f"--trellismx-duo-layout supports TP=1 offload or TP=2 (got TP={world})"
+            )
+    if lcm_shards is not None:
+        resolved_lcm = int(lcm_shards)
+        standalone_tp1 = (world_size is None or int(world_size) == 1) and (tiered_offload or allow_tp1)
+        if resolved_lcm != 2 and not (standalone_tp1 and resolved_lcm == 1):
+            raise error_cls(
+                f"--trellismx-duo-layout requires LCM=2 when unified LCM sharding is set (got lcm_shards={lcm_shards})"
+            )
+    if row_shard_prefill or row_shard_attention:
+        raise error_cls(
+            f"--trellismx-duo-layout {trellismx_duo_layout} cannot accompany --row-shard-prefill or --row-shard-attention"
+        )
+    if prefill_chunk_size is not None:
+        chunk = int(prefill_chunk_size)
+        if chunk > 512 and chunk % 512 != 0:
+            raise error_cls(
+                f"--trellismx-duo-layout {trellismx_duo_layout} requires --prefill-chunk-size <= 512 or a multiple of 512 "
+                f"(got {chunk})"
+            )
+    return trellismx_duo_layout
+
+
 @dataclass(frozen=True)
 class DeepSeek41TP3Policy:
     """Unified typed policy governing DeepSeek-V4.1 memory, prefill, and decode behavior."""
@@ -821,6 +901,7 @@ class DeepSeek41TP3Policy:
     resident_budget_bytes: int | None = None
     tiered_offload: bool = False
     dcp_degree: int = 1
+    trellismx_duo_layout: str | None = None
 
     def __post_init__(self) -> None:
         validate_dcp_degree(self.dcp_degree, allow_none=False)
@@ -852,12 +933,16 @@ class DeepSeek41TP3Policy:
         is_sm103: bool = False,
         is_sm121: bool = False,
         is_roce: bool = False,
+        is_discrete_sm120: bool = True,
         tiered_offload: bool = False,
         shared_extents: bool = False,
         multi_tp: bool = False,
+        lcm_shards: int | None = None,
         trellismx: bool = False,
+        is_exl3: bool = False,
         dcp: bool = False,
         dcp_degree: int | None = None,
+        trellismx_duo_layout: str | None = None,
         speculative_graph_budget: int = 64,
         resident_budget_bytes: int | None = None,
         staged_compile: bool = True,
@@ -865,6 +950,26 @@ class DeepSeek41TP3Policy:
         """Automatically resolve optimal SM120 / TP=1..4 (MXFP4 & TrellisMX) policies from topology & flags."""
         world = int(world_size)
         chunk = int(prefill_chunk_size)
+        use_duo = (
+            validate_trellismx_duo_layout(
+                trellismx_duo_layout=trellismx_duo_layout,
+                world_size=world,
+                trellismx=trellismx,
+                is_exl3=is_exl3,
+                is_dfly2=is_dfly2,
+                is_sm103=is_sm103,
+                is_sm121=is_sm121,
+                is_roce=is_roce,
+                is_discrete_sm120=is_discrete_sm120,
+                tiered_offload=tiered_offload,
+                lcm_shards=lcm_shards,
+                row_shard_prefill=row_shard_prefill,
+                row_shard_attention=row_shard_attention,
+                prefill_chunk_size=chunk,
+                error_cls=ValueError,
+            )
+            is not None
+        )
         resolved_dcp_degree = validate_dcp_topology(
             dcp=dcp,
             dcp_degree=dcp_degree,
@@ -894,6 +999,14 @@ class DeepSeek41TP3Policy:
             and not tiered_offload
             and not trellismx
             and world in (3, 4)
+        )
+        is_roce_sm121_trellismx = bool(
+            is_roce
+            and is_sm121
+            and not is_sm103
+            and not tiered_offload
+            and trellismx
+            and world == 2
         )
         is_trellismx_pcie = not is_sm103 and not is_roce and bool(trellismx)
         is_trellismx_resident = is_trellismx_pcie and not tiered_offload
@@ -1031,7 +1144,7 @@ class DeepSeek41TP3Policy:
 
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
-                prune_wide_p64=True,
+                prune_wide_p64=False,
                 fuse_decode_prologue=True,
                 rotary_once=True,
                 glue_pass2=True,
@@ -1194,7 +1307,7 @@ class DeepSeek41TP3Policy:
                 dcp_degree=dcp_degree,
             )
 
-        if is_roce_sm121_resident:
+        if is_roce_sm121_resident or is_roce_sm121_trellismx:
             use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
             memory = MemoryPlacementPolicy(
@@ -1211,6 +1324,9 @@ class DeepSeek41TP3Policy:
                 engram_single_chunk_decode=True,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
+                tight_vram_export=is_roce_sm121_trellismx,
+                indexer_bench_mib=32 if is_roce_sm121_trellismx else 96,
+                unmap_dynamic_during_compile=is_roce_sm121_trellismx,
             )
             prefill = PrefillSchedulePolicy(
                 staged_compile=False,
@@ -1219,9 +1335,10 @@ class DeepSeek41TP3Policy:
                 index_side_prefill=True,
                 prefill_shared_overlap=True,
                 prefill_shared_preinit_scatter=True,
-                prefill_strided_ffn_a=True,
-                async_csf_decode=True,
+                prefill_strided_ffn_a=not is_roce_sm121_trellismx,
+                async_csf_decode=not is_roce_sm121_trellismx,
                 wo_micro_chunk=True,
+                roce_asym_half_attn=bool(row_shard_prefill and row_shard_attention),
             )
             decode = DecodeFusionPolicy(
                 spec_graph_budget=int(speculative_graph_budget),
@@ -1264,17 +1381,15 @@ class DeepSeek41TP3Policy:
                 dcp_degree=dcp_degree,
             )
 
+        engram_chunk_rows = 512 if use_duo else 0
         if is_trellismx_resident:
             use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
             sharded = world > 1
             use_rsa = bool(sharded and row_shard_prefill and row_shard_attention)
             use_rs = bool(sharded and row_shard_prefill and stream_overlap)
-            # Standalone non-unified TP=2 resident (2.35 bpw on 2x96 GiB) can use zero-rep
-            # attention when --row-shard-attention is explicitly enabled; unified multi-TP /
-            # shared-extent exports keep zero_rep_attention=False & weight_prepack=False so
-            # LCM weight layouts and fingerprints remain 100% identical across TP=1/2/3.
-            use_tp2_zra = bool(world == 2 and use_rsa and not shared_extents and not multi_tp)
+            # Zero-replication attention changes the weight layout and requires standalone TP2.
+            use_tp2_zra = world == 2 and use_rsa and not shared_extents and not multi_tp and not use_duo
             rs_stage_max = 2 * world * 1024 if sharded else 0
             tmx_ladder = default_trellismx_prefill_ladder(chunk, world_size=world)
             tmx_skip_suffix = default_trellismx_skip_suffix(chunk, world_size=world)
@@ -1288,7 +1403,8 @@ class DeepSeek41TP3Policy:
                 **_trellismx_host_staging_kwargs(
                     use_dspark_markov=use_dspark_markov,
                     use_vp=use_vp,
-                    shard_host_embed=use_rs,
+                    shard_host_embed=use_rs and not use_duo,
+                    use_duo=use_duo,
                 ),
                 share_engram_token_map=True,
                 trim_vocab_gather=use_vp,
@@ -1297,13 +1413,12 @@ class DeepSeek41TP3Policy:
                 share_engram_residual=True,
                 zero_rep_attention=use_tp2_zra,
                 rep_wob=False,
-                engram_projection_gather=False,
-                engram_full_projection=True,
                 peer_slab=sharded,
                 compact_oneshot=sharded,
                 engram_single_chunk_decode=True,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
+                tight_vram_export=use_duo,
             )
             prefill = PrefillSchedulePolicy(
                 prefill_dma=sharded,
@@ -1343,7 +1458,7 @@ class DeepSeek41TP3Policy:
                 decollide_engram1_mlp0=use_rs,
                 fix_l14_engram_overlap=use_rs,
                 engram_prefill_chunk_rows=rs_stage_max if rs_stage_max > 0 else 6144,
-                engram_chunk_rows=0,
+                engram_chunk_rows=engram_chunk_rows,
                 engram_split_mb_pool=use_rs,
                 overlap_l1_engram_w4a8=use_rs,
                 hoist_kv_engram_dma=use_rsa,
@@ -1401,6 +1516,7 @@ class DeepSeek41TP3Policy:
                 decode=decode,
                 resident_budget_bytes=resident_budget_bytes,
                 dcp_degree=dcp_degree,
+                trellismx_duo_layout=trellismx_duo_layout,
             )
 
         if is_trellismx_offload:
@@ -1414,6 +1530,7 @@ class DeepSeek41TP3Policy:
                     use_dspark_markov=use_dspark_markov,
                     use_vp=use_vp,
                     shard_host_embed=False,
+                    use_duo=use_duo,
                 ),
                 share_engram_token_map=True,
                 trim_vocab_gather=use_vp,
@@ -1422,8 +1539,6 @@ class DeepSeek41TP3Policy:
                 share_engram_residual=True,
                 zero_rep_attention=False,
                 rep_wob=False,
-                engram_projection_gather=False,
-                engram_full_projection=True,
                 peer_slab=sharded,
                 scratch_pool_split=8,
                 examples_pool_flush_bytes=16 << 20,
@@ -1436,6 +1551,7 @@ class DeepSeek41TP3Policy:
                 prefill_skip_suffix=tmx_skip_suffix,
                 index_side_prefill=True,
                 wo_micro_chunk=True,
+                engram_chunk_rows=engram_chunk_rows,
                 engram_lookup_mode="vec4",
                 engram_no_readiness_barrier=True,
                 staged_compile=bool(staged_compile),
@@ -1487,6 +1603,7 @@ class DeepSeek41TP3Policy:
                 resident_budget_bytes=resident_budget_bytes,
                 tiered_offload=True,
                 dcp_degree=dcp_degree,
+                trellismx_duo_layout=trellismx_duo_layout,
             )
 
         # Conservative baseline for SM103, cross-host RoCE, and non-TrellisMX offload/shared-extent entries.

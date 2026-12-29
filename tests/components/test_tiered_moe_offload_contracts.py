@@ -1141,6 +1141,7 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         trellismx_source: object = None
         policy: object = None
         is_sm121: object = None
+        online_mxfp8: bool = False
 
     def _fake_resolve(mode, weights, *, model_tag=None, hub_cache=None, include_default_knapsack=False):
         assert weights is None
@@ -1568,6 +1569,8 @@ def test_unified_resident_child_expands_scales_and_separates_checkpoint_extents(
         minimum_pages: int = 0
         expert_activation: str = "a16"
         expand_expert_scales: bool = False
+        online_mxfp8: bool = False
+        draft_snapshot: object = None
         chat_template: object = None
 
     monkeypatch.setattr(

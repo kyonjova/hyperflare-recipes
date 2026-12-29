@@ -485,6 +485,15 @@ def test_model_weights_replicated_attention_loading_and_misc_component_routing(m
     assert all(v["group"] == "misc" and v["storage"] == "stable" for v in rep_views)
     assert not any("replicated_attention" in name for name, *_ in declared_views(decl_off))
 
+    replicated_calls.clear()
+    gathered = ds_weights.ModelWeights.load(
+        manifest, "cpu", shard=TensorParallelShard(1, 4), row_shard_attention=True, zero_rep_attention=True,
+    )
+    assert not replicated_calls and gathered.replicated_attention is None
+    declared = declare_weights(gathered, components=("embedding", "norm", "head", "vision", "draft"))
+    assert [(v["name"], v["group"], v["storage"], v["element_bytes"], v["shape"], v["stride"])
+            for v in weight_payload_declaration(declared)["views"] if v["group"].startswith("layer-")] == layer_views_off
+
 
 def test_prepared_attention_shard_validation_and_rank_invariant_execution(monkeypatch):
     cfg = _qualified_model_config()
@@ -1117,10 +1126,7 @@ def test_prepared_decoder_row_shard_attention_layer_routing_and_kv_runtime(monke
         ds_bootstrap, "create_all_gather_runtime",
         lambda group, dev, *, max_rows, columns, ipc=None: ag_calls.append((max_rows, columns)) or f"ag_{max_rows}_{columns}",
     )
-    monkeypatch.setattr(
-        torch.cuda, "get_device_properties",
-        lambda dev: SimpleNamespace(multi_processor_count=188),
-    )
+    monkeypatch.setattr(ds_bootstrap, "get_active_sm_count", lambda _dev: 188)
     coord_local = SimpleNamespace(spans_hosts=False)
     coord_remote = SimpleNamespace(spans_hosts=True)
     storage = SimpleNamespace(peer_storage="ipc")

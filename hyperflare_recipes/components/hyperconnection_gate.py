@@ -855,13 +855,14 @@ class PreparedHyperconnectionGate:
                 raise ValueError(
                     f"mxfp8_pack_bf16_cols={self._mxfp8_pack_bf16_cols} is too small for hidden={hidden}"
                 )
-            if not (triton_base and is_sm120 and rows >= 1):
+            if not (triton_base and (is_sm120 or is_sm121) and rows >= 1):
                 raise ValueError(
-                    "MXFP8-packed hyperconnection gate requires SM120 4-stream contiguous BF16 "
+                    "MXFP8-packed hyperconnection gate requires SM120/SM121 4-stream contiguous BF16 "
                     "tensors with positive hidden % 32 == 0 and positive rank % 32 == 0"
                 )
             self.implementation = "triton_bptr_4acc_mxfp8_packed"
             self.plan = None
+            self._evict_mxfp8_norm = bool(is_sm121 or rows >= 4096)
             self._warmup_mxfp8_packed(source, normalized, output, emit_bf16=self._emit_bf16_with_mxfp8)
             return
 
@@ -1071,7 +1072,7 @@ class PreparedHyperconnectionGate:
             BH=32,
             BK=32,
             GROUP_M=8,
-            EVICT_NORM=(self.rows >= 4096),
+            EVICT_NORM=self._evict_mxfp8_norm,
             EMIT_BF16=emit_bf16,
             PACK_STRIDE_B=self._mxfp8_pack_bf16_cols * 2,
             ZERO_TAIL=self._zero_mxfp8_tail,
@@ -1202,7 +1203,7 @@ class PreparedHyperconnectionGate:
             BH=32,
             BK=32,
             GROUP_M=8,
-            EVICT_NORM=(rows >= 4096),
+            EVICT_NORM=self._evict_mxfp8_norm,
             EMIT_BF16=self._emit_bf16_with_mxfp8,
             PACK_STRIDE_B=pack_bf16_cols * 2,
             ZERO_TAIL=self._zero_mxfp8_tail,

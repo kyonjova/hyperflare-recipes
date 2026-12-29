@@ -110,6 +110,7 @@ class MLAScratch:
         has_swa: bool = True,
         dcp_size: int = 1,
         empty: bool = False,
+        buffers=None,
     ) -> MLAScratch:
         if type(tokens) is not int or tokens <= 0:
             raise ValueError(f"GLM-5.4 MLA scratch requires positive token capacity, got {tokens!r}")
@@ -121,17 +122,28 @@ class MLAScratch:
             raise ValueError(f"GLM-5.4 MLA scratch requires positive block capacity, got {blocks!r}")
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 MLA scratch requires mode 'decode' or 'prefill', got {mode!r}")
+        if buffers is not None and empty:
+            raise ValueError("GLM-5.4 MLA scratch cannot combine GraphBuffers with empty=True")
         _validate_blocks_per_page(page_tokens)
 
         alloc = torch.empty if empty else torch.zeros
 
         def buf(*shape: int, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+            if buffers is not None:
+                return buffers.zeros(shape, dtype)
             return alloc(shape, dtype=dtype, device=device)
 
         projected = buf(tokens, QKV_A_WIDTH)
         index = (
             IndexScratch.allocate(
-                tokens, blocks, mode, device, page_tokens=page_tokens, dcp_size=dcp_size, empty=empty
+                tokens,
+                blocks,
+                mode,
+                device,
+                page_tokens=page_tokens,
+                dcp_size=dcp_size,
+                empty=empty,
+                buffers=buffers,
             )
             if has_indexer
             else None
@@ -155,8 +167,11 @@ class MLAScratch:
             query_residual=buf(tokens, Q_LORA_RANK),
             latent_input=projected[:, Q_LORA_RANK : Q_LORA_RANK + KV_LORA_RANK],
             k_pe_input=projected[:, Q_LORA_RANK + KV_LORA_RANK :],
-            latent=buf(tokens, KV_LORA_RANK),
-            k_pe=buf(tokens, QK_ROPE_HEAD_DIM),
+            # plan_glm_nsa_cache_writer captures kv_c and k_pe in Plan._materialize
+            # for the lifetime of the plan. Keep these two small buffers outside
+            # GraphBufferPool so they cannot pin shared BF16 chunks across retire().
+            latent=alloc((tokens, KV_LORA_RANK), dtype=torch.bfloat16, device=device),
+            k_pe=alloc((tokens, QK_ROPE_HEAD_DIM), dtype=torch.bfloat16, device=device),
             query=buf(tokens, heads, QK_HEAD_DIM),
             absorbed_query=buf(tokens, heads, ABSORBED_HEAD_DIM),
             attended=buf(tokens, heads, KV_LORA_RANK),

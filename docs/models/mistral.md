@@ -14,7 +14,15 @@
     replicated front-end/adapter plus 3.05 GiB / world_size TP-sharded 30-layer
     tower); 6.07 GiB draft weights; declared TP1/TP2 with tiered MoE offload or
     on SM103, TP4, or TP8).
-  Both variants share a 1,048,576-token context, 64-token logical pages on TP1
+  - `nemochonk-flash-pruned-mxfp4` / `mistral5-flash-pruned-mxfp4` ->
+    `TTGAI/NemoChonk-Flash-422B-A24B-MXFP4-MXFP8-1xB300@ad015955` (195.5 GiB
+    stored; dead-neuron width-pruned `ml5_mxfp4_pruned_v1` routed experts and
+    pre-quantized `FP8_E4M3` + `qscale_weight` linears across GDP, routed
+    latent, shared experts, dense FFNs, Sparse MQA, and `mtp_linear`; declared
+    resident TP4 on non-SM103 and TP1/TP2/TP4 on SM103, with TP8 excluded by
+    128-aligned GDP `wo` columns and tiered MoE offload rejected pending
+    heterogeneous per-layer expert widths).
+  All three variants share a 1,048,576-token context, 64-token logical pages on TP1
   (`128` on TP2 / `256` on TP4 / `512` on TP8 with DCP), and
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.005)`
   verified from their model cards. Default preparation targets concurrency 8
@@ -51,7 +59,14 @@
     with RMSNorm, 1 shared BF16 expert, normalized sigmoid routing with
     logit-space load-balancing bias) and 4 blocks carry dense BF16 squared-ReLU
     FFNs (`hidden_dim=22528`, tanh-clamped at 16.0). Attention, shared-expert,
-    MTP, and vision-adapter linears are BF16 (no `quantization` section).
+    MTP, and vision-adapter linears are BF16 on the unpruned Flash checkpoint
+    (no `quantization` section); the width-pruned `nemochonk-flash-pruned-mxfp4`
+    variant ships pre-quantized `FP8_E4M3` + FP32 UE8M0 `qscale_weight` linears
+    across GDP (`wq`/`wk`/`wv`/`wo_gate`/`wo`), routed latent projections
+    (`routed_expert_down_proj`/`routed_expert_up_proj`), shared experts
+    (`shared_experts.w1`/`w2`), dense FFNs (`ffn.ffn.w1`/`w2`), Sparse MQA
+    (`wq`/`wk`/`wv`/`wo`), and `mtp_linear`, while keeping `w_decay`, `w_beta`,
+    `gate`, `indexer`, embeddings, `output`, and vision weights BF16.
   A 3-stream static-logit wide residual connects sublayers. Target Sparse MQA KV
   caches use FP8 E4M3 with block-128 scales and planar FP8 DSA index keys.
   Output logits accumulate in FP32 (`unemb_logits_in_fp32=true`). Passing
@@ -78,7 +93,18 @@
   128-aligned), keeping `w_decay_beta`, `conv1d`, `A_log`, `dt_bias`, and
   `o_norm` in native BF16/FP32, using the same 29-token `auto` A16/quantized
   cutoff and fusing `PreparedGatedRMSNorm` into MXFP8 `wo` without storing BF16
-  gated intermediates when fused MXFP8 activations are active.
+  gated intermediates when fused MXFP8 activations are active. Passing
+  `--dense-quantization mxfp8` dynamically quantizes checkpoint-BF16 non-GDP
+  dense projections (dense FFNs, shared experts, MoE latent down/up, Sparse MQA
+  `qkv_proj`/`wo`, DSA `wq_b`, and MTP dense linears) to packed MXFP8 at load
+  time when per-rank matrix dimensions are 128-aligned (TP1/TP2/TP4/TP8 on
+  Flash and TP1/TP2/TP4 on Nano), preserving existing checkpoint `.qscale_weight`
+  scales (on Nano only `routed_expert_down_proj` and `routed_expert_up_proj`
+  lack `.qscale_weight`), keeping router `gate`, `dsa.wk_weights_proj`, norms,
+  and embeddings in native BF16/FP32, and enabling the fused
+  wide-residual/LayerNorm/`clamped_relu2` MXFP8 paths on Flash. Hardware
+  execution of `--dense-quantization mxfp8` is implemented but unqualified
+  (tracked in [`docs/TODO.txt`](../TODO.txt)).
 - **Stream overlap and collectives:** By default (`stream_overlap=true`),
   multi-rank (`TP > 1`) Shortcut MoE blocks launch routed experts on a
   dedicated side stream concurrently with the paired mixer and shared-expert TP
@@ -154,7 +180,7 @@
   live-verified on single-GPU SM120 TP1 (`nemochonk-nano`) and verified at
   Layer-2 SM120 CUDA on both TP1 and TP2 (`vocabulary_parallel`, DCP `world=2`,
   and `stream_overlap`); TP > 1 live `flare run` serving remains unverified.
-- **Decode Context Parallelism (DCP):** On TP2/TP4 (`--no-context-parallel` to
+- **Decode Context Parallelism (DCP):** On TP2/TP4/TP8 (`--no-context-parallel` to
   disable), Sparse MQA and MTP shard KV and DSA index caches across ranks
   (logical `page_tokens = 64 * world_size`). Candidate merging exchanges
   4-byte float32 scores only (2× lower collective volume than 8-byte keys) with
@@ -194,7 +220,7 @@
   `--packed-prefill`, `--no-stream-overlap`, `--no-context-parallel`,
   `--mixed-prefill`,
   `--draft-head-quantization {nvfp4,mxfp8}`, `--gdp-quantization {mxfp8}`,
-  `--lm-head-quantization {bf12}`,
+  `--dense-quantization {mxfp8}`, `--lm-head-quantization {bf12}`,
   `--expert-scale-compression {native,csf}` (SM120/SM121 resident exports only; rejected with `--enable-offload` / `--offload-extents-dir`),
   `--mtp-overlay PATH`, `--mtp-local-window W` (see
   [LocalSpark MTP](#localspark-mtp)), `--enable-offload`, `--offload-only`,
@@ -221,7 +247,15 @@
   `flare run` `--mixed-prefill` serving, Nano TP4, Nano TP2 offload, Flash TP8,
   cross-node RoCE TP, and
   SM103/SM121 resident and offload execution are declared but unqualified
-  (tracked in [`docs/TODO.txt`](../TODO.txt)).
+  (tracked in [`docs/TODO.txt`](../TODO.txt)). Unified multi-TP export
+  (`--tp N1,N2,...`) annotates Mistral 5 text, MTP, and Pixtral vision weight
+  partitions for cross-deployment deduplication; isolated `origin/main` unified
+  export and SM120/SM103/TP4 live serving qualification remain pending (tracked
+  in [`docs/TODO.txt`](../TODO.txt)). Unified multi-TP export
+  (`--tp N1,N2,...`) annotates Mistral 5 text, MTP, and Pixtral vision weight
+  partitions for cross-deployment deduplication; isolated `origin/main` unified
+  export and SM120/SM103/TP4 live serving qualification remain pending (tracked
+  in [`docs/TODO.txt`](../TODO.txt)).
 
 ## LocalSpark MTP
 

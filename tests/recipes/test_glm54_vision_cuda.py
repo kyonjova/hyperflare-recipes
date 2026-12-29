@@ -810,3 +810,282 @@ def test_glm54_multimodal_prefill_mrope_delta_and_chunked_mtp_cuda():
         assert requests.error_code[0].item() == 32
         assert requests.consumed_tokens[0].item() == 0
         assert deltas[1, 0].item() == 0
+
+
+@torch.no_grad()
+def test_glm54_vision_scratch_graph_buffer_pool_cuda_aliasing_and_graph_parity():
+    """Aliased VisionScratch + DecoderScratch saves GPU memory and matches unaliased CUDAGraph vision output."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA device")
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from ignition.preparation.scratch import GraphBufferPool
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    torch.backends.cuda.matmul.allow_tf32 = False
+
+    # 1. Verify real GPU VRAM savings from GraphBufferPool aliasing at production geometry (TP=4).
+    shard = TensorParallelShard(0, 4)
+    patches, prefill_tokens, decode_tokens, blocks = 4096, 512, 32, 64
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    base_alloc = torch.cuda.memory_allocated(device)
+    sep_v = VisionScratch.allocate(patches, device)
+    sep_p = DecoderScratch.allocate(prefill_tokens, blocks, "prefill", device, shard=shard, sample_rows=1)
+    sep_d = DecoderScratch.allocate(decode_tokens, blocks, "decode", device, shard=shard, sample_rows=decode_tokens)
+    separate_bytes = torch.cuda.memory_allocated(device) - base_alloc
+    del sep_v, sep_p, sep_d
+    torch.cuda.empty_cache()
+
+    base_pooled = torch.cuda.memory_allocated(device)
+    pool = GraphBufferPool(device, chunk_bytes=2 << 20)
+    dec_buf = pool.cursor()
+    pooled_v = VisionScratch.allocate(patches, device, buffers=pool.cursor())
+    pooled_p = DecoderScratch.allocate(
+        prefill_tokens, blocks, "prefill", device, shard=shard, sample_rows=1, buffers=dec_buf
+    )
+    pooled_d = DecoderScratch.allocate(
+        decode_tokens, blocks, "decode", device, shard=shard, sample_rows=decode_tokens, buffers=dec_buf
+    )
+    pooled_bytes = torch.cuda.memory_allocated(device) - base_pooled
+    assert pooled_bytes < separate_bytes, (
+        f"expected aliased GPU scratch ({pooled_bytes}) < separate GPU scratch ({separate_bytes})"
+    )
+    assert (
+        {getattr(pooled_v, f).untyped_storage().data_ptr() for f in pooled_v.__dataclass_fields__}
+        & {pooled_p.embedding.untyped_storage().data_ptr(), pooled_p.mla.query.untyped_storage().data_ptr()}
+    )
+
+    # 2. Verify functional PreparedVision captured into a CUDAGraph produces identical output
+    # whether declared from aliased GraphBufferPool VisionScratch or standalone VisionScratch.
+    capacity = 64
+    cfg = Glm54Config().vision_config
+    gen = torch.Generator(device=device).manual_seed(2026)
+    with torch.device("meta"):
+        ref_mod = Glm54VisionModel(cfg).eval().requires_grad_(False)
+    parameters: dict[str, torch.Tensor] = {}
+    projections: dict[str, torch.Tensor] = {}
+    for path, param in ref_mod.named_parameters():
+        parent, _, attr = path.rpartition(".")
+        if path == "downsample.weight":
+            continue
+        tensor = (
+            torch.ones(param.shape, dtype=torch.bfloat16, device=device)
+            if "norm" in path and attr == "weight"
+            else (
+                torch.zeros(param.shape, dtype=torch.bfloat16, device=device)
+                if attr == "bias"
+                else torch.randn(param.shape, dtype=torch.bfloat16, device=device, generator=gen) * 0.02
+            )
+        )
+        if attr == "weight" and isinstance(ref_mod.get_submodule(parent), torch.nn.Linear):
+            projections[path.removesuffix(".weight")] = tensor
+        else:
+            parameters[path] = tensor
+    downsample = torch.randn((6144, 4096), dtype=torch.bfloat16, device=device, generator=gen) * 0.02
+    weights = VisionWeights(parameters=parameters, projections=projections, downsample=downsample)
+
+    pixels = torch.randn((capacity, 1176), dtype=torch.float32, device=device, generator=gen) * 0.1
+    pos_ids = torch.zeros((capacity, 2), dtype=torch.int64, device=device)
+    pos_ids[:, 0] = torch.arange(capacity, device=device) // 8
+    pos_ids[:, 1] = torch.arange(capacity, device=device) % 8
+    cu = torch.tensor([0, capacity], dtype=torch.int32, device=device)
+    num_patches = torch.tensor([capacity], dtype=torch.int32, device=device)
+
+    def run_graph(
+        aliased: bool,
+        *,
+        shared_vision: VisionScratch | None = None,
+        shared_prefill: DecoderScratch | None = None,
+        shared_decode: DecoderScratch | None = None,
+    ) -> torch.Tensor:
+        arena = ScratchArena(device)
+        meta = VisionMetadata.allocate(capacity, 1, device)
+        with torch.device("meta"):
+            mod = Glm54VisionModel(cfg).eval().requires_grad_(False)
+        if aliased:
+            assert shared_vision is not None
+            decl_scratch = shared_vision.rows(capacity)
+        else:
+            decl_scratch = VisionScratch.allocate(capacity, device)
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint=f"glm54-vision-alias-{int(aliased)}",
+            workload_schema="glm54-vision-alias-v1",
+            numerical_policy="default",
+            autotune_effort="off",
+        ) as session:
+            session.register_scratch(arena)
+            encoder = PreparedVision(
+                mod,
+                decl_scratch,
+                meta,
+                weights,
+                session=session,
+                name="vision64",
+                projection_workspace=arena,
+                attention_workspace=arena,
+            )
+            encoder.functional(session=session)
+            # Corrupt aliased decoder BF16 memory before tuning/capture to verify functional
+            # execution has zero runtime dependency on the aliased declaration scratch.
+            if aliased:
+                assert shared_prefill is not None and shared_decode is not None
+                shared_prefill.embedding.fill_(123.0)
+                shared_decode.embedding.fill_(-456.0)
+            session.tune()
+            arena.release_preparation()
+            session.freeze()
+
+            out = torch.full((capacity // 4, VISION_OUTPUT_HIDDEN), float("nan"), dtype=torch.bfloat16, device=device)
+            runner = _VisionRunner(encoder, pixels, meta, out)
+            compiled = compile_forward(runner)
+            stream = torch.cuda.Stream(device=device)
+            stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(stream):
+                compiled()
+            stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                compiled()
+            stream.synchronize()
+            meta.position_ids.copy_(pos_ids)
+            meta.cu_seqlens.copy_(cu)
+            meta.num_patches.copy_(num_patches)
+            with torch.cuda.stream(stream):
+                graph.replay()
+            stream.synchronize()
+            return out.clone()
+
+    out_unaliased = run_graph(aliased=False)
+    out_aliased = run_graph(
+        aliased=True,
+        shared_vision=pooled_v,
+        shared_prefill=pooled_p,
+        shared_decode=pooled_d,
+    )
+    assert torch.isfinite(out_aliased).all()
+    torch.testing.assert_close(out_aliased, out_unaliased, rtol=0.0, atol=0.0)
+
+
+@torch.no_grad()
+def test_glm54_vision_decoder_scratch_pool_retires_completely_after_tune():
+    """Real PreparedVision + PreparedGlmNsaLatentCacheWriter release all pooled BF16 chunks before scratch_pool.retire()."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA device")
+    import gc
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from hyperflare_recipes.components.collectives import release_preparation_session_owners
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.components.sparse_mla import PreparedGlmNsaLatentCacheWriter
+    from ignition.preparation.core_storage import CoreStorage
+    from ignition.preparation.scratch import GraphBufferPool
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+
+    capacity = 64
+    cfg = Glm54Config().vision_config
+    gen = torch.Generator(device=device).manual_seed(2027)
+    with torch.device("meta"):
+        ref_mod = Glm54VisionModel(cfg).eval().requires_grad_(False)
+    parameters: dict[str, torch.Tensor] = {}
+    projections: dict[str, torch.Tensor] = {}
+    for path, param in ref_mod.named_parameters():
+        parent, _, attr = path.rpartition(".")
+        if path == "downsample.weight":
+            continue
+        tensor = (
+            torch.ones(param.shape, dtype=torch.bfloat16, device=device)
+            if "norm" in path and attr == "weight"
+            else (
+                torch.zeros(param.shape, dtype=torch.bfloat16, device=device)
+                if attr == "bias"
+                else torch.randn(param.shape, dtype=torch.bfloat16, device=device, generator=gen) * 0.02
+            )
+        )
+        if attr == "weight" and isinstance(ref_mod.get_submodule(parent), torch.nn.Linear):
+            projections[path.removesuffix(".weight")] = tensor
+        else:
+            parameters[path] = tensor
+    downsample = torch.randn((6144, 4096), dtype=torch.bfloat16, device=device, generator=gen) * 0.02
+    weights = VisionWeights(parameters=parameters, projections=projections, downsample=downsample)
+
+    kv_cache = torch.zeros((4, 64, 656), dtype=torch.uint8, device=device)
+    slots = torch.arange(capacity, dtype=torch.int32, device=device)
+    meta = VisionMetadata.allocate(capacity, 1, device)
+    shard = TensorParallelShard(0, 1)
+
+    with CoreStorage(rank=0, world=1, device=0) as core_storage:
+        arena = ScratchArena(device)
+        scratch_pool = core_storage.scratch_pool()
+        graph_buffers = GraphBufferPool(device, chunk_bytes=2 << 20)
+        decoder_buffers = graph_buffers.cursor()
+        with scratch_pool:
+            vision_storage = VisionScratch.allocate(512, device, buffers=graph_buffers.cursor())
+            prefill_storage = DecoderScratch.allocate(
+                capacity, 4, "prefill", device, shard=shard, sample_rows=1, buffers=decoder_buffers
+            )
+            decode_storage = DecoderScratch.allocate(
+                16, 4, "decode", device, shard=shard, sample_rows=16, buffers=decoder_buffers
+            )
+        chunk_refs = [
+            StorageWeakRef(chunk.untyped_storage())
+            for chunks in graph_buffers.chunks.values()
+            for chunk in chunks
+        ]
+        assert chunk_refs, "expected GraphBufferPool backing chunks inside CoreStorage.scratch_pool()"
+
+        with RecordedPreparationSession(
+            device=device,
+            checkpoint="glm54-retire-check",
+            workload_schema="glm54-retire-v1",
+            numerical_policy="default",
+            autotune_effort="off",
+        ) as session:
+            session.register_scratch(arena)
+            with torch.device("meta"):
+                mod = Glm54VisionModel(cfg).eval().requires_grad_(False)
+            encoder = PreparedVision(
+                mod,
+                vision_storage.rows(capacity),
+                meta,
+                weights,
+                session=session,
+                name="vision64",
+                projection_workspace=arena,
+                attention_workspace=arena,
+            )
+            encoder.functional(session=session)
+            writer = PreparedGlmNsaLatentCacheWriter(
+                prefill_storage.mla.latent,
+                prefill_storage.mla.k_pe,
+                kv_cache,
+                slots,
+                session=session,
+                name="prefill64.layer0.writer",
+            )
+            writer.functional(session=session)
+
+            # Mirror bootstrap.py:1229-1276 (non-DCP, before session.freeze()).
+            del vision_storage, prefill_storage, decode_storage, decoder_buffers, graph_buffers
+            torch.cuda.empty_cache()
+
+            session.tune()
+            arena.release_preparation()
+            release_preparation_session_owners(session)
+            gc.collect()
+            torch.cuda.empty_cache()
+
+            # Every pooled GraphBufferPool chunk must already have zero live owners BEFORE retire()
+            # while encoder, writer, and the unfrozen session all stay alive.
+            alive_chunks = sum(not ref.expired() for ref in chunk_refs)
+            assert alive_chunks == 0, f"{alive_chunks}/{len(chunk_refs)} pooled scratch chunks stayed pinned"
+
+            scratch_pool.retire()
+            torch.cuda.synchronize(device)
+            stats = scratch_pool.stats() if hasattr(scratch_pool, "stats") else None
+            if isinstance(stats, dict) and "reserved_bytes.all.current" in stats:
+                assert stats["reserved_bytes.all.current"] == 0
+            # Keep encoder and writer live past the assertions so GC cannot prematurely drop them.
+            assert encoder is not None and writer is not None

@@ -198,11 +198,14 @@ class IndexScratch:
         page_tokens: int = PAGE_RECORDS,
         dcp_size: int = 1,
         empty: bool = False,
+        buffers=None,
     ) -> IndexScratch:
         if type(tokens) is not int or tokens <= 0 or type(blocks) is not int or blocks <= 0:
             raise ValueError("GLM-5.4 index scratch requires positive token and block capacities")
         if mode not in ("decode", "prefill"):
             raise ValueError(f"GLM-5.4 index scratch requires mode 'decode' or 'prefill', got {mode!r}")
+        if buffers is not None and empty:
+            raise ValueError("GLM-5.4 index scratch cannot combine GraphBuffers with empty=True")
         if dcp_size > 1 and mode == "decode":
             unit = PAGE_RECORDS * dcp_size
             if page_tokens % unit != 0:
@@ -211,26 +214,32 @@ class IndexScratch:
         else:
             blocks_per_page = _validate_blocks_per_page(page_tokens)
         index_blocks = blocks * blocks_per_page
-        alloc = torch.empty if empty else torch.zeros
+        raw_alloc = torch.empty if empty else torch.zeros
+
+        def alloc(shape: tuple[int, ...], *, dtype: torch.dtype) -> torch.Tensor:
+            if buffers is not None:
+                return buffers.zeros(shape, dtype)
+            return raw_alloc(shape, dtype=dtype, device=device)
+
         table_rows = 1 if mode == "prefill" else tokens
         scores = (
-            alloc((tokens, INDEX_TOPK), dtype=torch.float32, device=device)
+            alloc((tokens, INDEX_TOPK), dtype=torch.float32)
             if (dcp_size > 1 and mode == "decode")
             else None
         )
         return cls(
-            key=alloc((tokens, INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device),
-            query=alloc((tokens, INDEX_NUM_HEADS * INDEX_HEAD_DIM), dtype=torch.bfloat16, device=device),
-            query_fp8=alloc((tokens, INDEX_NUM_HEADS, INDEX_HEAD_DIM), dtype=torch.float8_e4m3fn, device=device),
-            query_scales=alloc((tokens, INDEX_NUM_HEADS), dtype=torch.float32, device=device),
-            raw_weights=alloc((tokens, INDEX_NUM_HEADS), dtype=torch.float32, device=device),
-            weights=alloc((tokens, INDEX_NUM_HEADS), dtype=torch.float32, device=device),
-            cache_lengths=alloc((tokens,), dtype=torch.int32, device=device),
-            topk_indices=alloc((tokens, INDEX_TOPK), dtype=torch.int32, device=device),
-            selected_lengths=alloc((tokens,), dtype=torch.int32, device=device),
-            page_table=alloc((table_rows, index_blocks), dtype=torch.int32, device=device),
+            key=alloc((tokens, INDEX_HEAD_DIM), dtype=torch.bfloat16),
+            query=alloc((tokens, INDEX_NUM_HEADS * INDEX_HEAD_DIM), dtype=torch.bfloat16),
+            query_fp8=alloc((tokens, INDEX_NUM_HEADS, INDEX_HEAD_DIM), dtype=torch.float8_e4m3fn),
+            query_scales=alloc((tokens, INDEX_NUM_HEADS), dtype=torch.float32),
+            raw_weights=alloc((tokens, INDEX_NUM_HEADS), dtype=torch.float32),
+            weights=alloc((tokens, INDEX_NUM_HEADS), dtype=torch.float32),
+            cache_lengths=alloc((tokens,), dtype=torch.int32),
+            topk_indices=alloc((tokens, INDEX_TOPK), dtype=torch.int32),
+            selected_lengths=alloc((tokens,), dtype=torch.int32),
+            page_table=alloc((table_rows, index_blocks), dtype=torch.int32),
             scores=scores,
-            active_width=alloc((1,), dtype=torch.int32, device=device) if mode == "prefill" else None,
+            active_width=alloc((1,), dtype=torch.int32) if mode == "prefill" else None,
         )
 
     def rows(self, tokens: int, mode: str) -> IndexScratch:

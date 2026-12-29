@@ -91,7 +91,9 @@ def test_glm_loader_rejects_invalid_layer_types(tmp_path, layer_types):
 
 
 @pytest.mark.parametrize("last_type,last_projection", [
-    ("linear_attention", "f_b_proj"), ("indexed_attention", "indexer.wq_b"),
+    ("linear_attention", "f_b_proj"),
+    ("indexed_attention", "indexer.wq_b"),
+    ("deepseek_sparse_attention", "indexer.wq_b"),
 ])
 def test_glm_loader_routes_nonperiodic_decoder_and_mtp_attention(tmp_path, last_type, last_projection):
     # Stop at the checkpoint boundary, before any device transfer.

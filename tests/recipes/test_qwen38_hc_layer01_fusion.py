@@ -130,19 +130,20 @@ def test_call_from_embed_mxfp8_requires_broadcast_warmup():
         )
 
 
-def test_embed_down_weff_caches_once_on_immutable_module(monkeypatch):
+@pytest.mark.parametrize("hidden,lowrank", [(2048, 256), (2560, 320)])
+def test_embed_down_weff_caches_once_on_immutable_module(monkeypatch, hidden, lowrank):
     import hyperflare_recipes.recipes.qwen38.hyperconnection as hc_mod
 
     monkeypatch.setattr(hc_mod, "persistent_copy", lambda t: t.clone())
     monkeypatch.setattr(hc_mod, "persistent_zeros", lambda shape, dtype, device: torch.zeros(shape, dtype=dtype, device=device))
 
-    hidden = 2048
+    down_rows = lowrank + 4
     mod = torch.nn.Module()
     mod.hidden_size = hidden
     mod.hc_norm = SimpleNamespace(weight=torch.full((4 * hidden,), 0.25, dtype=torch.float32))
     mod.input_mix_weight_down = torch.nn.Module()
     mod.input_mix_weight_down.weight = torch.nn.Parameter(
-        torch.randn((256, 4 * hidden), dtype=torch.bfloat16), requires_grad=False
+        torch.randn((lowrank, 4 * hidden), dtype=torch.bfloat16), requires_grad=False
     )
     mod.block_inject_weight = torch.nn.Module()
     mod.block_inject_weight.weight = torch.nn.Parameter(
@@ -152,17 +153,18 @@ def test_embed_down_weff_caches_once_on_immutable_module(monkeypatch):
     w1 = hc_mod.embed_down_weff(mod)
     w2 = hc_mod.embed_down_weff(mod)
     assert w1 is w2
-    assert tuple(w1.shape) == (260, hidden)
+    assert tuple(w1.shape) == (down_rows, hidden)
     assert w1.dtype == torch.bfloat16
 
     expected = (
-        hc_mod.packed_down_projection(mod)[:260].float().view(260, 4, hidden)
+        hc_mod.packed_down_projection(mod)[:down_rows].float().view(down_rows, 4, hidden)
         * hc_mod.normalization_gain(mod).view(1, 4, hidden)
     ).sum(dim=1).to(torch.bfloat16).contiguous()
     assert torch.equal(w1, expected)
 
 
-def test_component_layer01_prepare_and_runtime_wiring(monkeypatch):
+@pytest.mark.parametrize("hidden,lowrank", [(2048, 256), (2560, 320)])
+def test_component_layer01_prepare_and_runtime_wiring(monkeypatch, hidden, lowrank):
     import hyperflare_recipes.components.hyperconnection_combine as combine_mod
     import hyperflare_recipes.components.hyperconnection_gate as gate_mod
     import hyperflare_recipes.recipes.qwen38.hyperconnection as hc_mod
@@ -172,17 +174,21 @@ def test_component_layer01_prepare_and_runtime_wiring(monkeypatch):
     monkeypatch.setattr(hc_mod, "persistent_copy", lambda t: t.clone())
     monkeypatch.setattr(hc_mod, "persistent_zeros", lambda shape, dtype, device: torch.zeros(shape, dtype=dtype, device=device))
 
-    tokens, hidden = 512, 2048
-    assert supports_sm121_hc_mxfp8_layer01(tokens, hidden, 256, torch.device("cpu"))
+    tokens = 512 if (hidden, lowrank) == (2048, 256) else 2048
+    assert supports_sm121_hc_mxfp8_layer01(512, 2048, 256, torch.device("cpu"))
+    assert supports_sm121_hc_mxfp8_layer01(2048, 2560, 320, torch.device("cpu"))
+    assert supports_sm121_hc_mxfp8_layer01(4096, 2560, 320, torch.device("cpu"))
+    assert not supports_sm121_hc_mxfp8_layer01(512, 2560, 320, torch.device("cpu"))
+    assert not supports_sm121_hc_mxfp8_layer01(1024, 2560, 320, torch.device("cpu"))
     assert not supports_sm121_hc_mxfp8_layer01(tokens, 2560, 256, torch.device("cpu"))
-    assert not supports_sm121_hc_mxfp8_layer01(tokens, hidden, 320, torch.device("cpu"))
-    assert not supports_sm121_hc_mxfp8_layer01(256, hidden, 256, torch.device("cpu"))
+    assert not supports_sm121_hc_mxfp8_layer01(tokens, 2048, 320, torch.device("cpu"))
+    assert not supports_sm121_hc_mxfp8_layer01(256, hidden, lowrank, torch.device("cpu"))
 
     mod = torch.nn.Module()
     mod.hidden_size = hidden
     mod.hc_norm = SimpleNamespace(weight=torch.zeros((4 * hidden,), dtype=torch.float32))
     mod.input_mix_weight_down = torch.nn.Module()
-    mod.input_mix_weight_down.weight = torch.nn.Parameter(torch.zeros((256, 4 * hidden), dtype=torch.bfloat16), requires_grad=False)
+    mod.input_mix_weight_down.weight = torch.nn.Parameter(torch.zeros((lowrank, 4 * hidden), dtype=torch.bfloat16), requires_grad=False)
     mod.block_inject_weight = torch.nn.Module()
     mod.block_inject_weight.weight = torch.nn.Parameter(torch.zeros((4, 4 * hidden), dtype=torch.bfloat16), requires_grad=False)
 
@@ -198,7 +204,7 @@ def test_component_layer01_prepare_and_runtime_wiring(monkeypatch):
     hc_obj._module = mod
     hc_obj.tokens = tokens
     hc_obj.hidden_size = hidden
-    hc_obj.lowrank = 256
+    hc_obj.lowrank = lowrank
     hc_obj.eps = 1e-6
     hc_obj.norm_gain = hc_mod.normalization_gain(mod)
     hc_obj.injection = torch.zeros((tokens, 4), dtype=torch.bfloat16)
@@ -234,11 +240,17 @@ def test_component_layer01_prepare_and_runtime_wiring(monkeypatch):
     ple_obj._gate_options = {}
     ple_obj._run_convolve = lambda norm, meta, parts: "conv"
 
-    monkeypatch.setattr(combine_mod, "warmup_ple_combine_down_no_norm", lambda *_a, **_kw: ("ple_spec",))
+    ple_warmup_kwargs: list[dict] = []
+    monkeypatch.setattr(
+        combine_mod,
+        "warmup_ple_combine_down_no_norm",
+        lambda *_a, **kw: (ple_warmup_kwargs.append(kw), ("ple_spec",))[1],
+    )
     monkeypatch.setattr(combine_mod, "launch_ple_combine_down_no_norm", lambda *a, spec: ("out1", "ir1", "bn1", "inj1"))
     monkeypatch.setattr(torch.library, "wrap_triton", lambda _fn: { (1, 1, 1): lambda *_a, **_kw: None })
 
     assert ple_obj.prepare_residual_down_mix(hc_obj) is True
+    assert ple_warmup_kwargs == [{"eps": 1e-6, "device": torch.device("cpu"), "lowrank": lowrank}]
     assert ple_obj.has_residual_down_mix is True
     meta = ple_mod.PLEMetadata(
         token_ids=torch.zeros((tokens,), dtype=torch.int32),

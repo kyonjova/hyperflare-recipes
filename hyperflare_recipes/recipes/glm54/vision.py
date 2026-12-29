@@ -221,11 +221,13 @@ class VisionScratch:
     output: torch.Tensor
 
     @classmethod
-    def allocate(cls, patches: int, device) -> VisionScratch:
+    def allocate(cls, patches: int, device, *, buffers=None) -> VisionScratch:
         if patches <= 0 or patches % 4:
             raise ValueError("GLM-5.4 vision patch capacity must be positive and divisible by four")
 
         def zeros(*shape):
+            if buffers is not None:
+                return buffers.zeros(shape, torch.bfloat16)
             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
 
         merged_tokens = patches // 4

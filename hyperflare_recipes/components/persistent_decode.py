@@ -30,6 +30,7 @@ TrellisMX P8) into DeepSeek-V4.1 decoder and DSpark draft layers while:
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
+from functools import partial
 import itertools
 import weakref
 from weakref import WeakKeyDictionary
@@ -90,6 +91,7 @@ __all__ = [
     "PersistentDecodePlanQuery",
     "PersistentDecodeSpec",
     "PreparedPersistentDecodeLayer",
+    "compile_max_tokens_bucket",
     "inspect_persistent_decode_layer",
     "link_persistent_decode_layers",
 ]
@@ -108,12 +110,12 @@ _CORE_PERSISTENT_SCRATCH: WeakKeyDictionary[object, dict[tuple, torch.Tensor]] =
 # ---------------------------------------------------------------------------
 
 
-def _compile_max_tokens_bucket(max_tokens: int, world_size: int) -> int:
+def compile_max_tokens_bucket(max_tokens: int, world_size: int) -> int:
     """Align compiled persistent decode cubin capacity to regime boundaries.
 
     Every compiled kernel accepts runtime ``rows <= max_tokens`` with zero overhead;
-    bucketing aligns with transport and occupancy regime boundaries (TP4: 2/8/16/32/64/96,
-    TP3: 2/4/8/16/32/64/96) to avoid compiling dozens of redundant cubins per export.
+    bucketing aligns with transport and occupancy regime boundaries (TP4: 2/8/16/32/64/96/128,
+    TP3: 2/4/8/16/32/64/96/128) to avoid compiling dozens of redundant cubins per export.
     """
     m = int(max_tokens)
     ws = int(world_size)
@@ -130,6 +132,9 @@ def _compile_max_tokens_bucket(max_tokens: int, world_size: int) -> int:
     if m <= 64:
         return 64
     return min(GB202_MID_M_MAX_TOKENS, max(96, ((m + 31) // 32) * 32))
+
+
+_compile_max_tokens_bucket = compile_max_tokens_bucket
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1435,6 +1440,65 @@ def _fake_persistent_trellismx_decode_layer_op(
 # ---------------------------------------------------------------------------
 
 
+def _persistent_p8_benchmark_call(
+    state: _PreparedPersistentState,
+    *,
+    p8_att,
+    device: torch.device,
+    max_tokens: int,
+    experts: int,
+    top_k: int,
+    session,
+):
+    eff_p8 = state.p8_config
+    p8_specs = p8_att.runtime.scratch_specs(device, max_tokens, config=eff_p8)
+    nbytes = int(p8_specs[0].nbytes)
+    m = int(max_tokens)
+
+    def _make_p8_bench_inputs():
+        gen = torch.Generator(device="cpu")
+        gen.manual_seed(0x5EED + m * 31 + experts)
+        logits = torch.randn((m, experts), generator=gen, dtype=torch.float32)
+        ti = (
+            torch.topk(logits, top_k, dim=-1)
+            .indices.to(device=device, dtype=torch.int32)
+            .contiguous()
+        )
+        tw = torch.full(
+            (m, top_k),
+            1.0 / float(top_k),
+            dtype=torch.float32,
+            device=device,
+        )
+        scratch = torch.zeros((nbytes,), dtype=torch.uint8, device=device)
+        return tw, ti, scratch
+
+    tw, ti, bench_scratch = benchmark_resource(
+        session,
+        (
+            "decode.persistent_p8_bench",
+            device.index,
+            m,
+            experts,
+            top_k,
+            nbytes,
+        ),
+        _make_p8_bench_inputs,
+    )
+    return PreparedCall(
+        run=lambda: p8_att.runtime.run_routed_fc1_fc2(
+            tw,
+            ti,
+            scratch=bench_scratch,
+            config=eff_p8,
+            prepacked_input=True,
+        ),
+        produce=bench_scratch.zero_,
+        output=bench_scratch,
+        owners=(tw, ti, bench_scratch),
+    )
+
+
 class PreparedPersistentDecodeLayer:
     """Prepared SM120 persistent post-attention decode layer (W4A8 MXFP4 or TrellisMX P8)."""
 
@@ -2004,60 +2068,19 @@ class PreparedPersistentDecodeLayer:
             # Persistent scratch stays owned by the plan; private benchmark fixtures do not.
             return PreparedCall(run=lambda: None, owners=(self.scratch,))
 
-        def _benchmark_call(state: _PreparedPersistentState):
-            eff_p8 = state.p8_config
-            p8_specs = p8_att.runtime.scratch_specs(
-                self.device, self.max_tokens, config=eff_p8
+        benchmark_call = (
+            partial(
+                _persistent_p8_benchmark_call,
+                p8_att=p8_att,
+                device=self.device,
+                max_tokens=int(self.max_tokens),
+                experts=int(self.experts),
+                top_k=int(self.top_k),
+                session=session,
             )
-            nbytes = int(p8_specs[0].nbytes)
-            m = int(self.max_tokens)
-
-            def _make_p8_bench_inputs():
-                gen = torch.Generator(device="cpu")
-                gen.manual_seed(0x5EED + m * 31 + self.experts)
-                logits = torch.randn(
-                    (m, self.experts), generator=gen, dtype=torch.float32
-                )
-                ti = (
-                    torch.topk(logits, self.top_k, dim=-1)
-                    .indices.to(device=self.device, dtype=torch.int32)
-                    .contiguous()
-                )
-                tw = torch.full(
-                    (m, self.top_k),
-                    1.0 / float(self.top_k),
-                    dtype=torch.float32,
-                    device=self.device,
-                )
-                scratch = torch.zeros(
-                    (nbytes,), dtype=torch.uint8, device=self.device
-                )
-                return tw, ti, scratch
-
-            tw, ti, bench_scratch = benchmark_resource(
-                session,
-                (
-                    "decode.persistent_p8_bench",
-                    self.device.index,
-                    m,
-                    self.experts,
-                    self.top_k,
-                    nbytes,
-                ),
-                _make_p8_bench_inputs,
-            )
-            return PreparedCall(
-                run=lambda: p8_att.runtime.run_routed_fc1_fc2(
-                    tw,
-                    ti,
-                    scratch=bench_scratch,
-                    config=eff_p8,
-                    prepacked_input=True,
-                ),
-                produce=bench_scratch.zero_,
-                output=bench_scratch,
-                owners=(tw, ti, bench_scratch),
-            )
+            if race_p8_rp2
+            else None
+        )
 
         declare(
             session,
@@ -2065,7 +2088,7 @@ class PreparedPersistentDecodeLayer:
                 self.plan.request(
                     name=name,
                     prepare_call=_prepare_call,
-                    benchmark_call=_benchmark_call if race_p8_rp2 else None,
+                    benchmark_call=benchmark_call,
                 ),
             ),
         )

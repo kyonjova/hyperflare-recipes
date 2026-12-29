@@ -2353,7 +2353,7 @@ class PreparedAllReduceRMSNorm:
         declare(session, (self.plan.request(name=name,
             prepare_call=lambda state: _prepare_fused_call(state, inp=source, residual=residual, weight=weight,
                 out=output, residual_out=residual, epsilon=eps, input_addend=input_addend, **group_arguments,
-                owners=(runtime, source, residual, weight, output, input_addend, self.group_weights, self.group_ids)),
+                owners=(runtime,)),
             collective=CollectiveRequirement(key=name, ranks=ranks)),), coordinator=coordinator)
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
@@ -2416,7 +2416,7 @@ class PreparedAllReduceAdd:
             prepare_call=lambda state: _prepare_fused_call(state, inp=source, residual=residual,
                 weight=None, out=None, residual_out=residual, epsilon=0.0,
                 input_addend=input_addend, **arguments,
-                owners=(runtime, source, residual, input_addend, self.group_weights, self.group_ids)),
+                owners=(runtime,)),
             collective=CollectiveRequirement(key=name, ranks=ranks)),), coordinator=coordinator)
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self

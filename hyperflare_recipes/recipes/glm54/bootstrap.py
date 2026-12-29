@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 import gc
 import hashlib
@@ -61,7 +61,7 @@ from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.rebuild_manifest import declare_weights
-from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.scratch import GraphBufferPool, ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
@@ -874,36 +874,54 @@ def prepare_rank(
                     hidden=VISION_OUTPUT_HIDDEN,
                     image_slots=config.image_concurrency,
                 )
-                vision_storage = VisionScratch.allocate(max(PATCH_CAPACITIES), device)
                 buffers.update(vision_inputs.buffers(), **vision_prefill.buffers())
 
             forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
-            prefill_storage = DecoderScratch.allocate(
-                config.prefill_chunk_size,
-                blocks,
-                "prefill",
-                device,
-                shard=shard,
-                sample_rows=1,
-                page_tokens=page_tokens,
-                vocab_size=vocab_size,
-                dense_intermediate_size=text_config.intermediate_size,
-                loop_swa_window=text_config.loop_swa_window,
-                dcp_size=dcp_size,
-            )
-            decoder_storage = DecoderScratch.allocate(
-                decode_rows,
-                blocks,
-                "decode",
-                device,
-                shard=shard,
-                sample_rows=sample_rows,
-                page_tokens=page_tokens,
-                vocab_size=vocab_size,
-                dense_intermediate_size=text_config.intermediate_size,
-                loop_swa_window=text_config.loop_swa_window,
-                dcp_size=dcp_size,
-            )
+            # VisionScratch holds only BF16 declaration buffers and is consumed exclusively
+            # by vision graphs, while prefill and decode decoder scratch share one cursor so
+            # int32/fp32 priming metadata stays disjoint across decoder modes. Allocating
+            # VisionScratch first seeds the largest contiguous BF16 chunks so later decoder
+            # cursors pack into them. All three structures are functionalized and released
+            # before capture; allocating them inside CoreStorage.scratch_pool() lets the
+            # pool retire cleanly after tuning.
+            graph_buffers = GraphBufferPool(device, chunk_bytes=2 << 20)
+            decoder_buffers = graph_buffers.cursor()
+            scratch_pool = nullcontext() if core_storage is None else core_storage.scratch_pool()
+            with scratch_pool:
+                if has_vision:
+                    vision_storage = VisionScratch.allocate(
+                        max(PATCH_CAPACITIES),
+                        device,
+                        buffers=graph_buffers.cursor(),
+                    )
+                prefill_storage = DecoderScratch.allocate(
+                    config.prefill_chunk_size,
+                    blocks,
+                    "prefill",
+                    device,
+                    shard=shard,
+                    sample_rows=1,
+                    page_tokens=page_tokens,
+                    vocab_size=vocab_size,
+                    dense_intermediate_size=text_config.intermediate_size,
+                    loop_swa_window=text_config.loop_swa_window,
+                    dcp_size=dcp_size,
+                    buffers=decoder_buffers,
+                )
+                decoder_storage = DecoderScratch.allocate(
+                    decode_rows,
+                    blocks,
+                    "decode",
+                    device,
+                    shard=shard,
+                    sample_rows=sample_rows,
+                    page_tokens=page_tokens,
+                    vocab_size=vocab_size,
+                    dense_intermediate_size=text_config.intermediate_size,
+                    loop_swa_window=text_config.loop_swa_window,
+                    dcp_size=dcp_size,
+                    buffers=decoder_buffers,
+                )
 
             speculation = None
             if config.mtp:
@@ -1209,6 +1227,7 @@ def prepare_rank(
         scratch.clear()
         metadata.clear()
         decoder_storage = prefill_storage = vision_storage = None
+        decoder_buffers = graph_buffers = None
         storage = vision_metadata = feedback = prefill_feedback = None
         if speculation is not None:
             speculation.release_examples()
@@ -1249,9 +1268,11 @@ def prepare_rank(
         arena.release_preparation()
         if dcp_ctx is not None:
             dcp_ctx.release_declaration_examples()
-            release_preparation_session_owners(session)
-            gc.collect()
-            torch.cuda.empty_cache()
+        release_preparation_session_owners(session)
+        gc.collect()
+        torch.cuda.empty_cache()
+        if core_storage is not None:
+            scratch_pool.retire()
 
         stream = torch.cuda.Stream(device=device)
         graph_pool = torch.cuda.graph_pool_handle() if core_storage is None else core_storage.graph_pool.id

@@ -3597,7 +3597,7 @@ def test_bootstrap_forward_factories_composite_capture_cleanup_and_fail_closed(m
     order.clear()
     destroyed_pgs.clear()
 
-    def _failing_impl(snapshot, config, *, rank, group, progress=None, core_storage=None, _dcp_cleanup):
+    def _failing_impl(snapshot, config, *, rank, group, progress=None, core_storage=None, _dcp_cleanup, _tables_cleanup=None):
         ctx = DCPContext(
             shards=DCPShards.on(0, 3, torch.device("cpu")),
             kv_gather=owned_kv,

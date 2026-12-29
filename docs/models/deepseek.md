@@ -50,10 +50,14 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   `w13_layout="w31"` fall back cleanly to unshared resident weights; remaining
   multi-GPU topologies and `--enable-offload` coexistence smoke are tracked in
   `docs/TODO.txt`).
-- **Engram tables:** 188.8 GiB stored once in the core in checkpoint row order
-  (each host holds the full table; local ranks share reader/cache; TP4 assigns
+- **Engram tables:** Stored once in the core in checkpoint row order — 188.8 GiB
+  with the default `--engram-quantization fp8` (`FP8_E4M3_E8M0`, 264 B/row) or
+  103.0 GiB with opt-in `--engram-quantization nvfp4` (`NVFP4_E4M3_GLOBAL`,
+  144 B/row: 128 B packed E2M1 nibbles + 16 B block-16 FP8 E4M3 scales with
+  `global_scale = 1/32` selected by 7-point MSE optimization during preparation).
+  Each host holds the full table; local ranks share reader/cache; TP4 assigns
   2 bigram, 2 trigram, and 2 four-gram heads round-robin per rank; TP3 divides
-  24 heads evenly). Disk delivery defaults on; `--embedding-table-resident-scales`
+  24 heads evenly. Disk delivery defaults on; `--embedding-table-resident-scales`
   defaults on discrete GPUs and off on unified memory (additive to row cache);
   `--embedding-table-storage ram` loads full tables into host RAM. Engram
   n-grams do not cross image boundaries.
@@ -70,6 +74,16 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   `--markov-head-quantization nvfp4|fp8` (row-scaled E4M3 with FP32 scales).
   Re-export fresh weights when first changing head quantization.
 - **Recipe-specific options (`DeepSeek41Parameters`):**
+  - `--engram-quantization {fp8,nvfp4}`: selects the Engram embedding table
+    encoding prepared into the core (default `fp8`, 188.8 GiB). Passing `nvfp4`
+    re-quantizes Engram tables during preparation to `NVFP4_E4M3_GLOBAL`
+    (103.0 GiB, -45.4% / -85.8 GiB) using Helios's existing `NVFP4_E4M3_GLOBAL`
+    table contract; requires an `ignition` build with `EngramInputs.allocate`
+    `packed_fp4`/`scale_bytes` support and rejects the SM103 reference path.
+    Unit, Triton kernel, `CUDAGraph`, and stock `flare_heliopause.EmbeddingTables`
+    round-trip checks are verified on SM121; full-checkpoint `ignition export`
+    and live `flare run` qualification on SM121 and SM120 remains open in
+    [docs/TODO.txt](../TODO.txt).
   - `--packed-prefill`: prepares up to four text-only `TerminalPrefill` shapes
     (`W_req <= 128`, `P <= 2,048`, executing all 40 layers without bounded
     decoder-suffix truncation; see
@@ -116,10 +130,33 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     for text serving at TP4 on single-host SM120 PCIe (including direct-view
     aliasing); SM103, SM121, TP2, TP3, TP6, RoCE, vision, and scored prefill
     remain open in [docs/TODO.txt](../TODO.txt).
+  - `--shard-embed-tokens` (target-weight scope): partitions the GPU token
+    embedding table by vocabulary row on SM120 and SM121. The target and
+    drafter reduce lookup results across ranks. Device shards take precedence
+    over automatic host placement of the token table, without changing vision,
+    Markov or Engram placement. Unified exports pad the vocabulary to a common
+    multiple of the TP widths. Changing this layout requires a fresh weight
+    export. SM103 rejects the option.
+  - `--zero-rep-attention` (deployment scope): requires `--row-shard-attention`,
+    stream overlap, and at least one eligible single-host PCIe DMA row-sharded
+    prefill capacity. Eligible DMA prefill layers gather MXFP8 projections and
+    FP32 sinks from decode shards once for both halves. Without this flag,
+    automatic TP3 projection gathering retains the replicated sinks. Unified
+    exports strip the flag from offloaded entries. Both flags default to off;
+    multi-GPU qualification is tracked in [docs/TODO.txt](../TODO.txt).
   - `--enable-offload`: unified fixed-residency + 3-tier MoE offload export on
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
     TrellisMX sidecar is present).
+  - `--trellismx-duo-layout local512`: share a weight layout across TrellisMX
+    deployments by projecting Engram locally in chunks of up to 512 rows.
+    Requires a TrellisMX checkpoint and discrete SM120 GPUs on one host. TP1
+    requires offload; TP2 permits resident or offloaded experts. Unified exports
+    require LCM=2. Omit `--row-shard-prefill`, `--row-shard-attention`, and
+    `--speculative-method dfly2`. Choose a prefill chunk size of at most 512
+    tokens or a multiple of 512. Export and native serving qualification on
+    96 GiB SM120 GPUs (TP2 resident with and without DCP=2, and TP1 and TP2
+    offload) is tracked in [docs/TODO.txt](../TODO.txt).
   - `--resident-max-concurrency N`: decouple resident deployment max concurrency
     from offloaded deployment concurrency during unified multi-TP exports by
     preserving parent `--max-concurrency` and explicit speculative budgets on
@@ -130,6 +167,14 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).
+  - `--engram-presharded PATH`: JSON manifest (`{"layers": {"1": [...], "14": [...]}}`)
+    mapping each Engram layer and canonical LCM bucket to pre-sharded
+    `{"weights": {"path", "offset", "nbytes"}, "scales": {"path", "offset", "nbytes"}}`
+    blob spans (for example, already-exported Engram blobs in Flare's blob
+    cache), allowing re-export without retaining the 188.8 GiB unsharded base
+    Engram shards. Rank 0 validates every bucket for core assembly; multi-host
+    non-zero ranks validate only their own rank's local blobs. Unsupported on
+    EXL3 checkpoints and reference SM103 preparation.
   - `--dcp` / `--dcp-degree N`: opt-in grouped-superpage decode context
     parallelism (`D in {2, 3, 4}`, `1` to disable; `page_tokens = 128 * D` with
     `GROUP_TOKENS = 16` chunk interleaving and `tokens_per_record = ratio * D`).
@@ -188,7 +233,10 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   unified free memory during tuning, compilation, and capture. Tight integrated
   preparation budgets (`0` bytes tuning-growth reserve and `256 MiB`
   compile-worker device budget) apply on integrated GPUs for EXL3 checkpoints,
-  TP3 exports, and TP2 resident TrellisMX exports (non-offload).
+  TP3 exports, and TP2 resident TrellisMX exports (non-offload); for resident
+  TP2 TrellisMX on `> 64 GiB` integrated GPUs, `deepseek41` also caps
+  Ignition's integrated host headroom at `2 GiB` during `session.tune()` and
+  `capture_forwards()`.
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient
@@ -216,5 +264,17 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   over RoCEnante. At TP2 concurrency 16 with 8,192-token chunks on GB10, fixed
   allocations take 85.3 GiB/rank with 14.4 GiB KV cache at the 4 GiB reserve
   (image requests and four-Spark TP4 are unqualified on GB10).
+- **Speculation (`dspark`):** Replicates the `[129,280, 256]` Markov head on
+  every rank (+31.6 MiB/rank at TP2 / +47.3 MiB/rank at TP4 against GB10
+  fixed-VRAM budgets, eliminating the dedicated Markov vocabulary AllGather IPC
+  channel and per-draft FP32 vocabulary AllGathers) and enables block proposal
+  broadcast with fused full-softmax Markov proposals on supported BF16 batch
+  sizes (`b in {1, 2, 4}` or `b % 8 == 0`) and block-broadcast proposals for
+  `b = 6`, `b = 12`, and `--markov-head-quantization nvfp4`. Existing
+  self-contained cores continue to serve their captured sharded path; a fresh
+  export is required to adopt replicated Markov weights and block proposal
+  broadcast. Live TP2/TP4 hardware qualification (target-token correctness,
+  `top_p=0.95` acceptance rate, NVFP4 whole-head scaling, fixed VRAM, and
+  decode latency) remains open in [docs/TODO.txt](../TODO.txt).
 - **Flags:** `--draft-head-quantization`, `--markov-head-quantization`, and
   `--no-stream-overlap`.

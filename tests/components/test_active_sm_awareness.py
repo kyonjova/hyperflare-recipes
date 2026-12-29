@@ -403,6 +403,7 @@ def test_all_get_active_sm_count_imports_use_public_b12x_preparation() -> None:
     # Verify top-level-importing production modules bind the exact public callable.
     for mod_name in (
         "hyperflare_recipes.components.dense_epilogues",
+        "hyperflare_recipes.components.ergo_split_down",
         "hyperflare_recipes.components.expert_overlap",
         "hyperflare_recipes.components.gdn_recovery",
         "hyperflare_recipes.components.hyperconnection_combine",
@@ -415,7 +416,13 @@ def test_all_get_active_sm_count_imports_use_public_b12x_preparation() -> None:
         "hyperflare_recipes.components.persistent_decode",
         "hyperflare_recipes.components.shortlist_topk",
         "hyperflare_recipes.components.vocabulary_topk",
+        "hyperflare_recipes.recipes.deepseek41.attention",
+        "hyperflare_recipes.recipes.deepseek41.bootstrap",
         "hyperflare_recipes.recipes.dots_ocr.cute_decode_megakernel",
+        "hyperflare_recipes.recipes.ergo_parallax.bootstrap",
+        "hyperflare_recipes.recipes.inkling2_parallax.sm103_blocks",
+
+        "hyperflare_recipes.recipes.mistral5.decoder",
         "hyperflare_recipes.recipes.mistral5.localspark",
         "hyperflare_recipes.recipes.nemotron_h.overlap_tuning",
         "hyperflare_recipes.recipes.nemotron_parse.cute_decode_megakernel",
@@ -423,3 +430,558 @@ def test_all_get_active_sm_count_imports_use_public_b12x_preparation() -> None:
     ):
         mod = importlib.import_module(mod_name)
         assert mod.get_active_sm_count is public_get_active_sm_count
+
+
+def test_ergo_parallax_configure_deep_gemm_num_sms_uses_get_active_sm_count(monkeypatch) -> None:
+    import sys
+
+    from hyperflare_recipes.recipes.ergo_parallax import bootstrap as ergo_bootstrap
+
+    seen_sms: list[int] = []
+    seen_devs: list[object] = []
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_device_properties)
+    monkeypatch.setattr(
+        ergo_bootstrap,
+        "get_active_sm_count",
+        lambda dev: (seen_devs.append(dev), 40)[1],
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "deep_gemm",
+        SimpleNamespace(set_num_sms=lambda n: seen_sms.append(n)),
+    )
+
+    dev = torch.device("cuda", 0)
+    assert ergo_bootstrap._configure_deep_gemm_num_sms(SimpleNamespace(dynamic_mover=None), dev) == 0
+    assert seen_devs == [dev]
+    assert seen_sms == [40]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "hyperflare_recipes.components.sm103_expert_mover",
+        SimpleNamespace(query_green_context_compute_sms=lambda dev_idx, worker_sms: (dev_idx, 128 - worker_sms)),
+    )
+    assert (
+        ergo_bootstrap._configure_deep_gemm_num_sms(
+            SimpleNamespace(dynamic_mover=SimpleNamespace(worker_sm_count=16)), dev
+        )
+        == 112
+    )
+    assert seen_sms == [40, 112]
+
+
+def test_inkling2_parallax_sm103_blocks_use_get_active_sm_count(monkeypatch) -> None:
+    from hyperflare_recipes.recipes.inkling2_parallax import sm103_blocks
+
+    seen_devs: list[object] = []
+    seen_split_sms: list[int] = []
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_device_properties)
+    monkeypatch.setattr(
+        sm103_blocks,
+        "get_active_sm_count",
+        lambda dev: (seen_devs.append(dev), 40)[1],
+    )
+    orig_plan = sm103_blocks.plan_decode_splits
+
+    def _spy_plan(*args, **kwargs):
+        seen_split_sms.append(int(args[6]))
+        return orig_plan(*args, **kwargs)
+
+    monkeypatch.setattr(sm103_blocks, "plan_decode_splits", _spy_plan)
+    monkeypatch.setattr(sm103_blocks, "persistent_copy", lambda t: t)
+
+    text = SimpleNamespace(
+        heads=8,
+        kv_heads=2,
+        head_dim=64,
+        window=128,
+        hidden=512,
+        convolution_width=4,
+        local=lambda layer: layer == 0,
+    )
+    scratch = sm103_blocks.allocate_sm103_decoder_scratch(
+        max_tokens=16,
+        max_requests=2,
+        max_query_tokens=16,
+        text=text,
+        device=torch.device("cpu"),
+        compute_sms=None,
+    )
+    assert seen_devs == [torch.device("cpu")]
+    assert seen_split_sms == [40, 40]
+
+    weights = SimpleNamespace(
+        key_convolution=torch.zeros((2, 4), dtype=torch.bfloat16),
+        value_convolution=torch.zeros((2, 4), dtype=torch.bfloat16),
+        output=torch.zeros((512, 512), dtype=torch.bfloat16),
+    )
+    cache = SimpleNamespace(
+        key_history=torch.zeros((2, 2, 3, 64), dtype=torch.bfloat16),
+        value_history=torch.zeros((2, 2, 3, 64), dtype=torch.bfloat16),
+    )
+    meta = SimpleNamespace(lengths=torch.zeros((1,), dtype=torch.int32), max_query_tokens=16)
+    monkeypatch.setattr(sm103_blocks, "PreparedCausalConvolution", lambda *_a, **_kw: SimpleNamespace())
+
+    attn = sm103_blocks.PreparedSm103Attention(
+        0,
+        weights,
+        text,
+        cache,
+        meta,
+        mode="decode",
+        tokens=1,
+        mm_workspace=torch.empty((1,), dtype=torch.uint8),
+        shared_attn_scratch=scratch,
+        compute_sms=None,
+    )
+    assert attn.num_sms == 40
+    assert len(seen_devs) == 2
+
+    draft_cfg = SimpleNamespace(
+        heads=8,
+        kv_heads=2,
+        head_dim=64,
+        block_size=8,
+        window=128,
+        local_layers=(0,),
+        text={"rms_norm_eps": 1e-6, "rope_theta": 10000.0},
+    )
+    monkeypatch.setattr(sm103_blocks, "inverse_frequencies", lambda _d, _dev: torch.ones((32,), dtype=torch.float32))
+    pool = SimpleNamespace(kv_cache=lambda _i, draft=True: torch.zeros((4, 64, 2, 2, 64), dtype=torch.bfloat16))
+    draft_attn = sm103_blocks.Sm103DraftAttention(
+        0,
+        SimpleNamespace(qkv=torch.zeros((1,), dtype=torch.bfloat16)),
+        SimpleNamespace(draft=draft_cfg),
+        meta,
+        pool,
+        mm_ws=torch.empty((1,), dtype=torch.uint8),
+        compute_sms=None,
+    )
+    assert draft_attn.splits == orig_plan(True, 1, 8, 8, 2, 136, 40)
+    assert seen_split_sms[-1] == 40
+    assert len(seen_devs) == 3
+
+
+def test_w1_attn_cu_cap_sms_honors_override_and_per_device_sm_count(tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    compiler = shutil.which("c++") or shutil.which("g++")
+    if compiler is None:
+        pytest.skip("C++ compiler unavailable for w1_attn.cu host SM-cap test")
+
+    w1_path = (
+        Path(__file__).resolve().parents[2]
+        / "hyperflare_recipes/components/mega_attention_kernel/csrc/w1_attn.cu"
+    )
+    src = w1_path.read_text(encoding="utf-8")
+    start = src.index("std::atomic<int> g_num_sms_override{0};")
+    end = src.index("constexpr uint32_t kSmemPar", start)
+    snippet = src[start:end]
+
+    harness = f"""
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+
+enum cudaError_t {{ cudaSuccess = 0, cudaErrorInvalidValue = 1 }};
+enum cudaDeviceAttr {{ cudaDevAttrMultiProcessorCount = 16 }};
+
+static int g_mock_dev = 0;
+static int g_mock_sms[4] = {{160, 48, 84, 188}};
+
+static cudaError_t cudaGetDevice(int* dev) {{
+    *dev = g_mock_dev;
+    return cudaSuccess;
+}}
+
+static cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int dev) {{
+    if (attr != cudaDevAttrMultiProcessorCount || dev < 0 || dev >= 4) return cudaErrorInvalidValue;
+    *value = g_mock_sms[dev];
+    return cudaSuccess;
+}}
+
+#define TORCH_CHECK(cond, ...) do {{ assert(cond); }} while (0)
+
+{snippet}
+
+int main() {{
+    g_mock_dev = 0;
+    assert(device_num_sms() == 160);
+    assert(num_sms() == 160);
+    assert(cap_sms(0) == 160);
+    assert(cap_sms(120) == 120);
+
+    // Switching devices must not return device 0's cached SM count.
+    g_mock_dev = 1;
+    assert(device_num_sms() == 48);
+    assert(num_sms() == 48);
+    assert(cap_sms(120) == 48);
+
+    // cap_sms(max_ctas) must clamp against num_sms() when set_num_sms() is active.
+    set_num_sms(32);
+    assert(get_num_sms() == 32);
+    assert(cap_sms(0) == 32);
+    assert(cap_sms(120) == 32);
+    assert(cap_sms(16) == 16);
+
+    g_mock_dev = 0;
+    assert(get_num_sms() == 32);
+    assert(cap_sms(144) == 32);
+
+    // Clearing override restores per-device SM count.
+    set_num_sms(0);
+    assert(get_num_sms() == 160);
+    assert(cap_sms(144) == 144);
+    g_mock_dev = 1;
+    assert(get_num_sms() == 48);
+    assert(cap_sms(144) == 48);
+    return 0;
+}}
+"""
+    cpp_file = tmp_path / "test_w1_attn_sms.cpp"
+    exe_file = tmp_path / "test_w1_attn_sms"
+    cpp_file.write_text(harness, encoding="utf-8")
+    subprocess.run([compiler, "-std=c++20", "-O2", str(cpp_file), "-o", str(exe_file)], check=True)
+    subprocess.run([str(exe_file)], check=True)
+
+def test_ergo_split_down_run_prefill_down_forwards_dynamic_active_sm_count(monkeypatch):
+    """run_prefill_down resolves live get_active_sm_count per call without caching physical SMs."""
+    from hyperflare_recipes.components import ergo_split_down
+
+    sms_values = iter([144, 96])
+    seen_devs: list[object] = []
+    recorded_sms: list[int] = []
+
+    class _FakeMod:
+        def run_prefill_down(self, *args):
+            recorded_sms.append(args[-1])
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_device_properties)
+    monkeypatch.setattr(
+        ergo_split_down,
+        "get_active_sm_count",
+        lambda dev: (seen_devs.append(dev), next(sms_values))[1],
+    )
+    monkeypatch.setattr(ergo_split_down, "_require_module", lambda: _FakeMod())
+
+    empty = torch.empty((1,), dtype=torch.uint8)
+    y_out = torch.empty((1, 8192), dtype=torch.bfloat16)
+    v_buf = torch.empty((256 * 512,), dtype=torch.float32)
+    kwargs = dict(
+        w_hbm=empty,
+        w_host=empty,
+        down_slot_map=empty,
+        s_base=empty,
+        s_delta=empty,
+        dense_act_val=torch.empty((128, 4096), dtype=torch.bfloat16),
+        sparse_meta=torch.empty((1, 258), dtype=torch.int32),
+        sparse_num_blocks=torch.empty((1,), dtype=torch.int32),
+        post_norm_w=torch.empty((8192,), dtype=torch.bfloat16),
+        topk_idx=torch.empty((1, 1), dtype=torch.int64),
+        topk_weights=torch.empty((1, 1), dtype=torch.float32),
+        slot_out=torch.empty((1, 1, 8192), dtype=torch.bfloat16),
+        sum_sq_buf=torch.empty((1, 1), dtype=torch.float32),
+        shared_out=None,
+        y_out=y_out,
+        block_m=128,
+        v_buf=v_buf,
+    )
+
+    ergo_split_down.run_prefill_down(**kwargs)
+    ergo_split_down.run_prefill_down(**kwargs)
+    assert recorded_sms == [144, 96]
+    assert seen_devs == [y_out.device, y_out.device]
+
+    # Explicit positive active_sms override bypasses get_active_sm_count; non-positive fails closed.
+    ergo_split_down.run_prefill_down(**kwargs, active_sms=64)
+    assert recorded_sms[-1] == 64
+    with pytest.raises(ValueError, match="active_sms"):
+        ergo_split_down.run_prefill_down(**kwargs, active_sms=0)
+    with pytest.raises(ValueError, match="active_sms"):
+        ergo_split_down.run_prefill_down(**kwargs, active_sms=-8)
+
+
+def test_megamoe_prefill_down_forwards_live_active_sms_and_compute_cap(monkeypatch):
+    """MegaMoE l1_only_sparse prefill passes live get_active_sm_count clamped by compute_sm_count."""
+    from hyperflare_recipes.components import ergo_split_down, megamoe
+
+    recorded_sms: list[int] = []
+
+    class _FakeSplitMod:
+        def run_prefill_down(self, *args):
+            recorded_sms.append(args[-1])
+
+    class _FakeLib:
+        def get_num_sms(self):
+            return 160
+
+        def set_num_sms(self, _n):
+            pass
+
+        def fp8_fp4_mega_moe_tiered(self, *_a, **_kw):
+            pass
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_device_properties)
+    monkeypatch.setattr(ergo_split_down, "_require_module", lambda: _FakeSplitMod())
+
+    def _run_case(active_sms: int, compute_sm_count: int) -> int:
+        recorded_sms.clear()
+        monkeypatch.setattr(megamoe, "get_active_sm_count", lambda _dev: active_sms)
+        q = megamoe.MegaMoeQuery(
+            rows=64,
+            experts=4,
+            capacity=64,
+            top_k=2,
+            hidden=8192,
+            intermediate=4096,
+            shared_experts=0,
+            x_sf_stride=(1, 64),
+            shared_sf_stride=(0, 0),
+            shared_block_m=1,
+            clamp=0.0,
+            host_rows=0,
+            host_lane_clusters=0,
+            activation="relu2",
+            l1_only_sparse=True,
+            prefill_block_m=128,
+            compute_sm_count=compute_sm_count,
+        )
+        ws = SimpleNamespace(
+            library=_FakeLib(),
+            device_sms=160,
+            sparse_meta=torch.zeros((16, 258), dtype=torch.int32),
+            sparse_num_blocks=torch.zeros((1,), dtype=torch.int32),
+            dense_act_val=torch.zeros((16 * 128, 4096), dtype=torch.bfloat16),
+            slot_out=torch.zeros((64, 2, 8192), dtype=torch.bfloat16),
+            sum_sq_buf=torch.zeros((64, 2), dtype=torch.float32),
+            v_buf=torch.zeros((256 * 512,), dtype=torch.float32),
+            views=(None, None, torch.zeros((64, 2), dtype=torch.int64), torch.zeros((64, 2), dtype=torch.float32)),
+        )
+        state = megamoe._State.__new__(megamoe._State)
+        state.query = q
+        state.workspace = ws
+        state.mover_binding = None
+        dummy = torch.empty((1,), dtype=torch.uint8)
+        matrices = [dummy] * 10
+        state.run_encoded(matrices, torch.empty((64, 8192), dtype=torch.bfloat16), torch.empty((64,), dtype=torch.int8))
+        assert len(recorded_sms) == 1
+        return recorded_sms[0]
+
+    assert _run_case(active_sms=112, compute_sm_count=0) == 112
+    assert _run_case(active_sms=112, compute_sm_count=80) == 80
+    assert _run_case(active_sms=64, compute_sm_count=80) == 64
+
+def test_mistral5_decoder_moe_reserve_sms_uses_get_active_sm_count(monkeypatch):
+    from hyperflare_recipes.recipes.mistral5 import decoder as m5_decoder
+
+    seen = []
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_device_properties)
+    monkeypatch.setattr(
+        m5_decoder,
+        "get_active_sm_count",
+        lambda dev: (seen.append(dev), 40)[1],
+    )
+
+    cuda_dev = torch.device("cuda", 0)
+    assert (
+        m5_decoder._decoder_moe_reserve_sms(
+            stream_overlap=True, mode="decode", device=cuda_dev, collective_sms=0
+        )
+        == 10
+    )
+    assert seen == [cuda_dev]
+
+    monkeypatch.setattr(m5_decoder, "get_active_sm_count", lambda _dev: 44)
+    assert (
+        m5_decoder._decoder_moe_reserve_sms(
+            stream_overlap=True, mode="decode", device=cuda_dev, collective_sms=0
+        )
+        == 11
+    )
+    assert (
+        m5_decoder._decoder_moe_reserve_sms(
+            stream_overlap=True, mode="decode", device=cuda_dev, collective_sms=16
+        )
+        == 16
+    )
+    assert (
+        m5_decoder._decoder_moe_reserve_sms(
+            stream_overlap=True, mode="prefill", device=cuda_dev, collective_sms=2
+        )
+        == 2
+    )
+
+
+def test_deepseek41_kv_gather_runtime_dcp_uses_get_active_sm_count(monkeypatch):
+    import sys
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap as ds_bootstrap
+
+    seen_devs = []
+    ag_calls = []
+    active_sms = [48]
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_device_properties)
+    monkeypatch.setattr(
+        ds_bootstrap,
+        "get_active_sm_count",
+        lambda dev: (seen_devs.append(dev), active_sms[0])[1],
+    )
+    monkeypatch.setattr(
+        ds_bootstrap,
+        "create_all_gather_runtime",
+        lambda group, dev, *, max_rows, columns, ipc=None: (
+            ag_calls.append((dev, max_rows, columns)),
+            f"ag_{max_rows}_{columns}",
+        )[1],
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "b12x.comm.pcie.pcie_dcp_a2a",
+        SimpleNamespace(DCP_A2A_REQUIRED_SMS=64, SUPPORTED_WORLD_SIZES=(2, 3, 4)),
+    )
+
+    cfg = SimpleNamespace(
+        devices=(0, 1, 2, 3),
+        row_shard_attention=True,
+        prefill_chunk_size=8192,
+        policy=None,
+    )
+    coord = SimpleNamespace(spans_hosts=False)
+    storage = SimpleNamespace(peer_storage="ipc")
+    cuda_dev = torch.device("cuda", 0)
+
+    # Partitioned SM120 or 48-SM GB10 below DCP_A2A_REQUIRED_SMS (64) must reject DCP A2A.
+    for sms in (40, 48, 63):
+        active_sms[0] = sms
+        assert (
+            ds_bootstrap._kv_gather_runtime(
+                cfg, "grp", cuda_dev, coordinator=coord, core_storage=storage
+            )
+            is None
+        )
+    assert ag_calls == []
+
+    # Active SM count at the floor admits DCP A2A.
+    active_sms[0] = 64
+    rt = ds_bootstrap._kv_gather_runtime(
+        cfg, "grp", cuda_dev, coordinator=coord, core_storage=storage
+    )
+    assert rt == "ag_5120_2048"
+    assert ag_calls == [(cuda_dev, 5120, 2048)]
+    assert seen_devs == [cuda_dev] * 4
+
+
+def test_deepseek41_compressor_dual_tc_uses_get_active_sm_count(monkeypatch):
+    import importlib
+    from hyperflare_recipes.recipes.deepseek41 import attention as ds_attn
+
+    cuda_dev = torch.device("cuda", 0)
+
+    class _FakeCudaTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data):
+            return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+        @property
+        def device(self):
+            return cuda_dev
+
+    seen_devs = []
+    compile_calls = []
+    active_sms = [48]
+    real_arange = torch.arange
+
+    def _aligned_bf16(shape):
+        base = torch.zeros(shape, dtype=torch.bfloat16)
+        assert base.data_ptr() % 16 == 0
+        return _FakeCudaTensor(base)
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", _forbid_device_properties)
+    monkeypatch.setattr(
+        ds_attn,
+        "get_active_sm_count",
+        lambda dev: (seen_devs.append(dev), active_sms[0])[1],
+    )
+    monkeypatch.setattr(ds_attn.sm103_projection, "is_sm103", lambda _dev: False)
+    monkeypatch.setattr(ds_attn, "record_numeric_tensor", lambda _t: None)
+    monkeypatch.setattr(
+        ds_attn,
+        "declaration_tensor",
+        lambda _ex, _role, shape, dtype, _dev: _FakeCudaTensor(torch.zeros(shape, dtype=dtype)),
+    )
+    monkeypatch.setattr(
+        ds_attn,
+        "persistent_zeros",
+        lambda shape, dtype, _dev: _FakeCudaTensor(torch.zeros(shape, dtype=dtype)),
+    )
+    monkeypatch.setattr(ds_attn, "persistent_copy", lambda t: t)
+    monkeypatch.setattr(
+        torch,
+        "arange",
+        lambda *a, **kw: (
+            _FakeCudaTensor(real_arange(*a, **{**kw, "device": "cpu"}))
+            if kw.get("device") == cuda_dev
+            else real_arange(*a, **kw)
+        ),
+    )
+    monkeypatch.setattr(
+        ds_attn.mla_compress,
+        "plan",
+        lambda _caps: SimpleNamespace(request=lambda **kw: SimpleNamespace(**kw)),
+    )
+    monkeypatch.setattr(ds_attn, "declare", lambda _sess, _reqs: None)
+    monkeypatch.setattr(ds_attn, "_ratio2_supports_skip_commit", lambda: False)
+    monkeypatch.setattr(ds_attn, "rebase_view", lambda t: t)
+
+    bf16_gemv_mod = importlib.import_module("b12x.gemm.bf16_gemv")
+    monkeypatch.setattr(bf16_gemv_mod, "DUAL_TC_SUPPORTS_FP32_OUT_A", True)
+    monkeypatch.setattr(
+        bf16_gemv_mod,
+        "compile_dual_tc_projection",
+        lambda dev_idx, tokens, split_k, n_a, n_b, hidden, out_a_fp32=False: (
+            compile_calls.append((dev_idx, tokens, split_k, n_a, n_b, hidden, out_a_fp32)),
+            "prog",
+        )[1],
+    )
+
+    pool = SimpleNamespace(
+        config=SimpleNamespace(text={"compress_ratios": {2: 2}}),
+        region=lambda _key: torch.zeros((1, 512), dtype=torch.float32),
+    )
+    source = _aligned_bf16((4, 5120))
+    weights = {
+        "values": _aligned_bf16((512, 5120)),
+        "gates": _aligned_bf16((512, 5120)),
+        "norm": _FakeCudaTensor(torch.zeros((512,), dtype=torch.float32)),
+    }
+    metadata = SimpleNamespace(
+        starts=torch.zeros((1,), dtype=torch.int32),
+        positions=torch.zeros((4,), dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+        live_counts=torch.tensor([4, 1], dtype=torch.int32),
+    )
+    slots = torch.zeros((4,), dtype=torch.int64)
+
+    # 48 active SMs with n_a=512, n_b=512 (total_blocks=64 >= 48) -> split_k=1.
+    active_sms[0] = 48
+    comp_48 = ds_attn.PreparedCompressor(
+        2, weights, source, metadata, pool, slots,
+        session=SimpleNamespace(), name="comp.gc48",
+    )
+    assert comp_48._dual_proj is not None
+    assert comp_48._dual_proj[6] == 1
+
+    # 188 active SMs with n_a=512, n_b=512 (188 // 64 = 2) -> split_k=2.
+    active_sms[0] = 188
+    comp_188 = ds_attn.PreparedCompressor(
+        2, weights, source, metadata, pool, slots,
+        session=SimpleNamespace(), name="comp.gc188",
+    )
+    assert comp_188._dual_proj is not None
+    assert comp_188._dual_proj[6] == 2
+    assert seen_devs == [cuda_dev, cuda_dev]
+    assert [c[2] for c in compile_calls] == [1, 2]

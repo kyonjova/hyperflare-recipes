@@ -78,6 +78,13 @@ def reconstruct_model_config(importer, *, rank: int = 0) -> ModelConfig:
     if engram_manifest is None:
         raise ValueError("DeepSeek V4.1 rebuild requires an Engram manifest in the source core")
     tables = sorted(engram_manifest.get("tables", ()), key=lambda item: int(item["layer"]))
+    for table in tables:
+        encoding = str(table.get("encoding", "FP8_E4M3_E8M0"))
+        if encoding != "FP8_E4M3_E8M0":
+            raise ValueError(
+                "DeepSeek V4.1 prepared-weight rebuild only supports FP8_E4M3_E8M0 Engram tables "
+                f"(source core layer {int(table['layer'])} uses {encoding!r})"
+            )
     layer_ids = [int(t["layer"]) for t in tables]
     num_embeddings = [int(t["rows"]) for t in tables]
     compressed_vocab = int(engram_manifest["compressed_vocabulary"])

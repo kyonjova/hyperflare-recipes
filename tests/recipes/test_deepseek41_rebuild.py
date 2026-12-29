@@ -945,3 +945,45 @@ def test_build_prepared_experts_infers_canonical_presplit_for_bare_w4a8_qmma(
     assert experts._impl.representation.value.weight_pack == expected_pack
 
 
+def test_rebuild_rejects_nvfp4_engram_source_core_and_flags():
+    from ignition.errors import UsageError
+    from hyperflare_recipes.recipes.deepseek41 import engram as ds41_engram
+    from hyperflare_recipes.recipes.deepseek41 import prepared_weights as ds41_pw
+    from hyperflare_recipes.recipes.deepseek41 import recipe as ds41_recipe
+
+    nvfp4_manifest = {
+        "token_map": [0, 1, 2, 3],
+        "pad_token_id": 2,
+        "compressed_vocabulary": 4,
+        "tables": [
+            {
+                "layer": 1,
+                "rows": 4096,
+                "embedding_width": 128,
+                "scale_block": 16,
+                "encoding": ds41_engram.ENGRAM_NVFP4_ENCODING,
+                "hash": {"offsets": [0] * 24},
+            }
+        ],
+    }
+    importer = SimpleNamespace(
+        rank_catalog=lambda rank: SimpleNamespace(external_extents=(), views={}),
+        engram_manifest=lambda: nvfp4_manifest,
+        serving_contract={"max_sequence_tokens": 1048576},
+    )
+    with pytest.raises(ValueError, match="FP8_E4M3_E8M0"):
+        ds41_pw.reconstruct_model_config(importer, rank=0)
+
+    fake_plan = SimpleNamespace(
+        parameters=SimpleNamespace(
+            tiered_moe_offload=SimpleNamespace(uses_shared_extents=False),
+            engram_quantization="nvfp4",
+            engram_presharded=None,
+            trellismx_duo_layout=None,
+        ),
+        speculation=None,
+    )
+    with pytest.raises(UsageError, match="--engram-quantization nvfp4"):
+        ds41_recipe.rebuild(importer, fake_plan, compile_forwards=False, kernel_cache=None, progress=None)
+
+
