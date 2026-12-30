@@ -662,6 +662,25 @@ def _segment_slices_for_layer(
     return out
 
 
+_SEGMENT_EVICT_INTERVAL_BYTES = 64 << 20
+
+
+def _evict_segment_page_cache(fd: int, offset: int = 0, length: int = 0) -> None:
+    """Flush and evict written segment pages from Linux page cache on unified-memory hosts."""
+    fdatasync = getattr(os, "fdatasync", None)
+    if callable(fdatasync):
+        fdatasync(fd)
+    else:
+        os.fsync(fd)
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if callable(fadvise) and dontneed is not None:
+        try:
+            fadvise(fd, offset, length, dontneed)
+        except OSError:
+            pass
+
+
 @dataclass
 class _SegmentWriterState:
     staging_dir: Path | None = None
@@ -670,15 +689,42 @@ class _SegmentWriterState:
     total_recs: int = 0
     file: Any = None
     _hasher: Any = None
+    _bytes_written: int = 0
+    _bytes_evicted: int = 0
     segment_paths: list[Path] = field(default_factory=list)
     segment_digests: list[str] = field(default_factory=list)
 
+    def _evict_written_pages(self, *, final: bool = False) -> None:
+        if self.file is None:
+            return
+        self.file.flush()
+        fd = self.file.fileno()
+        if final:
+            os.fsync(fd)
+            fadvise = getattr(os, "posix_fadvise", None)
+            dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+            if callable(fadvise) and dontneed is not None:
+                try:
+                    fadvise(fd, 0, 0, dontneed)
+                except OSError:
+                    pass
+            self._bytes_evicted = self._bytes_written
+            return
+        page_size = os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else 4096
+        aligned_end = (self._bytes_written // page_size) * page_size
+        length = aligned_end - self._bytes_evicted
+        if length <= 0:
+            return
+        _evict_segment_page_cache(fd, self._bytes_evicted, length)
+        self._bytes_evicted = aligned_end
+
     def _finish_current_segment(self) -> None:
         if self.file is not None:
-            self.file.flush()
-            os.fsync(self.file.fileno())
+            self._evict_written_pages(final=True)
             self.file.close()
             self.file = None
+            self._bytes_written = 0
+            self._bytes_evicted = 0
             assert self._hasher is not None
             self.segment_digests.append(self._hasher.hexdigest())
             self._hasher = None
@@ -702,6 +748,8 @@ class _SegmentWriterState:
                 seg_path = self.staging_dir / seg_name_fn(self.seg_idx)
                 self.file = seg_path.open("wb")
                 self._hasher = hashlib.sha256()
+                self._bytes_written = 0
+                self._bytes_evicted = 0
                 self.segment_paths.append(seg_path)
                 self.recs_in_seg = 0
             take = min(total - written, recs_per_seg - self.recs_in_seg)
@@ -709,9 +757,12 @@ class _SegmentWriterState:
             self.file.write(chunk)
             assert self._hasher is not None
             self._hasher.update(chunk)
+            self._bytes_written += chunk.nbytes
             self.recs_in_seg += take
             self.total_recs += take
             written += take
+            if self._bytes_written - self._bytes_evicted >= _SEGMENT_EVICT_INTERVAL_BYTES:
+                self._evict_written_pages(final=False)
 
     def close(self) -> None:
         self._finish_current_segment()
@@ -723,6 +774,8 @@ class _SegmentWriterState:
             finally:
                 self.file = None
                 self._hasher = None
+                self._bytes_written = 0
+                self._bytes_evicted = 0
         if self.staging_dir is not None and self.staging_dir.exists():
             shutil.rmtree(self.staging_dir, ignore_errors=True)
 
@@ -2214,29 +2267,78 @@ class TieredExpertExtentPacker:
 
         atoms_to_write = [c for c in my_atoms if not self._atom_reuse[c]]
         reused_atoms = [c for c in my_atoms if self._atom_reuse[c]] if verify_existing else []
-        cached_logical: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         if atoms_to_write or reused_atoms:
+            layer_hashers = {c: hashlib.sha256() for c in (*atoms_to_write, *reused_atoms)}
+
+            def _emit_logical_chunk(
+                w3_chunk: torch.Tensor,
+                w1_chunk: torch.Tensor,
+                w2_chunk: torch.Tensor,
+                chunk_buf: torch.Tensor,
+            ) -> None:
+                n = int(w3_chunk.shape[0])
+                buf = chunk_buf[:n]
+                for c in atoms_to_write:
+                    j = c - first_atom
+                    buf[:, 0:b_half_atom].copy_(
+                        w3_chunk[:, j * I_atom : (j + 1) * I_atom, :].contiguous().reshape(n, b_half_atom)
+                    )
+                    buf[:, b_half_atom : 2 * b_half_atom].copy_(
+                        w1_chunk[:, j * I_atom : (j + 1) * I_atom, :].contiguous().reshape(n, b_half_atom)
+                    )
+                    buf[:, 2 * b_half_atom : atom_bytes].copy_(
+                        w2_chunk[:, :, j * (I_atom // 2) : (j + 1) * (I_atom // 2)]
+                        .contiguous()
+                        .reshape(n, b_w2_atom)
+                    )
+                    layer_hashers[c].update(memoryview(buf.numpy()))
+                    self._atom_writers[c].write_records(
+                        buf,
+                        recs_per_seg=self._atom_recs_per_seg,
+                        seg_name_fn=lambda k, c=c: f"atom_{c:02d}_seg_{k:03d}.bin",
+                    )
+                for c in reused_atoms:
+                    j = c - first_atom
+                    buf[:, 0:b_half_atom].copy_(
+                        w3_chunk[:, j * I_atom : (j + 1) * I_atom, :].contiguous().reshape(n, b_half_atom)
+                    )
+                    buf[:, b_half_atom : 2 * b_half_atom].copy_(
+                        w1_chunk[:, j * I_atom : (j + 1) * I_atom, :].contiguous().reshape(n, b_half_atom)
+                    )
+                    buf[:, 2 * b_half_atom : atom_bytes].copy_(
+                        w2_chunk[:, :, j * (I_atom // 2) : (j + 1) * (I_atom // 2)]
+                        .contiguous()
+                        .reshape(n, b_w2_atom)
+                    )
+                    layer_hashers[c].update(memoryview(buf.numpy()))
+
             use_loader = logical_loader is not None and (bool(atoms_to_write) or allow_logical_loader_for_verify)
             if use_loader:
                 assert logical_loader is not None
                 with temporary_expert_loading():
                     raw_logical = logical_loader()
-                cached_logical = self._validate_logical_tensors(raw_logical, num_experts=E)
+                w3_cpu, w1_cpu, w2_cpu = self._validate_logical_tensors(raw_logical, num_experts=E)
                 del raw_logical
+                chunk_e = min(E, 32)
+                chunk_buf = torch.empty((chunk_e, atom_bytes), dtype=torch.uint8)
+                for e0 in range(0, E, chunk_e):
+                    e1 = min(E, e0 + chunk_e)
+                    _emit_logical_chunk(w3_cpu[e0:e1], w1_cpu[e0:e1], w2_cpu[e0:e1], chunk_buf)
+                del w3_cpu, w1_cpu, w2_cpu, chunk_buf
             else:
                 with temporary_expert_loading():
-                    # Unrepack in small chunks (8 experts on CUDA when >=512 MiB free VRAM is
+                    # Stream unrepack in small chunks (8 experts on CUDA when >=512 MiB free VRAM is
                     # available, ~100 MiB peak temp and ~100x faster than CPU bitshifts for
-                    # canonical_presplit; falls back to 32-expert CPU chunks when VRAM is tight).
-                    w3_out = torch.empty((E, I_local, H // 2), dtype=torch.uint8)
-                    w1_out = torch.empty((E, I_local, H // 2), dtype=torch.uint8)
-                    w2_out = torch.empty((E, H, I_local // 2), dtype=torch.uint8)
+                    # canonical_presplit; falls back to 32-expert CPU chunks when VRAM is tight)
+                    # directly into per-atom writers so full-layer CPU logical tensors (~2-3 GiB)
+                    # are never materialized simultaneously on unified-memory hosts.
                     use_gpu_chunk = (
                         w1.is_cuda
                         and w2.is_cuda
                         and torch.cuda.mem_get_info(w1.device)[0] >= (512 << 20)
                     )
-                    chunk_e = 8 if use_gpu_chunk else 32
+                    chunk_e = min(E, 8 if use_gpu_chunk else 32)
+                    chunk_buf = torch.empty((chunk_e, atom_bytes), dtype=torch.uint8)
                     for e0 in range(0, E, chunk_e):
                         e1 = min(E, e0 + chunk_e)
                         if use_gpu_chunk:
@@ -2253,49 +2355,21 @@ class TieredExpertExtentPacker:
                             n64_repack=layout.n64_repack,
                             weight_pack=layout.weight_pack,
                         )
-                        w3_out[e0:e1].copy_(w3_c.to(device="cpu") if w3_c.is_cuda else w3_c)
-                        w1_out[e0:e1].copy_(w1_c.to(device="cpu") if w1_c.is_cuda else w1_c)
-                        w2_out[e0:e1].copy_(w2_c.to(device="cpu") if w2_c.is_cuda else w2_c)
-                        del w1_slice, w2_slice, w3_c, w1_c, w2_c
+                        w3_cpu_c = w3_c.to(device="cpu") if w3_c.is_cuda else w3_c
+                        w1_cpu_c = w1_c.to(device="cpu") if w1_c.is_cuda else w1_c
+                        w2_cpu_c = w2_c.to(device="cpu") if w2_c.is_cuda else w2_c
+                        _emit_logical_chunk(w3_cpu_c, w1_cpu_c, w2_cpu_c, chunk_buf)
+                        del w1_slice, w2_slice, w3_c, w1_c, w2_c, w3_cpu_c, w1_cpu_c, w2_cpu_c
+                    del chunk_buf
                     if use_gpu_chunk:
                         torch.cuda.empty_cache()
-                    cached_logical = (w3_out, w1_out, w2_out)
 
-        if cached_logical is not None:
-            w3_cpu, w1_cpu, w2_cpu = cached_logical
             for c in atoms_to_write:
-                j = c - first_atom
-                atom_packed = torch.empty((E, atom_bytes), dtype=torch.uint8)
-                atom_packed[:, 0:b_half_atom].copy_(
-                    w3_cpu[:, j * I_atom : (j + 1) * I_atom, :].contiguous().reshape(E, b_half_atom)
-                )
-                atom_packed[:, b_half_atom : 2 * b_half_atom].copy_(
-                    w1_cpu[:, j * I_atom : (j + 1) * I_atom, :].contiguous().reshape(E, b_half_atom)
-                )
-                atom_packed[:, 2 * b_half_atom : atom_bytes].copy_(
-                    w2_cpu[:, :, j * (I_atom // 2) : (j + 1) * (I_atom // 2)].contiguous().reshape(E, b_w2_atom)
-                )
-                self._atom_layer_sha256[c].append(hashlib.sha256(memoryview(atom_packed.numpy())).hexdigest())
-                self._atom_writers[c].write_records(
-                    atom_packed,
-                    recs_per_seg=self._atom_recs_per_seg,
-                    seg_name_fn=lambda k, c=c: f"atom_{c:02d}_seg_{k:03d}.bin",
-                )
+                self._atom_layer_sha256[c].append(layer_hashers[c].hexdigest())
 
             # Verify every expert in the layer (not just endpoints) against the persisted layer digest.
             for c in reused_atoms:
-                j = c - first_atom
-                atom_packed = torch.empty((E, atom_bytes), dtype=torch.uint8)
-                atom_packed[:, 0:b_half_atom].copy_(
-                    w3_cpu[:, j * I_atom : (j + 1) * I_atom, :].contiguous().reshape(E, b_half_atom)
-                )
-                atom_packed[:, b_half_atom : 2 * b_half_atom].copy_(
-                    w1_cpu[:, j * I_atom : (j + 1) * I_atom, :].contiguous().reshape(E, b_half_atom)
-                )
-                atom_packed[:, 2 * b_half_atom : atom_bytes].copy_(
-                    w2_cpu[:, :, j * (I_atom // 2) : (j + 1) * (I_atom // 2)].contiguous().reshape(E, b_w2_atom)
-                )
-                actual_layer_sha = hashlib.sha256(memoryview(atom_packed.numpy())).hexdigest()
+                actual_layer_sha = layer_hashers[c].hexdigest()
                 if actual_layer_sha != self._atom_layer_sha256[c][layer_idx]:
                     raise ValueError(
                         f"existing canonical atom {c} does not match resident weights at "
