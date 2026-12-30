@@ -2906,6 +2906,22 @@ def _preparation_identity_payload(
     return payload
 
 
+def _prebuild_tiered_moe_kernels(tiered, *, kernel_cache, offload_enabled: bool) -> None:
+    """Compile or load the tiered MoE CUDA extension before resident weights occupy host RAM."""
+    if not (
+        offload_enabled
+        or getattr(tiered, "shares_resident_slabs", False)
+        or getattr(tiered, "uses_canonical_w4a8_atoms", False)
+    ):
+        return
+    from hyperflare_recipes.components.tiered_moe_kernel import (
+        default_cache_dir,
+        initialize as init_tiered_kernel,
+    )
+
+    init_tiered_kernel(default_cache_dir(kernel_cache))
+
+
 def _capture_w4a8_resident_repack(
     layers,
     *,
@@ -2926,8 +2942,10 @@ def _capture_w4a8_resident_repack(
     already-prepared weights stay untouched, while exported cores initialize the flag to ``1`` via a
     4-byte ``StridedInitializerSpec`` alongside the raw logical MXFP4 weight segments.
     """
-    import tempfile
-    from hyperflare_recipes.components.tiered_moe_kernel import initialize as init_tiered_kernel
+    from hyperflare_recipes.components.tiered_moe_kernel import (
+        default_cache_dir,
+        initialize as init_tiered_kernel,
+    )
 
     if type(chunk_experts) is not int or chunk_experts <= 0:
         raise ValueError("chunk_experts must be a positive integer")
@@ -2991,12 +3009,7 @@ def _capture_w4a8_resident_repack(
     max_chunk = max(min(chunk_experts, num_experts) for _, _, num_experts, _, _ in layer_specs)
     max_words = max(w13_words, w2_words)
 
-    cache_dir = (
-        Path(kernel_cache)
-        if kernel_cache is not None
-        else Path(tempfile.gettempdir()) / "flare-tiered-moe-kernel"
-    )
-    mod = init_tiered_kernel(cache_dir)
+    mod = init_tiered_kernel(default_cache_dir(kernel_cache))
 
     repack_needed = persistent_zeros((1,), dtype=torch.int32, device=device)
     repack_status = persistent_zeros((1,), dtype=torch.int32, device=device)
@@ -3607,6 +3620,11 @@ def _prepare_rank_impl(
         )
         if offload_params is not base_offload_params and tiered.shares_resident_slabs and progress is not None:
             progress(f"Canonical resident MXFP4 expert atom sharing: LCM={lcm_shards}")
+        _prebuild_tiered_moe_kernels(
+            tiered,
+            kernel_cache=config.kernel_cache,
+            offload_enabled=bool(config.tiered_moe_offload.enabled),
+        )
         dfly_shard_paths = ()
         with core_storage.transient():
             peers = (

@@ -971,3 +971,88 @@ def test_canonical_resident_atoms_skip_non_primary_tuning_replicas(tmp_path):
         assert skipped is params.tiered_moe_offload
         assert skipped.extents_dir is None
         assert skipped.uses_shared_extents is False
+
+
+def test_tiered_moe_kernel_build_max_jobs_caps_under_low_ram(monkeypatch):
+    from hyperflare_recipes.components import tiered_moe_kernel as tmk
+
+    monkeypatch.delenv("MAX_JOBS", raising=False)
+    assert tmk._build_max_jobs(available_bytes=2 << 30) == 1
+    assert tmk._build_max_jobs(available_bytes=7 << 30) == 1
+    assert tmk._build_max_jobs(available_bytes=8 << 30) == 2
+    assert tmk._build_max_jobs(available_bytes=15 << 30) == 2
+    assert tmk._build_max_jobs(available_bytes=16 << 30) == 4
+    assert tmk._build_max_jobs(available_bytes=31 << 30) == 4
+    assert tmk._build_max_jobs(available_bytes=32 << 30) is None
+    assert tmk._build_max_jobs(available_bytes=0) is None
+
+    monkeypatch.setenv("MAX_JOBS", "6")
+    assert tmk._build_max_jobs(available_bytes=1 << 30) is None
+
+
+def test_tiered_moe_kernel_scoped_ninja_max_jobs_restores_env(monkeypatch):
+    from hyperflare_recipes.components import tiered_moe_kernel as tmk
+
+    monkeypatch.delenv("MAX_JOBS", raising=False)
+    with tmk._scoped_ninja_max_jobs(1):
+        assert os.environ.get("MAX_JOBS") == "1"
+    assert "MAX_JOBS" not in os.environ
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with tmk._scoped_ninja_max_jobs(2):
+            assert os.environ.get("MAX_JOBS") == "2"
+            raise RuntimeError("boom")
+    assert "MAX_JOBS" not in os.environ
+
+    monkeypatch.setenv("MAX_JOBS", "5")
+    with tmk._scoped_ninja_max_jobs(1):
+        assert os.environ.get("MAX_JOBS") == "5"
+    assert os.environ.get("MAX_JOBS") == "5"
+
+
+def test_prebuild_tiered_moe_kernels_triggers_before_weight_load(tmp_path, monkeypatch):
+    import inspect
+    from hyperflare_recipes.components import tiered_moe_kernel as tmk
+    from hyperflare_recipes.recipes.deepseek41 import bootstrap
+
+    calls: list[Path] = []
+    monkeypatch.setattr(tmk, "initialize", lambda path: calls.append(Path(path)))
+
+    # Neither shared resident slabs, canonical atoms, nor offload enabled -> no-op.
+    bootstrap._prebuild_tiered_moe_kernels(
+        SimpleNamespace(shares_resident_slabs=False, uses_canonical_w4a8_atoms=False),
+        kernel_cache=tmp_path,
+        offload_enabled=False,
+    )
+    assert calls == []
+
+    # Pre-ModelWeights.load() LCM resident sharing: shares_resident_slabs is already True
+    # while uses_canonical_w4a8_atoms (_canonical_mode) is still lazily False until layer 0.
+    bootstrap._prebuild_tiered_moe_kernels(
+        SimpleNamespace(shares_resident_slabs=True, uses_canonical_w4a8_atoms=False),
+        kernel_cache=tmp_path,
+        offload_enabled=False,
+    )
+    assert calls == [tmp_path]
+
+    # Canonical W4A8 atoms enabled -> prebuilds into kernel_cache.
+    bootstrap._prebuild_tiered_moe_kernels(
+        SimpleNamespace(shares_resident_slabs=False, uses_canonical_w4a8_atoms=True),
+        kernel_cache=tmp_path,
+        offload_enabled=False,
+    )
+    assert calls == [tmp_path, tmp_path]
+
+    # Offload enabled -> prebuilds with tempdir default when kernel_cache is None.
+    bootstrap._prebuild_tiered_moe_kernels(
+        SimpleNamespace(shares_resident_slabs=False, uses_canonical_w4a8_atoms=False),
+        kernel_cache=None,
+        offload_enabled=True,
+    )
+    assert calls[-1] == tmk.default_cache_dir(None)
+
+    # Confirm bootstrap._prepare_rank_impl() calls _prebuild_tiered_moe_kernels before ModelWeights.load().
+    src = inspect.getsource(bootstrap._prepare_rank_impl)
+    prebuild_pos = src.index("_prebuild_tiered_moe_kernels(")
+    load_pos = src.index("ModelWeights.load(")
+    assert prebuild_pos < load_pos
