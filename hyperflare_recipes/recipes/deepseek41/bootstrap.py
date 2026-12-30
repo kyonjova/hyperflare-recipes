@@ -1938,15 +1938,28 @@ def _flush_examples_declaration_pools(
             examples[("declaration_tensor.pool",)] = next_pool_factory()
 
 
+def _can_trim_core_storage(core_storage) -> bool:
+    """Whether ``core_storage.trim_unused()`` is safe to invoke outside nested scopes."""
+    return (
+        core_storage is not None
+        and callable(getattr(core_storage, "trim_unused", None))
+        and not getattr(core_storage, "_retention_scope", False)
+        and getattr(core_storage, "_retained_storage_depth", 0) == 0
+        and getattr(core_storage, "_nested_pool_depth", 0) == 0
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
 def _release_core_storage_preparation_caches(
     core_storage, device, *, tight_tp3_resident: bool
 ) -> None:
     """Release idle cached segments held by ``core_storage`` before graph capture.
 
     Drops an idle retained pool unconditionally when no retained storage scope is active.
-    On tight TP=3 resident exports, also rotates ``core_storage.pool`` to a fresh
-    ``torch.cuda.MemPool`` backed by the same allocator so PyTorch 2.x returns ~1 GiB of
-    0-allocated cached segments to CUDA while keeping live allocations intact.
+    On tight TP=3 resident exports, calls ``core_storage.trim_unused()`` (which safely unwinds
+    active pool scopes on entered ``CoreStorage`` instances) or rotates ``core_storage.pool``
+    when ``trim_unused`` is unavailable, returning wholly-inactive cached segments to CUDA
+    while keeping live allocations intact.
     """
     if core_storage is None:
         return
@@ -1955,9 +1968,14 @@ def _release_core_storage_preparation_caches(
         and getattr(core_storage, "_retained_pool", None) is not None
     ):
         core_storage._retained_pool = None
+    if not tight_tp3_resident:
+        return
+    if _can_trim_core_storage(core_storage):
+        core_storage.trim_unused()
+        release_unused()
+        return
     if (
-        not tight_tp3_resident
-        or getattr(core_storage, "_scope", None) is None
+        getattr(core_storage, "_scope", None) is None
         or getattr(core_storage, "_allocator", None) is None
     ):
         return
@@ -1966,8 +1984,7 @@ def _release_core_storage_preparation_caches(
     gc.collect()
     torch.cuda.synchronize(device)
     if getattr(core_storage, "_enter_stacks", None):
-        # An entered CoreStorage tracks its original _scope on its ExitStack; skip manual
-        # _scope mutation so __exit__ stays balanced.
+        # An entered CoreStorage without trim_unused tracks its original _scope on its ExitStack.
         torch.cuda.empty_cache()
         return
     old_scope = core_storage._scope
@@ -4732,8 +4749,14 @@ def _prepare_rank_impl(
                 if dcp_context is not None:
                     dcp_context.reset_slots()
                 if tight_tp3_resident:
-                    torch.cuda.empty_cache()
-                    if (torch.cuda.mem_get_info(device)[0] >> 20) < 768:
+                    free_mib = torch.cuda.mem_get_info(device)[0] >> 20
+                    if free_mib < 3072:
+                        if free_mib < 2560:
+                            release_unused(generation=1)
+                        torch.cuda.empty_cache()
+                        if _can_trim_core_storage(core_storage):
+                            core_storage.trim_unused()
+                    if free_mib < 768:
                         _gc.collect()
                         torch.cuda.empty_cache()
         capture_collectives = _capture_collective_target(

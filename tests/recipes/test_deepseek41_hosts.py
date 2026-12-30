@@ -1061,3 +1061,37 @@ def test_roce_row_shard_and_packed_prefill_engram_scratch_geometry(tmp_path, mon
     key = ("engram.gathered", torch.bfloat16, torch.device("cpu"))
     assert key in examples
     assert tuple(examples[key].shape) == (tokens, 6144)
+
+
+def test_release_core_storage_preparation_caches_uses_trim_unused_on_entered_storage(monkeypatch):
+    import torch
+
+    trimmed: list[bool] = []
+    released: list[bool] = []
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(bootstrap, "release_unused", lambda *a, **kw: released.append(True))
+
+    entered_storage = SimpleNamespace(
+        _retained_storage_depth=0,
+        _retained_pool=object(),
+        _retention_scope=False,
+        _nested_pool_depth=0,
+        _enter_stacks=[object()],
+        trim_unused=lambda: trimmed.append(True) or 0,
+    )
+    assert bootstrap._can_trim_core_storage(entered_storage) is True
+    bootstrap._release_core_storage_preparation_caches(
+        entered_storage, torch.device("cpu"), tight_tp3_resident=True
+    )
+    assert entered_storage._retained_pool is None
+    assert trimmed == [True]
+    assert released == [True]
+
+    # Must not invoke trim_unused inside retention or nested pool scopes.
+    for blocked in (
+        SimpleNamespace(_retention_scope=True, _retained_storage_depth=0, _nested_pool_depth=0, trim_unused=lambda: 0),
+        SimpleNamespace(_retention_scope=False, _retained_storage_depth=1, _nested_pool_depth=0, trim_unused=lambda: 0),
+        SimpleNamespace(_retention_scope=False, _retained_storage_depth=0, _nested_pool_depth=1, trim_unused=lambda: 0),
+    ):
+        assert bootstrap._can_trim_core_storage(blocked) is False
