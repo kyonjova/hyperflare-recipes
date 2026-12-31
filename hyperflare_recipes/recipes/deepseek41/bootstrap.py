@@ -1960,15 +1960,28 @@ def _flush_examples_declaration_pools(
             examples[("declaration_tensor.pool",)] = next_pool_factory()
 
 
+def _can_trim_core_storage(core_storage) -> bool:
+    """Whether ``core_storage.trim_unused()`` is safe to invoke outside nested scopes."""
+    return (
+        core_storage is not None
+        and callable(getattr(core_storage, "trim_unused", None))
+        and not getattr(core_storage, "_retention_scope", False)
+        and getattr(core_storage, "_retained_storage_depth", 0) == 0
+        and getattr(core_storage, "_nested_pool_depth", 0) == 0
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
 def _release_core_storage_preparation_caches(
     core_storage, device, *, tight_tp3_resident: bool
 ) -> None:
     """Release idle cached segments held by ``core_storage`` before graph capture.
 
     Drops an idle retained pool unconditionally when no retained storage scope is active.
-    On tight TP=3 resident exports, also rotates ``core_storage.pool`` to a fresh
-    ``torch.cuda.MemPool`` backed by the same allocator so PyTorch 2.x returns ~1 GiB of
-    0-allocated cached segments to CUDA while keeping live allocations intact.
+    On tight TP=3 resident exports, calls ``core_storage.trim_unused()`` (which safely unwinds
+    active pool scopes on entered ``CoreStorage`` instances) or rotates ``core_storage.pool``
+    when ``trim_unused`` is unavailable, returning wholly-inactive cached segments to CUDA
+    while keeping live allocations intact.
     """
     if core_storage is None:
         return
@@ -1977,9 +1990,14 @@ def _release_core_storage_preparation_caches(
         and getattr(core_storage, "_retained_pool", None) is not None
     ):
         core_storage._retained_pool = None
+    if not tight_tp3_resident:
+        return
+    if _can_trim_core_storage(core_storage):
+        core_storage.trim_unused()
+        release_unused()
+        return
     if (
-        not tight_tp3_resident
-        or getattr(core_storage, "_scope", None) is None
+        getattr(core_storage, "_scope", None) is None
         or getattr(core_storage, "_allocator", None) is None
     ):
         return
@@ -1988,8 +2006,7 @@ def _release_core_storage_preparation_caches(
     gc.collect()
     torch.cuda.synchronize(device)
     if getattr(core_storage, "_enter_stacks", None):
-        # An entered CoreStorage tracks its original _scope on its ExitStack; skip manual
-        # _scope mutation so __exit__ stays balanced.
+        # An entered CoreStorage without trim_unused tracks its original _scope on its ExitStack.
         torch.cuda.empty_cache()
         return
     old_scope = core_storage._scope
@@ -3180,6 +3197,7 @@ def _tuning_growth_scope(
 
 
 _TIGHT_INTEGRATED_TRELLISMX_HEADROOM_BYTES = 2 << 30
+_TIGHT_INTEGRATED_TP3_HEADROOM_BYTES = 4 << 30
 
 
 def _compile_worker_scope(
@@ -3194,16 +3212,17 @@ def _compile_worker_scope(
 
 @contextlib.contextmanager
 def _tuning_headroom_scope(
-    device, *, world_size: int, is_trellismx: bool = False
+    device, *, world_size: int, is_trellismx: bool = False, tiered_offload: bool = False
 ):
-    """Cap Ignition's integrated host headroom at 2 GiB during tuning and compile for resident TP=2 TrellisMX."""
+    """Cap Ignition's integrated host headroom during tuning and compile on tight > 64 GiB UMA ranks."""
     props = torch.cuda.get_device_properties(device)
-    if not (
-        props.is_integrated
-        and getattr(props, "total_memory", 0) > (64 << 30)
-        and is_trellismx
-        and world_size == 2
-    ):
+    cap_bytes = None
+    if props.is_integrated and getattr(props, "total_memory", 0) > (64 << 30):
+        if is_trellismx and world_size == 2:
+            cap_bytes = _TIGHT_INTEGRATED_TRELLISMX_HEADROOM_BYTES
+        elif not is_trellismx and not tiered_offload and world_size == 3:
+            cap_bytes = _TIGHT_INTEGRATED_TP3_HEADROOM_BYTES
+    if cap_bytes is None:
         yield
         return
     from ignition.preparation import host_memory as _host_memory
@@ -3211,9 +3230,7 @@ def _tuning_headroom_scope(
     prev_headroom = _host_memory._HEADROOM_BYTES
     release_unused()
     torch.cuda.empty_cache()
-    _host_memory._HEADROOM_BYTES = min(
-        prev_headroom, _TIGHT_INTEGRATED_TRELLISMX_HEADROOM_BYTES
-    )
+    _host_memory._HEADROOM_BYTES = min(prev_headroom, cap_bytes)
     try:
         yield
     finally:
@@ -4697,6 +4714,7 @@ def _prepare_rank_impl(
             device,
             world_size=shard.world_size,
             is_trellismx=is_trellismx,
+            tiered_offload=bool(config.tiered_moe_offload.enabled),
         )
         with _defer_declaration_scratch(device, decoder_scratch_pools, deferred_vision_pool), growth_scope:
             with (
@@ -4774,8 +4792,14 @@ def _prepare_rank_impl(
                 if dcp_context is not None:
                     dcp_context.reset_slots()
                 if tight_tp3_resident:
-                    torch.cuda.empty_cache()
-                    if (torch.cuda.mem_get_info(device)[0] >> 20) < 768:
+                    free_mib = torch.cuda.mem_get_info(device)[0] >> 20
+                    if free_mib < 3072:
+                        if free_mib < 2560:
+                            release_unused(generation=1)
+                        torch.cuda.empty_cache()
+                        if _can_trim_core_storage(core_storage):
+                            core_storage.trim_unused()
+                    if free_mib < 768:
                         _gc.collect()
                         torch.cuda.empty_cache()
         capture_collectives = _capture_collective_target(
