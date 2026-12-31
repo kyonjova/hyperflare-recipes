@@ -2367,4 +2367,125 @@ int main() {{
     subprocess.run([str(bin_path)], check=True)
 
 
+def test_segment_writer_evicts_page_cache_periodically_and_on_finish(tmp_path: Path, monkeypatch):
+    import os
+    from hyperflare_recipes.components.tiered_moe import packer as packer_mod
+
+    fadvise_calls: list[tuple[int, int, int, int]] = []
+    fdatasync_calls: list[int] = []
+    fsync_calls: list[int] = []
+
+    monkeypatch.setattr(packer_mod, "_SEGMENT_EVICT_INTERVAL_BYTES", 8192)
+    monkeypatch.setattr(
+        os,
+        "posix_fadvise",
+        lambda fd, offset, length, advice: fadvise_calls.append((fd, offset, length, advice)),
+        raising=False,
+    )
+    monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
+    monkeypatch.setattr(os, "fdatasync", lambda fd: fdatasync_calls.append(fd), raising=False)
+    monkeypatch.setattr(os, "fsync", lambda fd: fsync_calls.append(fd))
+
+    writer = packer_mod._SegmentWriterState(staging_dir=tmp_path / "stage")
+    # Write 3 records of 8192 bytes each (24 KiB) across a 2-record segment boundary.
+    records = torch.arange(3 * 8192, dtype=torch.int64).remainder(251).to(torch.uint8).reshape(3, 8192)
+    writer.write_records(records[:1], recs_per_seg=2, seg_name_fn=lambda k: f"atom_00_seg_{k:03d}.bin")
+    writer.write_records(records[1:], recs_per_seg=2, seg_name_fn=lambda k: f"atom_00_seg_{k:03d}.bin")
+    writer.close()
+
+    assert len(writer.segment_paths) == 2
+    assert writer.total_recs == 3
+    # Periodic fdatasync + aligned partial-range eviction ran during writes.
+    assert len(fdatasync_calls) >= 2
+    partial_evicts = [call for call in fadvise_calls if call[2] > 0]
+    assert partial_evicts and all(call[3] == 4 for call in partial_evicts)
+    # Final fsync + whole-file eviction (offset=0, length=0) ran for both closed segments.
+    assert len(fsync_calls) == 2
+    final_evicts = [call for call in fadvise_calls if call[1] == 0 and call[2] == 0]
+    assert len(final_evicts) == 2
+
+
+def test_canonical_layer_streaming_matches_full_pack_with_tail_chunks(tmp_path: Path):
+    """Streaming 32-expert chunks with a non-multiple expert count (E=35) matches full-layer packing bit-for-bit."""
+    import hashlib
+
+    E, H, I_local, lcm = 35, 256, 256, 4
+    W = 2  # C = lcm // W = 2 atoms per rank, I_atom = 128
+    I_atom = I_local // (lcm // W)
+    gen = torch.Generator().manual_seed(1234)
+    w3_u8 = torch.randint(0, 256, (E, I_local, H // 2), dtype=torch.uint8, generator=gen)
+    w1_u8 = torch.randint(0, 256, (E, I_local, H // 2), dtype=torch.uint8, generator=gen)
+    w2_u8 = torch.randint(0, 256, (E, H, I_local // 2), dtype=torch.uint8, generator=gen)
+    w13_sfb = torch.ones((E, 16), dtype=torch.uint8)
+    w2_sfb = torch.ones((E, 16), dtype=torch.uint8)
+
+    prepared = _make_fake_w4a8_prepared(
+        w3_u8=w3_u8,
+        w1_u8=w1_u8,
+        w2_u8=w2_u8,
+        w13_sfb=w13_sfb,
+        w2_sfb=w2_sfb,
+        hidden_size=H,
+        intermediate_size=I_local,
+        n64_repack=False,
+    )
+    base_dir = tmp_path / "extents"
+    cfg = TieredMoeConfig(
+        num_layers=1,
+        num_experts=E,
+        hidden_size=H,
+        intermediate_size=I_local,
+        top_k=2,
+        extents_dir=base_dir / "tp2_rank0",
+        predictor_mode="none",
+        rank=0,
+        world_size=W,
+        lcm_shards=lcm,
+        shared_base_dir=base_dir,
+        model_tag="stream-test",
+        checkpoint_key="ckpt-stream-test",
+    )
+    packer = TieredExpertExtentPacker(cfg)
+    packer.attach_resident_layer(0, prepared)
+    _dir, seg_paths, layout = packer.finalize()
+    assert isinstance(layout, ExpertSlabLayout)
+
+    b_half = I_atom * (H // 2)
+    b_w2 = H * (I_atom // 2)
+    for c in range(2):
+        expected = torch.empty((E, layout.atom_bytes), dtype=torch.uint8)
+        expected[:, 0:b_half].copy_(w3_u8[:, c * I_atom : (c + 1) * I_atom, :].contiguous().reshape(E, b_half))
+        expected[:, b_half : 2 * b_half].copy_(w1_u8[:, c * I_atom : (c + 1) * I_atom, :].contiguous().reshape(E, b_half))
+        expected[:, 2 * b_half : layout.atom_bytes].copy_(
+            w2_u8[:, :, c * (I_atom // 2) : (c + 1) * (I_atom // 2)].contiguous().reshape(E, b_w2)
+        )
+        expected_bytes = bytes(memoryview(expected.numpy()))
+        expected_sha = hashlib.sha256(expected_bytes).hexdigest()
+        seg_file = packer._canonical_atom_seg_path(c, 0)
+        assert seg_file.read_bytes() == expected_bytes
+        assert packer._atom_layer_sha256[c] == [expected_sha]
+
+    # Re-packing against existing atoms verifies every chunk and rejects a single-byte tail corruption.
+    recheck = TieredExpertExtentPacker(cfg)
+    recheck.attach_resident_layer(0, prepared)
+    recheck.finalize()
+
+    w3_bad = w3_u8.clone()
+    w3_bad[E - 1, 0, 0] ^= 1
+    bad_prepared = _make_fake_w4a8_prepared(
+        w3_u8=w3_bad,
+        w1_u8=w1_u8,
+        w2_u8=w2_u8,
+        w13_sfb=w13_sfb,
+        w2_sfb=w2_sfb,
+        hidden_size=H,
+        intermediate_size=I_local,
+        n64_repack=False,
+    )
+    corrupt = TieredExpertExtentPacker(cfg)
+    with pytest.raises(ValueError, match="does not match resident weights"):
+        corrupt.attach_resident_layer(0, bad_prepared)
+    corrupt.close()
+
+
 
