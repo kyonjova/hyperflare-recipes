@@ -226,6 +226,14 @@ _REVIEWED: dict[str, dict[str, int]] = {
     },
     "recipes.kimi31.local_slots": {"PreparedLocalSlots:plan": 1},
     "recipes.mistral5.attention": {"PreparedSparseMQA:fp8_kv_plan": 1},  # Fixed Triton FP8 block-128 KV writer.
+    "recipes.mistral5.dcp": {"PreparedMistral5DCPRecon": 1},  # pcie.owner_plan fixes the runtime's specialization
+    # The persistent kernels pass their only config as an override.
+    "recipes.mistral5.persistent_finish": {"PreparedMistral5Finish": 1},
+    "recipes.mistral5.persistent_gdp": {"PreparedMistral5GdpWoAr": 1},
+    "recipes.mistral5.persistent_routed": {
+        "PreparedMistral5RoutedLocal": 1,
+        "PreparedMistral5CompactPrefillExperts": 1,
+    },
     "recipes.qwen38.attention": {"PreparedAttention:self.writer": 1},
     "recipes.qwen38.qsa_sharded": {"PreparedShardedQSA:self.select_plan": 1},
     "recipes.qwen38.tether": {"PreparedTetherPLELookup": 1},  # Fixed Triton lookup verified above.
