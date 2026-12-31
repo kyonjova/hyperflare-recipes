@@ -5,16 +5,75 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import cache
 import hashlib
+import os
 from pathlib import Path
+import tempfile
 
 _LOADED: dict[str, object] = {}
 
+_LOW_MEM_SINGLE_JOB_BYTES = 8 << 30
+_LOW_MEM_DUAL_JOB_BYTES = 16 << 30
+_LOW_MEM_QUAD_JOB_BYTES = 32 << 30
 
-def initialize(kernel_cache: Path | str):
+
+def default_cache_dir(kernel_cache: Path | str | None) -> Path:
+    """Resolve the extension build cache directory for tiered MoE CUDA kernels."""
+    if kernel_cache is not None:
+        return Path(kernel_cache)
+    return Path(tempfile.gettempdir()) / "flare-tiered-moe-kernel"
+
+
+def _host_available_bytes() -> int:
+    try:
+        from ignition.preparation.host_memory import available_bytes
+
+        return int(available_bytes())
+    except Exception:
+        pass
+    if os.name != "nt":
+        try:
+            for line in Path("/proc/meminfo").read_text().splitlines():
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            return 0
+    return 0
+
+
+def _build_max_jobs(*, available_bytes: int | None = None) -> int | None:
+    """Bound concurrent nvcc/g++ jobs when host RAM is tight so ninja does not force swap."""
+    if os.environ.get("MAX_JOBS"):
+        return None
+    avail = _host_available_bytes() if available_bytes is None else int(available_bytes)
+    if avail <= 0:
+        return None
+    if avail < _LOW_MEM_SINGLE_JOB_BYTES:
+        return 1
+    if avail < _LOW_MEM_DUAL_JOB_BYTES:
+        return 2
+    if avail < _LOW_MEM_QUAD_JOB_BYTES:
+        return 4
+    return None
+
+
+@contextmanager
+def _scoped_ninja_max_jobs(max_jobs: int | None):
+    if max_jobs is None or "MAX_JOBS" in os.environ:
+        yield
+        return
+    os.environ["MAX_JOBS"] = str(max_jobs)
+    try:
+        yield
+    finally:
+        os.environ.pop("MAX_JOBS", None)
+
+
+def initialize(kernel_cache: Path | str | None):
     """Compile or load the cached tiered MoE offload CUDA extension before graph capture."""
-    key = str(Path(kernel_cache).resolve())
+    key = str(default_cache_dir(kernel_cache).resolve())
     cached = _LOADED.get(key)
     if cached is not None:
         return cached
@@ -61,18 +120,19 @@ def _build(kernel_cache: Path, major: int, minor: int):
         str(csrc_dir / "unpack_trellismx.cu"),
         str(csrc_dir / "bindings.cpp"),
     ]
-    return load(
-        name="flare_tiered_moe_offload",
-        sources=sources,
-        extra_include_paths=[str(csrc_dir), str(async_transfer.include_dir())],
-        extra_cuda_cflags=[
-            "-O3",
-            "-std=c++20",
-            "-lineinfo",
-            "--use_fast_math",
-            "-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",
-            gencode,
-        ],
-        build_directory=str(build),
-        verbose=False,
-    )
+    with _scoped_ninja_max_jobs(_build_max_jobs()):
+        return load(
+            name="flare_tiered_moe_offload",
+            sources=sources,
+            extra_include_paths=[str(csrc_dir), str(async_transfer.include_dir())],
+            extra_cuda_cflags=[
+                "-O3",
+                "-std=c++20",
+                "-lineinfo",
+                "--use_fast_math",
+                "-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",
+                gencode,
+            ],
+            build_directory=str(build),
+            verbose=False,
+        )
