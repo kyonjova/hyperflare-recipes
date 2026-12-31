@@ -258,6 +258,16 @@ class DeepSeek41Parameters(RecipeParameters):
         help="path to a JSON manifest mapping DeepSeek V4.1 Engram layers and canonical LCM buckets to pre-sharded blob spans (omitting unsharded Engram shards)",
         status_label=lambda v: f"pre-sharded Engram ({Path(v).name})" if v else None,
     )
+    guardrail_sidecar: str | None = param(
+        None,
+        flag="--guardrail-sidecar",
+        metavar="PATH",
+        value_type=str,
+        group="advanced options",
+        scope=ParameterScope.COMBINE,
+        help="path to a safetensors pre-LM-head guardrail sidecar activated per request by cache-invariant core_parameters.atlas_stir_tool and atlas_stir_scale",
+        status_label=lambda v: f"guardrail sidecar ({Path(v).name})" if v else None,
+    )
     packed_prefill: bool = param(
         False,
         flag="--packed-prefill",
@@ -771,6 +781,12 @@ class DeepSeek41Parameters(RecipeParameters):
                 )
         if self.shard_embed_tokens and any(gpu.capability == (10, 3) for gpu in context.gpus):
             raise UsageError("--shard-embed-tokens requires the SM120 or SM121 tensor-parallel recipe")
+        if self.guardrail_sidecar is not None:
+            guardrail_path = Path(self.guardrail_sidecar).expanduser()
+            if not guardrail_path.is_file():
+                raise UsageError(f"--guardrail-sidecar file does not exist: {guardrail_path}")
+            if context.world_size == 1 and any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError("reference SM103 preparation does not support --guardrail-sidecar")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):
@@ -1098,21 +1114,20 @@ class DeepSeek41Parameters(RecipeParameters):
             entries.append(("dcp", ParameterScope.DEPLOYMENT, False))
         # Preserve the manifest of existing replicated exports, including target-weight reuse.
         entries = [item for item in entries if item[0] not in ("shard_embed_tokens", "zero_rep_attention") or item[2]]
-        steering_sha: str | None = None
         if self.steering_sidecar is not None:
             from hashlib import file_digest
 
             sidecar_path = Path(self.steering_sidecar).expanduser()
             if not sidecar_path.is_file():
                 raise UsageError(f"--steering-sidecar file does not exist: {sidecar_path}")
-            # Weight reuse compares target-weight parameters, not the sidecar path or tuning identity.
+            # Scoped to COMBINE so multi-TP combine rejects mismatched sidecars while
+            # single-deployment --reuse-weights / rebuild can swap sidecars cleanly.
             try:
                 with sidecar_path.open("rb") as sidecar:
                     digest = file_digest(sidecar, "sha256").hexdigest()
             except OSError as exc:
                 raise UsageError(f"failed to read --steering-sidecar file {sidecar_path}: {exc}") from exc
-            steering_sha = digest
-            entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
+            entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.COMBINE, digest))
         if self.engram_presharded is not None:
             from hashlib import file_digest
 
@@ -1130,14 +1145,26 @@ class DeepSeek41Parameters(RecipeParameters):
         entries = [item for item in entries if item[0] != "engram_quantization"]
         if self.engram_quantization != "fp8":
             entries.append(("engram_quantization", ParameterScope.TARGET_WEIGHT, self.engram_quantization))
+        if self.guardrail_sidecar is not None:
+            from hashlib import file_digest
+
+            guardrail_path = Path(self.guardrail_sidecar).expanduser()
+            if not guardrail_path.is_file():
+                raise UsageError(f"--guardrail-sidecar file does not exist: {guardrail_path}")
+            try:
+                with guardrail_path.open("rb") as sidecar:
+                    guardrail_digest = file_digest(sidecar, "sha256").hexdigest()
+            except OSError as exc:
+                raise UsageError(f"failed to read --guardrail-sidecar file {guardrail_path}: {exc}") from exc
+            entries.append(("deepseek41.guardrail_sidecar_sha256", ParameterScope.COMBINE, guardrail_digest))
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         policy = self.resolve_policy(context)
-        if policy.has_non_legacy_target_weight_layout(steering_sidecar_sha256=steering_sha):
+        if policy.has_non_legacy_target_weight_layout():
             entries.append((
                 "deepseek41.target_weight_layout_fingerprint",
                 ParameterScope.TARGET_WEIGHT,
-                policy.target_weight_layout_fingerprint(steering_sidecar_sha256=steering_sha),
+                policy.target_weight_layout_fingerprint(),
             ))
         if policy.has_non_legacy_draft_weight_layout():
             entries.append((

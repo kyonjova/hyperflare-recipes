@@ -1191,12 +1191,13 @@ def test_packed_prefill_1024_cap_and_packed_speculative_pruning():
     assert all(tokens <= 64 for _, tokens in pruned_shapes)
     assert not any(batch > 16 and tokens > 64 for batch, tokens in pruned_shapes)
 
-    assert FORWARD_NAMESPACE_KEYS == ("engram_chunk_rows", "steering", "trellismx_duo_layout")
+    assert FORWARD_NAMESPACE_KEYS == ("engram_chunk_rows", "steering", "guardrails", "trellismx_duo_layout")
     stub_weights = SimpleNamespace(steering=None, config=SimpleNamespace(decoder_start=20))
     ns = build_forward_namespace(stub_weights, pol)
     assert ns == {}
     assert forward_namespace_exclude_for("vision", weights=stub_weights) == FORWARD_NAMESPACE_KEYS
     assert forward_namespace_exclude_for("prefill", encoder_only=True, weights=stub_weights) == (
+        "guardrails",
         "steering",
     )
     assert forward_namespace_exclude_for("decode", weights=stub_weights) == ()

@@ -83,14 +83,14 @@ def test_weight_reuse_distinguishes_sidecar_contents_at_same_path(tmp_path):
     from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
     from ignition.parameters import ParameterContext, ParameterScope
 
-    def target_weights(path):
+    def combine_sidecars(path):
         params = DeepSeek41Parameters(steering_sidecar=str(path) if path else None)
         return {k: v for k, scope, v in params.manifest_parameters(ParameterContext())
-                if scope is ParameterScope.TARGET_WEIGHT}
+                if scope is ParameterScope.COMBINE}
 
-    unsteered = target_weights(None)
-    first = target_weights(_write_sidecar(tmp_path))
-    second = target_weights(_write_sidecar(tmp_path, alphas=(1.75, 3.26)))
+    unsteered = combine_sidecars(None)
+    first = combine_sidecars(_write_sidecar(tmp_path))
+    second = combine_sidecars(_write_sidecar(tmp_path, alphas=(1.75, 3.26)))
     assert first != unsteered
     assert second != first
 
@@ -614,13 +614,16 @@ def test_pre_o_proj_sm120_cubin(width, rank, tensor_strength, inplace):
         "InPtr": "constexpr" if inplace else "*bf16", "ReadPtr": "*bf16", "OutPtr": "*bf16",
         "AddendPtr": "constexpr",
         "BasisPtr": "*fp32", "ReadBasisPtr": "*fp32", "GainPtr": "*fp32", "ScalePtr": "*fp32",
-        "StrengthPtr": "*fp32", "strength": "fp32", "in_row_stride": "i32", "read_row_stride": "i32",
+        "StrengthPtr": "*fp32", "GateDirPtr": "*fp32", "GateParamsPtr": "*fp32",
+        "GateTauPtr": "*fp32", "GateTempPtr": "*fp32",
+        "strength": "fp32", "in_row_stride": "i32", "read_row_stride": "i32",
         "out_row_stride": "i32", "addend_row_stride": "i32",
         "basis_row_stride": "i32", "read_basis_row_stride": "i32",
         "scale_row_stride": "i32", "strength_stride": "i32",
     }
     constants = dict(AddendPtr=None, HIDDEN=4096, READ_WIDTH=width, RANK=rank, HAS_STRENGTH=True,
-                     STRENGTH_IS_TENSOR=tensor_strength, HAS_GAIN=False, HAS_ADDEND=False, BLOCK_D=1024)
+                     STRENGTH_IS_TENSOR=tensor_strength, HAS_GAIN=False, HAS_ADDEND=False,
+                     HAS_GATE=False, HAS_DIR_GATE=False, CLAMP_NEGATIVE=False, BLOCK_D=1024)
     if inplace:
         constants["InPtr"] = None
     source = ASTSource(fn=kernel, signature=signature, constexprs=constants)

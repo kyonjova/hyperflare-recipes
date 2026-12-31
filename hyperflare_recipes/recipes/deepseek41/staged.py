@@ -79,6 +79,7 @@ from hyperflare_recipes.components.packed_speculation import (
     _packed_round_prologue_kernel,
     _unpack_and_publish_confidence_kernel,
 )
+from hyperflare_recipes.components.guardrails import apply_guardrails_to_hidden
 from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.paged_generation import PreparedGeneration
 from hyperflare_recipes.components.parallel_draft import (
@@ -100,7 +101,7 @@ from .decoder import (
 )
 from .draft_feedback import concatenate_stream_means
 from .engram import _engram_order_after
-from .steering import SteeringScaleViews
+from .steering import SteeringScaleViews, steering_structural_signature
 from .tp3_policy import DeepSeek41TP3Policy
 
 
@@ -174,6 +175,7 @@ class _MetadataLayout:
     has_rotary_positions: bool
     has_steering_scale: bool
     device: torch.device
+    has_guardrails: bool = False
 
     @classmethod
     def from_metadata(cls, meta: Metadata) -> _MetadataLayout:
@@ -186,6 +188,7 @@ class _MetadataLayout:
             has_rotary_positions=meta.rotary_positions is not None,
             has_steering_scale=meta.steering_scale is not None,
             device=meta.token_ids.device,
+            has_guardrails=getattr(meta, "atlas_stir_scale", None) is not None,
         )
 
     @classmethod
@@ -202,6 +205,7 @@ class _MetadataLayout:
             has_rotary_positions=hasattr(batch, "rotary_offset"),
             has_steering_scale=getattr(inputs, "steering_scales", None) is not None,
             device=inputs.page_tables.device,
+            has_guardrails=getattr(inputs, "atlas_stir_scales", None) is not None,
         )
 
     @classmethod
@@ -219,6 +223,7 @@ class _MetadataLayout:
             has_rotary_positions=bool(has_rotary_positions),
             has_steering_scale=getattr(inputs, "steering_scales", None) is not None,
             device=inputs.page_tables.device,
+            has_guardrails=getattr(inputs, "atlas_stir_scales", None) is not None,
         )
 
     @classmethod
@@ -233,6 +238,7 @@ class _MetadataLayout:
             has_rotary_positions=False,
             has_steering_scale=source_layout.has_steering_scale,
             device=source_layout.device,
+            has_guardrails=source_layout.has_guardrails,
         )
 
     @property
@@ -244,6 +250,8 @@ class _MetadataLayout:
             count += 1
         if self.has_steering_scale:
             count += 1
+        if self.has_guardrails:
+            count += 2
         return count
 
     def specs(self) -> tuple[StageTensorSpec, ...]:
@@ -265,6 +273,9 @@ class _MetadataLayout:
         if self.has_rotary_positions:
             out.append(StageTensorSpec((self.tokens, 1), torch.int64, d))
         if self.has_steering_scale:
+            out.append(StageTensorSpec((self.tokens, 1), torch.float32, d))
+        if self.has_guardrails:
+            out.append(StageTensorSpec((self.tokens, 1), torch.float32, d))
             out.append(StageTensorSpec((self.tokens, 1), torch.float32, d))
         return tuple(out)
 
@@ -288,6 +299,9 @@ def _pack_metadata(meta: Metadata, layout: _MetadataLayout) -> tuple[torch.Tenso
         items.append(meta.rotary_positions)
     if layout.has_steering_scale:
         items.append(meta.steering_scale)
+    if layout.has_guardrails:
+        items.append(meta.atlas_stir_scale)
+        items.append(meta.atlas_stir_tool)
     return tuple(items)
 
 
@@ -316,6 +330,12 @@ def _unpack_metadata(args: tuple, pos: int, layout: _MetadataLayout) -> tuple[Me
     if layout.has_steering_scale:
         steering_scale = args[cur]
         cur += 1
+    atlas_stir_scale = None
+    atlas_stir_tool = None
+    if layout.has_guardrails:
+        atlas_stir_scale = args[cur]
+        atlas_stir_tool = args[cur + 1]
+        cur += 2
     meta = Metadata(
         token_ids=token_ids,
         sample_indices=sample_indices,
@@ -331,6 +351,8 @@ def _unpack_metadata(args: tuple, pos: int, layout: _MetadataLayout) -> tuple[Me
         max_query_tokens=layout.max_query_tokens,
         rotary_positions=rotary_positions,
         steering_scale=steering_scale,
+        atlas_stir_scale=atlas_stir_scale,
+        atlas_stir_tool=atlas_stir_tool,
     )
     return meta, cur
 
@@ -1173,7 +1195,7 @@ def _layer_structural_signature(
         bool(getattr(layer, "defer_mlp_reduce", False)),
         bool(getattr(layer, "defer_ffn_sinkhorn", False)),
         getattr(layer, "prev_ffn_hc", None) is not None,
-        getattr(layer, "steering", None) is not None,
+        steering_structural_signature(getattr(layer, "steering", None)),
         _engram_obj_sig(getattr(layer, "engram", None)),
         bool(getattr(layer, "no_engram", False)),
         engram_side_sig,
@@ -1665,6 +1687,15 @@ def _assemble_decoder_tail_outputs(
         hidden = _collapse_and_normalize(
             residual, pre_mix, decoder.weights.norm, eps, samples=None if decoder.compact_head else samples
         )
+    hidden = apply_guardrails_to_hidden(
+        hidden,
+        getattr(decoder.weights, "guardrails", None),
+        metadata,
+        samples=samples,
+        compact_head=decoder.compact_head,
+        has_scoring=False,
+        inplace=True,
+    )
     logits = decoder.head(
         hidden, row_indices=samples if (decoder.compact_head and not decoder.compact_logits) else None
     )
@@ -2416,6 +2447,7 @@ def _build_standard_body_stages(
             int(meta_layout.max_query_tokens),
             int(geom_layout.window_page_size),
             meta_layout.has_steering_scale,
+            meta_layout.has_guardrails,
             meta_layout.has_rotary_positions,
             geom_layout.has_image_mask,
             geom_layout.has_force_newest_rows,
@@ -3701,6 +3733,7 @@ def _build_verify_or_packed_stages(
             has_aux,
             decoder.staging_shape is not None,
             meta_layout.has_steering_scale,
+            meta_layout.has_guardrails,
             meta_layout.has_rotary_positions,
             geom_layout.has_image_mask,
             geom_layout.has_force_newest_rows,
@@ -3756,6 +3789,7 @@ def _build_verify_or_packed_stages(
             has_aux,
             decoder.staging_shape is not None,
             meta_layout.has_steering_scale,
+            meta_layout.has_guardrails,
             meta_layout.has_rotary_positions,
             geom_layout.has_image_mask,
             geom_layout.has_force_newest_rows,
@@ -3903,6 +3937,7 @@ def _build_verify_or_packed_stages(
         l39_is_deferred_aux,
         decoder.staging_shape is not None,
         meta_layout.has_steering_scale,
+        meta_layout.has_guardrails,
         meta_layout.has_rotary_positions,
         geom_layout.has_image_mask,
         geom_layout.has_force_newest_rows,
@@ -4178,6 +4213,7 @@ class _GenerationTailStage:
         self.norm_weight = decoder.weights.norm
         self.rms_norm_eps = decoder.weights.config.text["rms_norm_eps"]
         self.head = decoder.head
+        self.guardrails = getattr(decoder.weights, "guardrails", None)
         self.compact_head = bool(decoder.compact_head)
         self.compact_logits = bool(decoder.compact_logits)
         self.mode = decoder.mode
@@ -4332,6 +4368,15 @@ class _GenerationTailStage:
             hidden = _collapse_and_normalize(
                 residual, pre_mix, self.norm_weight, self.rms_norm_eps, samples=None if self.compact_head else samples
             )
+        hidden = apply_guardrails_to_hidden(
+            hidden,
+            self.guardrails,
+            metadata,
+            samples=samples,
+            compact_head=self.compact_head,
+            has_scoring=False,
+            inplace=True,
+        )
         logits = self.head(
             hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None
         )
@@ -4569,6 +4614,7 @@ def _suffix128_boundary_writes_and_stages(
         bool(l39_is_aux),
         bool(l39_is_deferred_aux),
         suffix_meta_layout.has_steering_scale,
+        suffix_meta_layout.has_guardrails,
         suffix_geom_layout.has_image_mask,
         suffix_geom_layout.has_force_newest_rows,
         _layer_structural_signature(
@@ -4750,6 +4796,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 enc_dcp_recon_shape,
                 enc_dcp_recon_idx_shape,
                 self._meta_layout.has_steering_scale,
+                self._meta_layout.has_guardrails,
                 self._meta_layout.has_rotary_positions,
                 self._geom_layout.has_image_mask,
                 self._geom_layout.has_force_newest_rows,
@@ -4866,9 +4913,11 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
                 suffix_cand_w,
                 suffix_has_aux,
                 self._meta_layout.has_steering_scale,
+                self._meta_layout.has_guardrails,
                 self._geom_layout.has_image_mask,
                 self._geom_layout.has_force_newest_rows,
                 self._suffix_meta_layout.has_steering_scale,
+                self._suffix_meta_layout.has_guardrails,
                 self._suffix_geom_layout.has_image_mask,
                 self._suffix_geom_layout.has_force_newest_rows,
             )
@@ -4980,6 +5029,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             cand_w,
             has_aux,
             self._meta_layout.has_steering_scale,
+            self._meta_layout.has_guardrails,
             self._meta_layout.has_rotary_positions,
             self._geom_layout.has_image_mask,
             self._geom_layout.has_force_newest_rows,
@@ -5124,6 +5174,7 @@ class StagedNonDmaGenerationForward(_StagedForwardBase):
             full_dcp_recon_shape,
             full_dcp_recon_idx_shape,
             self._meta_layout.has_steering_scale,
+            self._meta_layout.has_guardrails,
             self._meta_layout.has_rotary_positions,
             self._geom_layout.has_image_mask,
             self._geom_layout.has_force_newest_rows,
@@ -6816,9 +6867,11 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 suffix_cand_w,
                 suffix_has_aux,
                 self._meta_layout.has_steering_scale,
+                self._meta_layout.has_guardrails,
                 self._geom_layout.has_image_mask,
                 self._geom_layout.has_force_newest_rows,
                 self._suffix_meta_layout.has_steering_scale,
+                self._suffix_meta_layout.has_guardrails,
                 self._suffix_geom_layout.has_image_mask,
                 self._suffix_geom_layout.has_force_newest_rows,
             )
@@ -6965,6 +7018,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             eng_l1_layout.tensor_count,
             raw_hist_spec is not None,
             self._meta_layout.has_steering_scale,
+            self._meta_layout.has_guardrails,
             self._geom_layout.has_image_mask,
             self._geom_layout.has_force_newest_rows,
             _rs_sel_rows(decoder, rs_carry_layout),
@@ -7105,6 +7159,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                     tokens,
                     rs_carry_layout.uses_non_zero_copy_paced,
                     self._meta_layout.has_steering_scale,
+                    self._meta_layout.has_guardrails,
                     self._geom_layout.has_image_mask,
                     self._geom_layout.has_force_newest_rows,
                     sel_rows,
@@ -7242,6 +7297,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 ),
                 rs_carry_layout.uses_non_zero_copy_paced,
                 self._meta_layout.has_steering_scale,
+                self._meta_layout.has_guardrails,
                 self._geom_layout.has_image_mask,
                 self._geom_layout.has_force_newest_rows,
                 sel_rows,
@@ -7325,6 +7381,7 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
                 bool(getattr(decoder.encoder_boundary, "val_uses_separate_dma", False)),
                 raw_hist_spec is not None,
                 self._meta_layout.has_steering_scale,
+                self._meta_layout.has_guardrails,
                 self._geom_layout.has_image_mask,
                 self._geom_layout.has_force_newest_rows,
             )
@@ -7386,9 +7443,11 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             suffix_cand_w,
             suffix_has_aux,
             self._meta_layout.has_steering_scale,
+            self._meta_layout.has_guardrails,
             self._geom_layout.has_image_mask,
             self._geom_layout.has_force_newest_rows,
             self._suffix_meta_layout.has_steering_scale,
+            self._suffix_meta_layout.has_guardrails,
             self._suffix_geom_layout.has_image_mask,
             self._suffix_geom_layout.has_force_newest_rows,
         )

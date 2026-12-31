@@ -137,6 +137,7 @@ from .dcp import (
     dcp_recon_r1_max_superpages,
     dcp_tile_rows,
 )
+from hyperflare_recipes.components.guardrails import apply_guardrails_to_hidden
 from .decoder_prefill import PreparedDecoderSuffix
 from .draft_feedback import concatenate_stream_means
 from .engram import (
@@ -148,6 +149,7 @@ from .engram import (
 from .steering import (
     LayerSteering,
     half_steering_scales,
+    has_nonlinear_attention_steering,
     shard_steering_scale,
     steer_attention,
     steer_shared_expert,
@@ -5842,6 +5844,7 @@ class PreparedLayer:
             use_plain_reduce = use_padded_dma or _runtime_accepts(runtime, s.attention.output)
             use_ffn_fused_mhc = (
                 self.split_mhc
+                and not has_nonlinear_attention_steering(steering)
                 and use_plain_reduce
                 and not use_padded_dma
                 and PreparedFusedMhcAllReducePostYNorm.fits(
@@ -11566,6 +11569,10 @@ class PreparedLayer:
         ffn_fused = getattr(self, "ffn_fused_mhc", None)
         if split_mhc and ffn_fused is not None:
             if steering is not None:
+                if has_nonlinear_attention_steering(steering):
+                    raise RuntimeError(
+                        "nonlinear attention steering must execute post-all-reduce, not before ffn_fused_mhc"
+                    )
                 attended = steer_attention(attended, steering, token_scale)
             if getattr(ffn_fused, "wait_sinkhorn_flag", False):
                 start_trigger2 = att_reduce_deps[0] if att_reduce_deps else None
@@ -14425,7 +14432,16 @@ class PreparedDecoder:
             hidden = _collapse_and_normalize(
                 residual, pre_mix, self.weights.norm, eps, samples=None if self.compact_head else samples
             )
-        logits = self.head(hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None)
+        head_hidden = apply_guardrails_to_hidden(
+            hidden,
+            getattr(self.weights, "guardrails", None),
+            metadata,
+            samples=samples,
+            compact_head=self.compact_head,
+            has_scoring=self.scoring is not None,
+            inplace=False,
+        )
+        logits = self.head(head_hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None)
         if self.mode != "verify":
             if self.compact_head and not self.compact_logits:
                 hidden = hidden[samples]
