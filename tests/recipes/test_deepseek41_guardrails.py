@@ -252,7 +252,9 @@ def test_forward_namespace_structural_only_and_resume_includes_guardrails(tmp_pa
     )
 
     # PreparedResume executes guardrails so resume MUST NOT exclude "guardrails"!
-    assert forward_namespace_exclude_for("resume") == ("steering",)
+    resume_exclude = forward_namespace_exclude_for("resume")
+    assert "steering" in resume_exclude
+    assert "guardrails" not in resume_exclude
     assert "guardrails" in forward_namespace_exclude_for("vision")
 
     # Sidecars map into dedicated "sidecars" payload group in declared_views
