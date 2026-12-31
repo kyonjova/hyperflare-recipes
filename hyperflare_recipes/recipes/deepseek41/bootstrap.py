@@ -4617,6 +4617,7 @@ def _prepare_rank_impl(
             return
         torch.cuda.synchronize(device)
         _release_dynamic_regions(core_storage, unbacked_dynamic)
+        release_unused()
 
     def materialize():
         if hibernation is not None:
@@ -4742,23 +4743,36 @@ def _prepare_rank_impl(
         torch.cuda.empty_cache()
         if core_storage is not None and hasattr(core_storage, "seal_low_window"):
             core_storage.seal_low_window()
+        if tight_tp3_resident:
+            # Perform one full trim before graph capture rather than repeating full
+            # allocator/glibc sweeps on all 120+ graphs when steady-state free memory sits
+            # in the 2.0-2.5 GiB band.
+            release_unused()
+            torch.cuda.empty_cache()
+            if _can_trim_core_storage(core_storage):
+                core_storage.trim_unused()
         _register_cublas_auxiliary_streams(session, device, policy=policy)
         _before_run = None
         if tight_tp3_resident or dcp_context is not None:
+            _last_reserved_mib = [torch.cuda.memory_reserved(device) >> 20]
+
             def _before_run(_name):
                 if dcp_context is not None:
                     dcp_context.reset_slots()
                 if tight_tp3_resident:
                     free_mib = torch.cuda.mem_get_info(device)[0] >> 20
-                    if free_mib < 3072:
-                        if free_mib < 2560:
+                    reserved_mib = torch.cuda.memory_reserved(device) >> 20
+                    if reserved_mib > _last_reserved_mib[0] + 64 or free_mib < 1024:
+                        if free_mib < 1024:
                             release_unused(generation=1)
                         torch.cuda.empty_cache()
-                        if _can_trim_core_storage(core_storage):
+                        if free_mib < 1024 and _can_trim_core_storage(core_storage):
                             core_storage.trim_unused()
+                        _last_reserved_mib[0] = torch.cuda.memory_reserved(device) >> 20
                     if free_mib < 768:
                         _gc.collect()
                         torch.cuda.empty_cache()
+                        _last_reserved_mib[0] = torch.cuda.memory_reserved(device) >> 20
         capture_collectives = _capture_collective_target(
             collective,
             prefill_collective,
