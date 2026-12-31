@@ -322,6 +322,19 @@ class DeepSeek41Parameters(RecipeParameters):
         help="share TrellisMX weights across LCM=2 deployments with 512-row local Engram projection",
         status_label=lambda v: f"TrellisMX DUO layout ({v})" if v is not None else None,
     )
+    roce_ring_prefer_ring2: bool = param(
+        False,
+        flag="--roce-ring-prefer-ring2",
+        boolean_optional=True,
+        group="advanced options",
+        multi_host_only=True,
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="off",
+        help="on 4-rank closed RoCE rings (--roce-ring), route 64 KiB+ BF16 decode/verify "
+             "mHC all-reduces (>= 7 tokens at H=5120) through relay-free 1-hop ring2 "
+             "all-reduce and split mHC while keeping 1-6 token payloads fused",
+        status_label=None,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host RoCE ranks
     # (multi_host=True, including SM121 GB10 hosts) use roce_oneshot collectives, which support
@@ -378,6 +391,8 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("packed_prefill must be a boolean")
         if type(self.dcp) is not bool:
             raise TypeError("dcp must be a boolean")
+        if type(self.roce_ring_prefer_ring2) is not bool:
+            raise TypeError("roce_ring_prefer_ring2 must be a boolean")
         if self.engram_quantization not in ("fp8", "nvfp4"):
             raise ValueError(
                 f"engram_quantization must be 'fp8' or 'nvfp4', got {self.engram_quantization!r}"
@@ -432,6 +447,8 @@ class DeepSeek41Parameters(RecipeParameters):
                 parts.append(f"DCP={self.effective_dcp_degree(context.world_size)}")
             else:
                 parts.append("DCP")
+        if self.roce_ring_prefer_ring2 and self.multi_host and self.roce_ring and not self.roce_chain:
+            parts.append("RoCE ring2 mHC all-reduce")
         return parts
 
     def adjust_page_tokens(self, page_tokens: int, context: ParameterContext) -> int:
@@ -535,6 +552,7 @@ class DeepSeek41Parameters(RecipeParameters):
             trellismx_duo_layout=self.trellismx_duo_layout,
             speculative_graph_budget=int(spec.graph_budget) if (spec is not None and spec.graph_budget is not None) else 64,
             resident_budget_bytes=resident_budget,
+            roce_ring_prefer_ring2=self.roce_ring_prefer_ring2,
         )
         return self.embedding_placement(policy)
 
@@ -745,6 +763,15 @@ class DeepSeek41Parameters(RecipeParameters):
                     "cannot combine --engram-presharded with --engram-quantization nvfp4; "
                     "pre-sharded Engram manifests store FP8 spans"
                 )
+        if (
+            self.roce_ring_prefer_ring2
+            and self.roce_chain
+            and getattr(context, "command", None) != "rebuild"
+        ):
+            raise UsageError(
+                "--roce-ring-prefer-ring2 cannot accompany --roce-chain; "
+                "2-step ring2 requires a 4-rank closed RoCE ring (--roce-ring)"
+            )
         if self.zero_rep_attention and (
             not self.row_shard_attention
             or self.multi_host

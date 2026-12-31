@@ -159,7 +159,13 @@ from ignition.preparation.bootstrap import BasePreparationConfig
 _CONTEXT = partial(PreparedContext, compact_prefill=True)
 _CONTEXT_DFLY2 = partial(PreparedDFly2Context, compact_prefill=True)
 ENGRAM_SINGLE_CHUNK_DECODE_TOKENS = 320
-FORWARD_NAMESPACE_KEYS = ("engram_chunk_rows", "steering", "guardrails", "trellismx_duo_layout")
+FORWARD_NAMESPACE_KEYS = (
+    "engram_chunk_rows",
+    "roce_ring_prefer_ring2",
+    "steering",
+    "guardrails",
+    "trellismx_duo_layout",
+)
 
 
 def _dedupe_close_resources(resources) -> tuple[object, ...]:
@@ -206,6 +212,8 @@ def build_forward_namespace(
         and int(policy.prefill.engram_chunk_rows) > 0
     ):
         ns["engram_chunk_rows"] = int(policy.prefill.engram_chunk_rows)
+    if policy is not None and policy.decode.roce_ring_prefer_ring2:
+        ns["roce_ring_prefer_ring2"] = True
     if engram_quantization != "fp8":
         ns["engram_quantization"] = engram_quantization
     guardrails = getattr(weights, "guardrails", None)
@@ -245,9 +253,9 @@ def forward_namespace_exclude_for(
     if kind in ("vision", "init", "restore", "snapshot"):
         return FORWARD_NAMESPACE_KEYS
     if kind == "resume":
-        return ("steering",)
+        return ("roce_ring_prefer_ring2", "steering")
     if kind in ("prefill", "terminal_prefill", "scored_prefill"):
-        exclude: list[str] = []
+        exclude: list[str] = ["roce_ring_prefer_ring2"]
         decoder_start = (
             None
             if weights is None
@@ -1174,6 +1182,7 @@ class PreparationConfig(BasePreparationConfig):
                     if (self.parameters.speculation is not None and self.parameters.speculation.graph_budget is not None)
                     else 64
                 ),
+                roce_ring_prefer_ring2=self.parameters.roce_ring_prefer_ring2,
             )
         else:
             resolved = self.policy

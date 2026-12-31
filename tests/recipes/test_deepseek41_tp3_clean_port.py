@@ -387,6 +387,7 @@ def test_roce_sm121_resident_tp3_and_tp4_policies():
     assert d4.logprob_single_exchange is True
     assert d4.single_row_commit is True
     assert d4.roce_l2_prefetch is True
+    assert d4.roce_ring_prefer_ring2 is False
 
     # SM121 RoCE TP=3 resolves the same resident RoCE L2 prefetch decode policy.
     pol_tp3 = DeepSeek41TP3Policy.resolve(
@@ -401,6 +402,7 @@ def test_roce_sm121_resident_tp3_and_tp4_policies():
     assert pol_tp3.decode.hoist_decode_l1_engram is False
     assert pol_tp3.decode.draft_head_auto_act is True
     assert pol_tp3.decode.roce_l2_prefetch is True
+    assert pol_tp3.decode.roce_ring_prefer_ring2 is False
     assert pol_tp3.memory.tight_vram_export is True
     assert pol_tp3.memory.indexer_bench_mib == 32
     assert pol_tp3.memory.tuning_growth_mib is None
@@ -486,6 +488,226 @@ def test_roce_sm121_resident_tp3_and_tp4_policies():
         is_sm121=True,
     )
     assert cfg_sm121_roce.policy.decode.roce_l2_prefetch is True
+
+
+def test_roce_ring_prefer_ring2_cli_and_policy_wiring():
+    """Opt-in --roce-ring-prefer-ring2 propagates through CLI, ForwardCache, plan.to_dict, manifest, and RoCE policies."""
+    from dataclasses import replace
+    from ignition.cli import parse_args, preparation
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext, ParameterScope
+    from ignition.planning import Gpu, plan as derive_plan
+    from hyperflare_recipes.recipes import recipes as all_recipes, resolve as resolve_model
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+        FORWARD_NAMESPACE_KEYS,
+        PreparationConfig,
+        build_forward_namespace,
+        forward_namespace_exclude_for,
+    )
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+
+    sm121_gpus = tuple(
+        Gpu(
+            index=i,
+            name="NVIDIA GB10",
+            uuid=f"sm121-ring-{i}",
+            total_bytes=120 << 30,
+            free_bytes=118 << 30,
+            capability=(12, 1),
+            integrated=True,
+        )
+        for i in range(4)
+    )
+    sm120_gpus = tuple(
+        Gpu(
+            index=i,
+            name="RTX PRO 6000",
+            uuid=f"sm120-ring-{i}",
+            total_bytes=120 << 30,
+            free_bytes=118 << 30,
+            capability=(12, 0),
+        )
+        for i in range(4)
+    )
+    sm103_gpus = tuple(
+        Gpu(
+            index=i,
+            name="NVIDIA B300",
+            uuid=f"sm103-ring-{i}",
+            total_bytes=180 << 30,
+            free_bytes=176 << 30,
+            capability=(10, 3),
+        )
+        for i in range(4)
+    )
+    ckpt = RECIPE.checkpoints[0]
+    ring_base_params = replace(
+        RECIPE.parameters,
+        prefill_chunk=32768,
+        multi_host=True,
+        roce_ring=True,
+        vocabulary_parallel_sampling=True,
+    )
+    ring_ab_params = replace(ring_base_params, roce_ring_prefer_ring2=True)
+
+    # SM121 RoCE TP=4 policy resolution and invariant weight fingerprints.
+    ctx4_sm121 = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=ckpt,
+        root=ring_ab_params,
+        defaults=RECIPE.parameters,
+        world_size=4,
+        gpus=sm121_gpus,
+    )
+    pol_default = ring_base_params.resolve_policy(ctx4_sm121)
+    pol_ring2 = ring_ab_params.resolve_policy(ctx4_sm121)
+    assert pol_default.decode.roce_ring_prefer_ring2 is False
+    assert pol_ring2.decode.roce_ring_prefer_ring2 is True
+    assert pol_default.target_weight_layout_fingerprint() == pol_ring2.target_weight_layout_fingerprint()
+    assert pol_default.draft_weight_layout_fingerprint() == pol_ring2.draft_weight_layout_fingerprint()
+
+    # SM120 and SM103 RoCE conservative fallback policy resolution (tp3_policy.py fallback branch).
+    ctx4_sm120 = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=ckpt,
+        root=ring_ab_params,
+        defaults=RECIPE.parameters,
+        world_size=4,
+        gpus=sm120_gpus,
+    )
+    pol_sm120_default = ring_base_params.resolve_policy(ctx4_sm120)
+    pol_sm120_ring2 = ring_ab_params.resolve_policy(ctx4_sm120)
+    assert pol_sm120_default.decode.roce_ring_prefer_ring2 is False
+    assert pol_sm120_ring2.decode.roce_ring_prefer_ring2 is True
+
+    ctx4_sm103 = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=ckpt,
+        root=ring_ab_params,
+        defaults=RECIPE.parameters,
+        world_size=4,
+        gpus=sm103_gpus,
+    )
+    pol_sm103_default = ring_base_params.resolve_policy(ctx4_sm103)
+    pol_sm103_ring2 = ring_ab_params.resolve_policy(ctx4_sm103)
+    assert pol_sm103_default.decode.roce_ring_prefer_ring2 is False
+    assert pol_sm103_ring2.decode.roce_ring_prefer_ring2 is True
+
+    # ForwardCache namespace isolates unstaged SM121 decode/verify A/B arms while keeping
+    # default (False) cache keys unchanged and sharing prefill/vision/maintenance forwards.
+    stub_weights = SimpleNamespace(steering=None, config=SimpleNamespace(decoder_start=20))
+    assert "roce_ring_prefer_ring2" in FORWARD_NAMESPACE_KEYS
+    assert build_forward_namespace(stub_weights, pol_default) == {}
+    assert build_forward_namespace(stub_weights, pol_ring2) == {"roce_ring_prefer_ring2": True}
+    assert "roce_ring_prefer_ring2" in forward_namespace_exclude_for("vision", weights=stub_weights)
+    assert "roce_ring_prefer_ring2" in forward_namespace_exclude_for("prefill", weights=stub_weights)
+    assert "roce_ring_prefer_ring2" in forward_namespace_exclude_for("terminal_prefill", weights=stub_weights)
+    assert "roce_ring_prefer_ring2" in forward_namespace_exclude_for("scored_prefill", weights=stub_weights)
+    assert "roce_ring_prefer_ring2" not in forward_namespace_exclude_for("decode", weights=stub_weights)
+
+    # PreparationConfig propagation for both SM121 and SM120 multi-host RoCE.
+    cfg_ring2 = PreparationConfig(
+        parameters=ring_ab_params,
+        devices=(0, 0, 0, 0),
+        hosts=("spark-0", "spark-1", "spark-2", "spark-3"),
+        is_sm121=True,
+    )
+    assert cfg_ring2.policy.decode.roce_ring_prefer_ring2 is True
+    cfg_sm120_ring2 = PreparationConfig(
+        parameters=ring_ab_params,
+        devices=(0, 0, 0, 0),
+        hosts=("node-0", "node-1", "node-2", "node-3"),
+        is_sm121=False,
+    )
+    assert cfg_sm120_ring2.policy.decode.roce_ring_prefer_ring2 is True
+
+    # plan.to_dict() emits roce_ring_prefer_ring2 cleanly for both False and True.
+    plan_default = derive_plan(
+        RECIPE, ckpt, sm121_gpus, selected=(0, 1, 2, 3), parameters=ring_base_params
+    )
+    plan_ring2 = derive_plan(
+        RECIPE, ckpt, sm121_gpus, selected=(0, 1, 2, 3), parameters=ring_ab_params
+    )
+    assert plan_default.to_dict()["roce_ring_prefer_ring2"] is False
+    assert plan_ring2.to_dict()["roce_ring_prefer_ring2"] is True
+
+    # CLI --roce-ring-prefer-ring2 / --no-roce-ring-prefer-ring2 round-trip.
+    model = resolve_model("deepseek-v4.1-flash")
+    args_on = parse_args(
+        ["export", "deepseek-v4.1-flash", "--roce-ring-prefer-ring2"],
+        recipes=all_recipes(),
+    )
+    resolved_on = preparation.resolve_parameters(model, args_on, None, world_size=4, command="export")
+    assert resolved_on.roce_ring_prefer_ring2 is True
+
+    args_off = parse_args(
+        ["export", "deepseek-v4.1-flash", "--roce-ring-prefer-ring2", "--no-roce-ring-prefer-ring2"],
+        recipes=all_recipes(),
+    )
+    resolved_off = preparation.resolve_parameters(model, args_off, None, world_size=4, command="export")
+    assert resolved_off.roce_ring_prefer_ring2 is False
+
+    # manifest_parameters, from_manifest, and reproduction_args round-trip.
+    manifest_entries = {
+        k: (scope, val) for k, scope, val in ring_ab_params.manifest_parameters(ctx4_sm121)
+    }
+    assert manifest_entries["roce_ring_prefer_ring2"] == (ParameterScope.DEPLOYMENT, True)
+    restored = RECIPE.parameters.from_manifest(
+        {k: val for k, _scope, val in ring_ab_params.manifest_parameters(ctx4_sm121)}
+    )
+    assert restored.roce_ring_prefer_ring2 is True
+    assert RECIPE.parameters.from_manifest({}).roce_ring_prefer_ring2 is False
+    assert "--roce-ring-prefer-ring2" in ring_ab_params.reproduction_args(ctx4_sm121)
+    assert "RoCE ring2 mHC all-reduce" in ring_ab_params.status_parts(ctx4_sm121)
+    ctx4_default = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=ckpt,
+        root=ring_base_params,
+        defaults=RECIPE.parameters,
+        world_size=4,
+        gpus=sm121_gpus,
+    )
+    assert "--roce-ring-prefer-ring2" not in ring_base_params.reproduction_args(ctx4_default)
+
+    # multi_host_only omits --roce-ring-prefer-ring2 from single-host reproduction_args/status_parts.
+    single_host_params = replace(RECIPE.parameters, multi_host=False, roce_ring_prefer_ring2=True)
+    ctx4_single = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=ckpt,
+        root=single_host_params,
+        defaults=RECIPE.parameters,
+        world_size=4,
+        gpus=sm120_gpus,
+    )
+    assert "--roce-ring-prefer-ring2" not in single_host_params.reproduction_args(ctx4_single)
+    assert "RoCE ring2 mHC all-reduce" not in single_host_params.status_parts(ctx4_single)
+
+    # Reject --roce-ring-prefer-ring2 with --roce-chain on export, while allowing ignition rebuild.
+    chain_params = replace(
+        RECIPE.parameters,
+        prefill_chunk=32768,
+        multi_host=True,
+        roce_chain=True,
+        roce_ring_prefer_ring2=True,
+        vocabulary_parallel_sampling=True,
+    )
+    ctx_export_chain = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=ckpt,
+        root=chain_params,
+        defaults=RECIPE.parameters,
+        world_size=4,
+        gpus=sm121_gpus,
+        command="export",
+    )
+    with pytest.raises(UsageError, match="--roce-ring-prefer-ring2 cannot accompany --roce-chain"):
+        chain_params.validate(ctx_export_chain)
+
+    ctx_rebuild_chain = replace(ctx_export_chain, command="rebuild")
+    chain_params.validate(ctx_rebuild_chain)
+
+    with pytest.raises(TypeError, match="roce_ring_prefer_ring2 must be a boolean"):
+        replace(ring_base_params, roce_ring_prefer_ring2=1)  # type: ignore[arg-type]
 
 
 def test_recipe_planning_manifest_and_prepare_policy_parity(monkeypatch, tmp_path):
@@ -1191,13 +1413,20 @@ def test_packed_prefill_1024_cap_and_packed_speculative_pruning():
     assert all(tokens <= 64 for _, tokens in pruned_shapes)
     assert not any(batch > 16 and tokens > 64 for batch, tokens in pruned_shapes)
 
-    assert FORWARD_NAMESPACE_KEYS == ("engram_chunk_rows", "steering", "guardrails", "trellismx_duo_layout")
+    assert FORWARD_NAMESPACE_KEYS == (
+        "engram_chunk_rows",
+        "roce_ring_prefer_ring2",
+        "steering",
+        "guardrails",
+        "trellismx_duo_layout",
+    )
     stub_weights = SimpleNamespace(steering=None, config=SimpleNamespace(decoder_start=20))
     ns = build_forward_namespace(stub_weights, pol)
     assert ns == {}
     assert forward_namespace_exclude_for("vision", weights=stub_weights) == FORWARD_NAMESPACE_KEYS
     assert forward_namespace_exclude_for("prefill", encoder_only=True, weights=stub_weights) == (
         "guardrails",
+        "roce_ring_prefer_ring2",
         "steering",
     )
     assert forward_namespace_exclude_for("decode", weights=stub_weights) == ()

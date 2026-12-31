@@ -4078,12 +4078,18 @@ class PreparedLayer:
                 **options,
             )
         elif self.split_mhc:
+            prefer_roce_ring2 = bool(getattr(decode_pol, "roce_ring_prefer_ring2", False))
             incoming = (s.mlp_output, s.ffn_hc.residual, s.ffn_hc.post, s.ffn_hc.comb) if carry else (source,)
             self.attention_hc = SplitLaggedMHC(
                 incoming, _mhc_weights(weights, "attn", "attn_norm"), session=session, workspace=workspace, **options
             )
             if carry and PreparedFusedMhcAllReducePostYNorm.fits(
-                runtime, tokens, source.shape[-1], weights.residual["attn_norm.weight"].dtype, device=source.device
+                runtime,
+                tokens,
+                source.shape[-1],
+                weights.residual["attn_norm.weight"].dtype,
+                device=source.device,
+                prefer_roce_ring2=prefer_roce_ring2,
             ):
                 self.attn_fused_mhc = PreparedFusedMhcAllReducePostYNorm(
                     incoming,
@@ -4093,6 +4099,7 @@ class PreparedLayer:
                     norm_eps=text["rms_norm_eps"],
                     has_addend=True,
                     release_dependents=True,
+                    prefer_roce_ring2=prefer_roce_ring2,
                 )
                 if (
                     getattr(decode_pol, "roce_l2_prefetch", False)
@@ -5842,13 +5849,19 @@ class PreparedLayer:
             tokens_pad = ((tokens + row_align - 1) // row_align) * row_align
             use_padded_dma = _is_dma_runtime(runtime) and tokens_pad > tokens and tokens_pad * 5120 * 2 <= _dma_ar_max_bytes(runtime)
             use_plain_reduce = use_padded_dma or _runtime_accepts(runtime, s.attention.output)
+            prefer_roce_ring2 = bool(getattr(decode_pol, "roce_ring_prefer_ring2", False))
             use_ffn_fused_mhc = (
                 self.split_mhc
                 and not has_nonlinear_attention_steering(steering)
                 and use_plain_reduce
                 and not use_padded_dma
                 and PreparedFusedMhcAllReducePostYNorm.fits(
-                    runtime, tokens, source.shape[-1], weights.residual["ffn_norm.weight"].dtype, device=source.device
+                    runtime,
+                    tokens,
+                    source.shape[-1],
+                    weights.residual["ffn_norm.weight"].dtype,
+                    device=source.device,
+                    prefer_roce_ring2=prefer_roce_ring2,
                 )
             )
             use_dynamic_live_rows = _should_use_dynamic_live_rows(
@@ -5959,6 +5972,7 @@ class PreparedLayer:
                         release_dependents=True,
                         early_release_dependents=False,
                         experts=self.experts,
+                        prefer_roce_ring2=prefer_roce_ring2,
                     )
                     if (
                         getattr(decode_pol, "roce_l2_prefetch", False)

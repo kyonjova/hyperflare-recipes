@@ -1873,6 +1873,7 @@ def test_family4_vision_collapse_guards_vram_and_parity():
         for s in stages:
             assert s.namespace_exclude == (
                 "engram_chunk_rows",
+                "roce_ring_prefer_ring2",
                 "steering",
                 "tiered_moe_offload",
                 "tiered_moe_weights",

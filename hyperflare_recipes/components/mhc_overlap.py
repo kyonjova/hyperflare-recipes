@@ -247,6 +247,30 @@ def _roce_uses_pipe(runtime, nbytes: int) -> bool:
     return bool(uses_pipe(nbytes))
 
 
+def _roce_uses_ring2(runtime, nbytes: int) -> bool:
+    """Return True when ``runtime`` routes a BF16 ``nbytes`` all-reduce to 1-hop ring2."""
+    uses_ring2 = getattr(runtime, "_uses_ring2", None)
+    if callable(uses_ring2):
+        return bool(uses_ring2(torch.bfloat16, nbytes))
+    supports_ring2 = getattr(runtime, "_supports_ring2", None)
+    if callable(supports_ring2):
+        has_ring2 = bool(supports_ring2())
+    elif isinstance(supports_ring2, bool):
+        has_ring2 = supports_ring2
+    else:
+        has_ring2 = False
+    if not has_ring2:
+        return False
+    return (
+        bool(getattr(runtime, "ring", False))
+        and not bool(getattr(runtime, "ring_open", False))
+        and getattr(runtime, "world_size", None) == 4
+        and 0 < nbytes <= int(getattr(runtime, "_slot_bytes", 0))
+        and nbytes % 32 == 0
+        and not _roce_uses_pipe(runtime, nbytes)
+    )
+
+
 def _roce_resolve_mhc_use_pdl(runtime, use_pdl: bool | None) -> bool:
     """Resolve SM90+ PDL enablement for the fused RoCE mHC all-reduce kernel."""
     major, _ = torch.cuda.get_device_capability(runtime.device)
@@ -393,11 +417,18 @@ def _roce_runtime_identity_valid(runtime) -> bool:
     )
 
 
+# Minimum BF16 all-reduce payload (64 KiB, >= 7 tokens at H=5120) where 1-hop ring2
+# beats fused diagonal-relay KIND_ONESHOT on 4-rank closed RoCE rings when prefer_roce_ring2=True.
+_ROCE_RING2_PREFER_MIN_BYTES = 65536
+
+
 def _roce_geometry_supported(
     runtime,
     tokens: int,
     hidden: int,
     norm_dtype: torch.dtype,
+    *,
+    prefer_roce_ring2: bool = False,
 ) -> bool:
     """Check fused RoCE mHC geometry and payload thresholds on an already-verified runtime."""
     tokens_i = int(tokens)
@@ -413,6 +444,12 @@ def _roce_geometry_supported(
         payload_bytes > int(runtime.max_size)
         or payload_bytes > int(runtime._slot_bytes)
         or _roce_uses_pipe(runtime, payload_bytes)
+    ):
+        return False
+    if (
+        prefer_roce_ring2
+        and payload_bytes >= _ROCE_RING2_PREFER_MIN_BYTES
+        and _roce_uses_ring2(runtime, payload_bytes)
     ):
         return False
     from hyperflare_recipes.components import _roce_mhc_post_y_norm_cute
@@ -431,6 +468,8 @@ def roce_supports_mhc_post_y_norm(
     tokens: int,
     hidden: int,
     norm_dtype: torch.dtype,
+    *,
+    prefer_roce_ring2: bool = False,
 ) -> bool:
     """Return True when fused RoCE one-shot all-reduce + mHC post-Y RMSNorm fits ``runtime``."""
     if not _is_roce_allreduce_instance(runtime):
@@ -439,7 +478,13 @@ def roce_supports_mhc_post_y_norm(
         raise RuntimeError("RoCE runtime is closed")
     if not _is_roce_fused_mhc_runtime(runtime):
         return False
-    return _roce_geometry_supported(runtime, tokens, hidden, norm_dtype)
+    return _roce_geometry_supported(
+        runtime,
+        tokens,
+        hidden,
+        norm_dtype,
+        prefer_roce_ring2=bool(prefer_roce_ring2),
+    )
 
 
 def roce_prepare_mhc_post_y_norm(
@@ -982,6 +1027,7 @@ def supports_fused_mhc_allreduce(
     norm_dtype: torch.dtype,
     *,
     device: torch.device | None = None,
+    prefer_roce_ring2: bool = False,
 ) -> bool:
     """Return True when fused AllReduce + mHC post-Y RMSNorm fits (PCIe Lamport or RoCE one-shot)."""
     if _is_roce_fused_mhc_runtime(runtime):
@@ -993,7 +1039,13 @@ def supports_fused_mhc_allreduce(
             or target_device != runtime_device
         ):
             return False
-        return roce_supports_mhc_post_y_norm(runtime, tokens, hidden, norm_dtype)
+        return roce_supports_mhc_post_y_norm(
+            runtime,
+            tokens,
+            hidden,
+            norm_dtype,
+            **({"prefer_roce_ring2": True} if prefer_roce_ring2 else {}),
+        )
 
     try:
         from b12x.norm import mhc as _split_lagged
@@ -1907,9 +1959,15 @@ class PreparedFusedMhcAllReducePostYNorm:
         norm_dtype: torch.dtype,
         *,
         device: torch.device | None = None,
+        prefer_roce_ring2: bool = False,
     ) -> bool:
         return supports_fused_mhc_allreduce(
-            runtime, tokens, hidden, norm_dtype, device=device
+            runtime,
+            tokens,
+            hidden,
+            norm_dtype,
+            device=device,
+            prefer_roce_ring2=bool(prefer_roce_ring2),
         )
 
     def __init__(
@@ -1926,6 +1984,7 @@ class PreparedFusedMhcAllReducePostYNorm:
         early_release_dependents: bool = False,
         experts=None,
         wait_sinkhorn_flag: bool = False,
+        prefer_roce_ring2: bool = False,
     ):
         if len(inputs) != 4:
             raise ValueError(
@@ -1962,7 +2021,12 @@ class PreparedFusedMhcAllReducePostYNorm:
                 "PreparedFusedMhcAllReducePostYNorm norm weight requires BF16 or FP32 [hidden]"
             )
         if not self.fits(
-            runtime, tokens, hidden, weights.norm.dtype, device=residual.device
+            runtime,
+            tokens,
+            hidden,
+            weights.norm.dtype,
+            device=residual.device,
+            prefer_roce_ring2=prefer_roce_ring2,
         ):
             raise ValueError(
                 "PreparedFusedMhcAllReducePostYNorm runtime, geometry, or fused kernel support is unavailable"
@@ -1983,6 +2047,7 @@ class PreparedFusedMhcAllReducePostYNorm:
         self.experts = experts
         self.dense_projection = None
         self._is_roce = _is_roce_fused_mhc_runtime(runtime)
+        self.prefer_roce_ring2 = bool(prefer_roce_ring2)
         self.wait_sinkhorn_flag = bool(wait_sinkhorn_flag)
         if self.wait_sinkhorn_flag and not self._is_roce:
             raise ValueError(
@@ -2268,7 +2333,11 @@ class PreparedFusedMhcAllReducePostYNorm:
             expected_wait_sinkhorn_flag=self.wait_sinkhorn_flag,
         )
         if not _roce_geometry_supported(
-            self.runtime, tokens, self.hidden, norm_weight.dtype
+            self.runtime,
+            tokens,
+            self.hidden,
+            norm_weight.dtype,
+            prefer_roce_ring2=self.prefer_roce_ring2,
         ):
             raise ValueError(
                 f"PreparedFusedMhcAllReducePostYNorm geometry tokens={tokens}, hidden={self.hidden}, "
