@@ -1398,6 +1398,22 @@
     and draft serving pass deadlock, numerical parity, and A/B throughput
     checks on target topologies.
 
+[ ] Qualify the DeepSeek V4.1 Layer 1 Engram stage split
+    (`engram_side_defer_collective` in `hyperflare_recipes/recipes/deepseek41/decoder.py`)
+    through Layer-3 `ignition export` and live `flare run CORE` A/B with
+    multi-GPU PCIe. The `persistent_decode` guard narrows default-on activation
+    to `is_trellismx_offload` at every token count and `is_trellismx_resident`
+    at every token count on SM121 and above 128 tokens on SM120, both on
+    multi-GPU (`world > 1`) PCIe paths, and SM120
+    `is_tp3_resident`/`is_tp4_resident` verification at `128 < T < 512`
+    (`T >= 512` uses `use_all_gather` and does not attach the side task). GPU
+    peak scratch is unmeasured for the split and unsplit schedules, including
+    512-token verification, tight TP3, and TrellisMX offload, because CPU
+    `_lower_storage` accounting covers only dynamic temporary buffers. The raw
+    DeepSeek V4.1 Flash checkpoint (~475 GiB) is unavailable on the test host.
+    Close once exported-core A/B latency and numerical parity pass on the
+    target topologies and GPU peak scratch is measured.
+
 [ ] Qualify multi-rank TP (`TP2`/`TP4`) and multi-host RoCE exported-core
     serving (`ignition export` and live `flare run CORE`, requiring Helios at
     or after `NVIDIA/hyperflare-inference#1364`, commit `e3fd1a29`) with
