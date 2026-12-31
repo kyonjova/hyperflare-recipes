@@ -1681,17 +1681,17 @@ def _assemble_decoder_tail_outputs(
         hidden = _collapse_and_normalize(
             residual, pre_mix, decoder.weights.norm, eps, samples=None if decoder.compact_head else samples
         )
-    hidden = apply_guardrails_to_hidden(
+    head_hidden = apply_guardrails_to_hidden(
         hidden,
         getattr(decoder.weights, "guardrails", None),
         metadata,
         samples=samples,
         compact_head=decoder.compact_head,
         has_scoring=False,
-        inplace=True,
+        inplace=False,
     )
     logits = decoder.head(
-        hidden, row_indices=samples if (decoder.compact_head and not decoder.compact_logits) else None
+        head_hidden, row_indices=samples if (decoder.compact_head and not decoder.compact_logits) else None
     )
     if decoder.mode != "verify":
         if decoder.compact_head and not decoder.compact_logits:
@@ -4362,17 +4362,17 @@ class _GenerationTailStage:
             hidden = _collapse_and_normalize(
                 residual, pre_mix, self.norm_weight, self.rms_norm_eps, samples=None if self.compact_head else samples
             )
-        hidden = apply_guardrails_to_hidden(
+        head_hidden = apply_guardrails_to_hidden(
             hidden,
             self.guardrails,
             metadata,
             samples=samples,
             compact_head=self.compact_head,
             has_scoring=False,
-            inplace=True,
+            inplace=False,
         )
         logits = self.head(
-            hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None
+            head_hidden, row_indices=samples if (self.compact_head and not self.compact_logits) else None
         )
         if self.mode != "verify":
             if self.compact_head and not self.compact_logits:
