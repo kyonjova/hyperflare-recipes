@@ -199,16 +199,45 @@ class _WeightGatherOp:
         _WEIGHT_OPS[self.handle] = self
 
 
+def _append_flat_tensors(item, out: list[torch.Tensor], arg_name: str) -> None:
+    if isinstance(item, torch.Tensor):
+        out.append(item)
+    elif isinstance(item, (tuple, list)):
+        for element in item:
+            _append_flat_tensors(element, out, arg_name)
+    else:
+        raise TypeError(
+            f"{arg_name} must contain only torch.Tensor elements (or nested tuples/lists of tensors), "
+            f"got {type(item).__name__}"
+        )
+
+
+def _flatten_tensor_list(items, *, arg_name: str) -> list[torch.Tensor]:
+    """Flatten nested tensor tuples/lists into a flat ``list[torch.Tensor]``; reject non-tensors."""
+    if not isinstance(items, (tuple, list)):
+        raise TypeError(
+            f"{arg_name} must be a list or tuple of torch.Tensor elements, got {type(items).__name__}"
+        )
+    out: list[torch.Tensor] = []
+    for item in items:
+        _append_flat_tensors(item, out, arg_name)
+    return out
+
+
 def _weight_order_after(targets: list[torch.Tensor], dependencies: list[torch.Tensor]) -> None:
     """Order subsequent readers of every tensor in ``targets`` after ``dependencies`` via ``flare::order_barrier``."""
-    for target in targets:
-        order_barrier(target, dependencies)
+    flat_targets = _flatten_tensor_list(targets, arg_name="targets")
+    flat_deps = _flatten_tensor_list(dependencies, arg_name="dependencies")
+    for target in flat_targets:
+        order_barrier(target, flat_deps)
 
 
 def _weight_event_wait(outputs: list[torch.Tensor], dependencies: list[torch.Tensor], ev_handle: int) -> None:
     """Wait on the main stream for an auxiliary completion event via ``flare::stream_event_wait``."""
-    if outputs and outputs[0].is_cuda:
-        stream_event_wait(outputs, dependencies, ev_handle)
+    flat_outputs = _flatten_tensor_list(outputs, arg_name="outputs")
+    flat_deps = _flatten_tensor_list(dependencies, arg_name="dependencies")
+    if flat_outputs and flat_outputs[0].is_cuda:
+        stream_event_wait(flat_outputs, flat_deps, ev_handle)
 
 
 @triton.jit
@@ -4651,9 +4680,10 @@ class DS41AttentionWeightGatherer:
 
         last_idx = len(launches) - 1
         handoff_handle = self._ev_handoff.handle if self.use_aux_stream else -1
+        flat_deps = _flatten_tensor_list(dependencies, arg_name="dependencies")
         prev_dst: torch.Tensor | None = None
         for idx, item in enumerate(launches):
-            slice_deps = dependencies if idx == 0 else [prev_dst]
+            slice_deps = flat_deps if idx == 0 else [prev_dst]
             h_ev = handoff_handle if idx == 0 else -1
             d_ev = done_ev.handle if (done_ev is not None and self.use_aux_stream and idx == last_idx) else -1
             if item[0] == "packed_compact":
@@ -4754,7 +4784,8 @@ class DS41AttentionWeightGatherer:
                 compact_buf = torch.empty((qb_compact_bytes,), dtype=torch.uint8, device=dev)
                 pack_bufs = (compact_buf,)
             _weight_dma_gather_unpack_qb_views(
-                qb_pre, compact_buf, qb_vals_out, qb_sc_out, channel_token, dependencies,
+                qb_pre, compact_buf, qb_vals_out, qb_sc_out, channel_token,
+                _flatten_tensor_list(dependencies, arg_name="dependencies"),
                 qb_op.handle, g.world, g.full_q_rows, g.local_q_rows, g.q_lora_rank,
                 g.full_q_m_tiles, g.local_q_m_tiles, g.q_k_tiles,
                 self.stream_handle, handoff_handle, done_handle,
@@ -4883,7 +4914,8 @@ class DS41AttentionWeightGatherer:
                 compact_buf = torch.empty((woa_compact_bytes,), dtype=torch.uint8, device=dev)
                 pack_bufs = (compact_buf,)
             _weight_dma_gather_slice(
-                woa_pre, compact_buf, woa_raw, channel_token, dependencies,
+                woa_pre, compact_buf, woa_raw, channel_token,
+                _flatten_tensor_list(dependencies, arg_name="dependencies"),
                 woa_op.handle, self.stream_handle, handoff_handle, done_handle,
             )
             return PendingDS41WoaGather(
@@ -4912,7 +4944,8 @@ class DS41AttentionWeightGatherer:
                 compact_buf = torch.empty((woa_compact_bytes,), dtype=torch.uint8, device=dev)
                 pack_bufs = (compact_buf,)
             _weight_dma_gather_unpack_woa_views(
-                woa_pre, compact_buf, woa_vals_out, woa_sc_out, channel_token, dependencies,
+                woa_pre, compact_buf, woa_vals_out, woa_sc_out, channel_token,
+                _flatten_tensor_list(dependencies, arg_name="dependencies"),
                 woa_op.handle, g.world, g.o_groups, g.local_groups, g.o_lora_rank,
                 g.group_width, g.wo_a_m_tiles, g.wo_a_k_tiles,
                 self.stream_handle, handoff_handle, done_handle,
@@ -5141,9 +5174,10 @@ class DS41AttentionWeightGatherer:
             if wob_compact_bytes > 0:
                 compact_buf = torch.empty((wob_compact_bytes,), dtype=torch.uint8, device=dev)
                 pack_bufs = (compact_buf,)
+            flat_deps = _flatten_tensor_list(dependencies, arg_name="dependencies")
             if defer_unpack and self.use_aux_stream:
                 _weight_dma_gather_wob_views_dma_only(
-                    wob_pre, compact_buf, channel_token, dependencies,
+                    wob_pre, compact_buf, channel_token, flat_deps,
                     wob_op.handle, self.stream_handle, handoff_handle,
                 )
                 return PendingDS41WobGather(
@@ -5159,7 +5193,7 @@ class DS41AttentionWeightGatherer:
                     deferred_unpack_args=(wob_pre, wob_op.handle, wob_asym, channel_token),
                 )
             _weight_dma_gather_unpack_wob_views(
-                wob_pre, compact_buf, wob_vals_out, wob_sc_out, channel_token, dependencies,
+                wob_pre, compact_buf, wob_vals_out, wob_sc_out, channel_token, flat_deps,
                 wob_op.handle, g.world, g.hidden_size, g.local_o_cols, g.full_o_cols,
                 g.wo_b_m_tiles, g.local_wo_b_k_tiles, g.full_wo_b_k_tiles,
                 self.stream_handle, handoff_handle, done_handle,
@@ -5308,6 +5342,7 @@ class DS41AttentionWeightGatherer:
     ) -> PendingDS41WobGather:
         """Phased L1-L19 Phase 2: direct scratch-views unpack with split wo_a/wo_b events."""
         slot = self._layer_slot(layer_index)
+        flat_deps = _flatten_tensor_list(dependencies, arg_name="dependencies")
         woa_done_ev = slot.ev_woa_done
         done_ev = slot.ev_wob_done
         woa_done_handle = woa_done_ev.handle if self.use_aux_stream else -1
@@ -5338,7 +5373,7 @@ class DS41AttentionWeightGatherer:
                 woa_compact_buf = torch.empty((woa_compact_bytes,), dtype=torch.uint8, device=dev)
                 woa_pack_bufs.append(woa_compact_buf)
             _weight_dma_gather_unpack_woa_views(
-                woa_pre, woa_compact_buf, woa_vals_out, woa_sc_out, channel_token, dependencies,
+                woa_pre, woa_compact_buf, woa_vals_out, woa_sc_out, channel_token, flat_deps,
                 woa_op.handle, g.world, g.o_groups, g.local_groups, g.o_lora_rank,
                 g.group_width, g.wo_a_m_tiles, g.wo_a_k_tiles,
                 self.stream_handle, handoff_handle, woa_done_handle,
@@ -5458,7 +5493,7 @@ class DS41AttentionWeightGatherer:
                         woa_compact_buf = torch.empty((woa_compact_bytes,), dtype=torch.uint8, device=dev)
                         woa_pack_bufs.append(woa_compact_buf)
                 _weight_dma_gather_unpack_woa_views(
-                    woa_pre, woa_compact_buf, woa_vals_out, woa_sc_out, channel_token, dependencies,
+                    woa_pre, woa_compact_buf, woa_vals_out, woa_sc_out, channel_token, flat_deps,
                     woa_op.handle, g.world, g.o_groups, g.local_groups, g.o_lora_rank,
                     g.group_width, g.wo_a_m_tiles, g.wo_a_k_tiles,
                     self.stream_handle, handoff_handle, woa_done_handle,
@@ -5480,7 +5515,7 @@ class DS41AttentionWeightGatherer:
                         woa_compact_buf = torch.empty((woa_compact_bytes,), dtype=torch.uint8, device=dev)
                         woa_pack_bufs.append(woa_compact_buf)
                 _weight_dma_gather_slice(
-                    woa_pre, woa_compact_buf, wob_vals_out, channel_token, dependencies,
+                    woa_pre, woa_compact_buf, wob_vals_out, channel_token, flat_deps,
                     woa_op.handle, self.stream_handle, handoff_handle, woa_dma_done_handle,
                 )
                 _weight_dma_unpack_wo_a(
@@ -5519,7 +5554,7 @@ class DS41AttentionWeightGatherer:
                         woa_compact_buf = torch.empty((woa_compact_bytes,), dtype=torch.uint8, device=dev)
                         woa_pack_bufs.append(woa_compact_buf)
                 _weight_dma_gather_unpack_woa_views(
-                    woa_pre, woa_compact_buf, woa_vals_out, woa_sc_out, channel_token, dependencies,
+                    woa_pre, woa_compact_buf, woa_vals_out, woa_sc_out, channel_token, flat_deps,
                     woa_op.handle, g.world, g.o_groups, g.local_groups, g.o_lora_rank,
                     g.group_width, g.wo_a_m_tiles, g.wo_a_k_tiles,
                     self.stream_handle, handoff_handle, woa_done_handle,
@@ -5604,13 +5639,13 @@ class DS41AttentionWeightGatherer:
             # Step 1 (aux): Gather wo_a into woa_raw.
             if woa_pre is not None:
                 _weight_dma_gather_slice(
-                    woa_pre, woa_compact_buf, woa_raw, channel_token, dependencies,
+                    woa_pre, woa_compact_buf, woa_raw, channel_token, flat_deps,
                     woa_op.handle, self.stream_handle, handoff_handle, woa_dma_done_handle,
                 )
             else:
                 _weight_dma_gather_packed(
                     views[woa_v_idx][woa_v_r0:woa_v_r1], views[woa_s_idx][woa_s_r0:woa_s_r1],
-                    woa_pack, woa_compact_buf, woa_raw, channel_token, dependencies,
+                    woa_pack, woa_compact_buf, woa_raw, channel_token, flat_deps,
                     woa_op.handle, self.stream_handle, handoff_handle, woa_dma_done_handle,
                 )
             # Step 2 (unpack_stream when decoupled, else aux): Unpack wo_a out of woa_raw into (woa_vals_out, woa_sc_out).
@@ -5832,7 +5867,7 @@ class DS41AttentionWeightGatherer:
             pending.wob_vals_out,
             pending.wob_sc_out,
             eff_tok,
-            list(dependencies),
+            _flatten_tensor_list(dependencies, arg_name="dependencies"),
             op_handle,
             g.world,
             g.hidden_size,

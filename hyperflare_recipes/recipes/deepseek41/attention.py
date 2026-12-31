@@ -2989,6 +2989,28 @@ def query_dep_tensor(query):
     return query
 
 
+def attended_dep_tensors(attended) -> list[torch.Tensor]:
+    """Return a flat dependency tensor list for an MLA output (tensor or fused MXFP8 bases tuple)."""
+    if isinstance(attended, torch.Tensor):
+        return [attended]
+    if isinstance(attended, (tuple, list)):
+        deps: list[torch.Tensor] = []
+        for item in attended:
+            if not isinstance(item, torch.Tensor):
+                raise TypeError(
+                    "attended dependency sequence must contain only torch.Tensor elements, "
+                    f"got {type(item).__name__}"
+                )
+            deps.append(item)
+        if not deps:
+            raise ValueError("attended dependency sequence must not be empty")
+        return deps
+    raise TypeError(
+        "attended dependency must be a torch.Tensor or non-empty tuple/list of tensors, "
+        f"got {type(attended).__name__}"
+    )
+
+
 def _dcp_follower_mla_kv_view(kv_gather, rows: int, *, slot: int, device):
     """Build a follower layer's compressed-MLA KV view via the same scratch_view contract as PreparedDCPKVGather."""
     if kv_gather.device.type == "cuda":

@@ -1822,6 +1822,269 @@ def test_layer20_boundary_shard_csa1_and_128_row_suffix_exact_parity(monkeypatch
         assert not torch.equal(bad_r.view(torch.uint8), ref_r.view(torch.uint8))
 
 
+@pytest.mark.parametrize(
+    ("p2p_kv_gather", "pipelined_attn", "use_attn_micro_tiling"),
+    [
+        (True, "full", False),
+        (True, "mla_wo", False),
+        (False, "full", False),
+        (False, "full", True),
+    ],
+)
+def test_row_shard_attention_fused_mxfp8_wo_phased_weight_gather_flattens_deps(
+    p2p_kv_gather: bool,
+    pipelined_attn: str,
+    use_attn_micro_tiling: bool,
+):
+    """Verify fused_mxfp8_wo 3-tuple MLA outputs flatten into flat Tensor[] deps across decoder weight_gather calls."""
+    from hyperflare_recipes.components.collectives import StreamEventSlot
+    from hyperflare_recipes.components.weight_gather import PendingDS41QbGather, PhasedDS41Qb
+
+    # 1. Direct contract for attended_dep_tensors.
+    t_single = torch.zeros((2, 4), dtype=torch.bfloat16)
+    t_vals = torch.zeros((8, 16, 32), dtype=torch.float8_e4m3fn)
+    t_srows = torch.zeros((8, 16, 1), dtype=torch.uint8)
+    t_smma = torch.zeros((8, 1, 1, 32, 4, 4), dtype=torch.uint8)
+    assert ds_attention.attended_dep_tensors(t_single) == [t_single]
+    assert ds_attention.attended_dep_tensors((t_vals, t_srows, t_smma)) == [t_vals, t_srows, t_smma]
+    with pytest.raises(ValueError, match="must not be empty"):
+        ds_attention.attended_dep_tensors(())
+    for bad in (None, 42, (t_vals, None), (t_vals, "bad")):
+        with pytest.raises(TypeError, match="attended dependency"):
+            ds_attention.attended_dep_tensors(bad)
+
+    # 2. End-to-end PreparedLayer._run_row_shard_dma + PreparedAttention.run_shard_mla_wo with fused_mxfp8_wo=True.
+    world, hidden, st, top_k = 2, 64, 16, 2
+    half = st * world
+    tokens = 2 * half
+    fused_tuple = (t_vals, t_srows, t_smma)
+    recorded_deps: list[tuple[str, list]] = []
+    recorded_kicks: list[object] = []
+
+    class LoggedCollective:
+        def __init__(self, fn):
+            self.fn = fn
+
+        def start(self, source, *, dependencies=(), anchors=()):
+            return SimpleNamespace(source=source, output=self.fn(source), dependencies=dependencies)
+
+        def finish(self, pending, dependency):
+            return pending.output
+
+    class LoggedSyncGather:
+        single = False
+
+        def __call__(self, source, *, dependencies=()):
+            return source.repeat(1, world)
+
+    dummy_wo_b = SimpleNamespace(values=torch.zeros((hidden, 16), dtype=torch.float8_e4m3fn))
+    dummy_wo_a = SimpleNamespace(values=torch.zeros((8, 8, 16), dtype=torch.float8_e4m3fn))
+    dummy_wo = SimpleNamespace(wo_a=dummy_wo_a, wo_b=dummy_wo_b)
+    dummy_qb = SimpleNamespace(weight=SimpleNamespace(values=torch.zeros((16, 16), dtype=torch.float8_e4m3fn)))
+
+    class RecordingWeightGather:
+        def start_wo(self, layer_index, deps, *, channel_token):
+            recorded_deps.append(("start_wo", list(deps)))
+            return SimpleNamespace(layer_index=layer_index, static_wob=None)
+
+        def finish_wo_only(self, pending, deps):
+            recorded_deps.append(("finish_wo_only", list(deps)))
+            assert all(isinstance(d, torch.Tensor) for d in deps), f"non-tensor dep: {deps!r}"
+            return dummy_wo
+
+        def finish_wo_a_only(self, pending, deps):
+            recorded_deps.append(("finish_wo_a_only", list(deps)))
+            assert all(isinstance(d, torch.Tensor) for d in deps), f"non-tensor dep: {deps!r}"
+            return dummy_wo_a
+
+        def finish_wo_b_only(self, pending, deps):
+            recorded_deps.append(("finish_wo_b_only", list(deps)))
+            assert all(isinstance(d, torch.Tensor) for d in deps), f"non-tensor dep: {deps!r}"
+            return dummy_wo_b
+
+        def assemble_wo_weights(self, wo_a, wo_b):
+            return dummy_wo
+
+    # Build a real PreparedAttention instance exercising run_shard_mla_wo / supports_split_wo_wait with fused_mxfp8_wo=True.
+    attn = ds_attention.PreparedAttention.__new__(ds_attention.PreparedAttention)
+    attn.mode = "prefill"
+    attn.row_shard_attention = True
+    attn.fused_mxfp8_wo = True
+    attn.mla_fuses_mxfp8_wo = False
+    attn.use_attn_micro_tiling = use_attn_micro_tiling
+    attn.output_projection = lambda bases, weights=None: torch.zeros((st, hidden), dtype=torch.bfloat16)
+    attn.token_offsets = torch.arange(st, dtype=torch.int32)
+    attn.shard_tokens = st
+    attn.half_tokens = half
+    attn.global_kv = None
+    attn.selectors = ()
+    attn.dcp_prefill_recon = False
+    attn.dcp_latent_recon = None
+    attn.init_window_cache = lambda metadata, dev: "wc"
+    attn.commit = lambda lengths, records, metadata: None
+    attn.run_shard_qkv_q = lambda norm_sh, *, indices, shard_rows, **kw: (
+        torch.zeros((st, 64, 512), dtype=torch.bfloat16),
+        torch.zeros((st, 512), dtype=torch.bfloat16),
+        torch.zeros((st, 64), dtype=torch.float32),
+    )
+    attn.run_shard_mla_wo_local = lambda norm_sh, *, indices, shard_rows, **kw: (
+        torch.zeros((st, 64, 512), dtype=torch.bfloat16),
+        torch.zeros((st, 512), dtype=torch.bfloat16),
+        torch.zeros((st, 32, 128), dtype=torch.bfloat16),
+        torch.zeros((st, 32), dtype=torch.bfloat16),
+        torch.zeros((st, 64), dtype=torch.float32),
+    )
+    attn.run_shard_mla_only = lambda *a, **kw: fused_tuple
+    assert attn.supports_split_wo_wait() is False
+
+    layer = decoder.PreparedLayer.__new__(decoder.PreparedLayer)
+    layer.row_shard_dma = True
+    layer.row_shard_attention = True
+    layer.pipelined_attn_hc = False
+    layer.pipelined_attn = pipelined_attn
+    layer.p2p_kv_gather = p2p_kv_gather
+    layer.split_wo_wait = True
+    layer.wg_decouple_wob = True
+    layer.dsa_r2_hoist_kva = False
+    layer.defer_cr_mlp1_include_compressors = False
+    layer.defer_ffna_behind_kvb = False
+    layer.defer_qb_half_b = False
+    layer.l0_decouple_qb = False
+    layer.l0_decouple_h2d_wob = False
+    layer.hide_wob_8k_opt = False
+    layer.hide_wob_max_h = 0
+    layer.defer_cr_mlp1_enabled = False
+    layer.phased_wg_l1_19 = True
+    layer.engram_early_kconcat_prefetch = False
+    layer.engram_dma_opt = False
+    layer.world_size = world
+    layer.defer_mlp_b = False
+    layer.half_tokens = half
+    layer.shard_tokens = st
+    layer.shard_rows_a = torch.arange(0, st, dtype=torch.int64)
+    layer.shard_rows_b = torch.arange(half, half + st, dtype=torch.int64)
+    layer.shard_offset_a = torch.tensor([0], dtype=torch.int32)
+    layer.shard_offset_b = torch.tensor([half], dtype=torch.int32)
+    layer.engram = None
+    layer.has_image_mask = False
+    layer.attn_quantizer_plan = None
+    layer.ffn_quantizer_plan = None
+    layer.ffn_local_shapes = None
+    layer.ffn_meta_scale_cols = 0
+    layer.attn_gather_0 = layer.attn_gather_1 = None
+    layer.cr_attn_gather_0 = layer.cr_attn_gather_1 = None
+    layer.att_reduce_0 = layer.att_reduce_1 = None
+    layer.cr_att_0 = layer.cr_att_1 = None
+    layer._mlp1_event_slot = None
+    layer.attention = attn
+    layer.attention_hc = lambda src, *, pre_mix, pre_out: (
+        torch.zeros((st, 4, hidden), dtype=torch.bfloat16),
+        torch.zeros((st, 4), dtype=torch.float32),
+        torch.zeros((st, 4, 4), dtype=torch.float32),
+        torch.zeros((st, hidden), dtype=torch.bfloat16),
+    )
+    layer.ffn_hc = lambda att, res, post, comb, *, pre_mix, pre_out: (res, post, comb, att)
+    layer.router_projection = lambda norm: torch.zeros((norm.shape[0], 16), dtype=torch.float32)
+    layer.router = lambda logits, **kw: RouterScratch(
+        torch.zeros((logits.shape[0], top_k), dtype=torch.float32),
+        torch.zeros((logits.shape[0], top_k), dtype=torch.int32),
+        torch.ones((logits.shape[0], top_k), dtype=torch.float32),
+    )
+    if p2p_kv_gather:
+        layer.kv_gather_0 = LoggedSyncGather()
+        layer.kv_gather_1 = LoggedSyncGather()
+        layer.cr_kv_gather_0 = layer.cr_kv_gather_1 = None
+    else:
+        layer.cr_kv_gather_0 = LoggedCollective(lambda sh: sh.repeat(world, 1))
+        layer.cr_kv_gather_1 = LoggedCollective(lambda sh: sh.repeat(world, 1))
+    layer.cr_ffn_vals_0 = LoggedCollective(lambda sh: sh.repeat(world, 1))
+    layer.cr_ffn_meta_0 = LoggedCollective(lambda sh: sh.repeat(world, 1))
+    layer.cr_ffn_vals_1 = LoggedCollective(lambda sh: sh.repeat(world, 1))
+    layer.cr_ffn_meta_1 = LoggedCollective(lambda sh: sh.repeat(world, 1))
+    layer.experts = lambda vals, ids, weights, **kw: vals
+    layer.shared = lambda vals, **kw: vals
+    layer.cr_mlp_0 = LoggedCollective(lambda full: full[:st].clone())
+    layer.cr_mlp_1 = LoggedCollective(lambda full: full[:st].clone())
+    layer.post = lambda mlp_sh, res, post, comb: res
+
+    metadata = Metadata.allocate(tokens, 1, 10, "cpu")
+    metadata.live_counts[0] = tokens
+    metadata.lengths[0] = tokens
+    incoming = (
+        torch.zeros((st, 4, hidden), dtype=torch.bfloat16),
+        torch.zeros((st, 4, hidden), dtype=torch.bfloat16),
+    )
+    pm = (torch.zeros((st, 4), dtype=torch.float32), torch.zeros((st, 4), dtype=torch.float32))
+    phased_qb = PhasedDS41Qb(layer_index=1, q_b=dummy_qb)
+    tok = torch.zeros((1,), dtype=torch.int32)
+
+    layer._run_row_shard_dma(
+        incoming,
+        pm,
+        metadata,
+        "indices",
+        ((None, None), None, None),
+        attn_weights=phased_qb,
+        weight_gather=RecordingWeightGather(),
+        weight_channel_token=tok,
+    )
+
+    finish_calls = [deps for name, deps in recorded_deps if name == "finish_wo_only"]
+    assert len(finish_calls) == 1
+    assert finish_calls[0] == [t_vals, t_srows, t_smma]
+
+    # 3. Also verify Layer-0 non-phased finish_wo + l0_decouple_h2d_wob _kick_src_b passes a single Tensor anchor.
+    if not p2p_kv_gather and pipelined_attn == "full":
+        recorded_deps.clear()
+        recorded_kicks.clear()
+        layer.defer_qb_half_b = True
+        layer.l0_decouple_qb = True
+        layer.l0_decouple_h2d_wob = True
+
+        class RecordingL0WeightGather(RecordingWeightGather):
+            def finish_qb(self, pending, deps):
+                return dummy_qb
+
+            def start_wo_a(self, layer_index, deps, *, channel_token):
+                return SimpleNamespace(layer_index=layer_index)
+
+            def wait_wo_a(self, pending, deps):
+                return []
+
+            def start_wo_b_only(self, layer_index, deps, *, channel_token, phased=False):
+                return SimpleNamespace(layer_index=layer_index, static_wob=dummy_wo_b)
+
+            def finish_wo(self, pending_woa, pending_wob, deps):
+                recorded_deps.append(("finish_wo", list(deps)))
+                assert all(isinstance(d, torch.Tensor) for d in deps), f"non-tensor dep: {deps!r}"
+                return dummy_wo
+
+        l0_pending = PendingDS41QbGather(
+            layer_index=0,
+            qb_vals_bufs=(),
+            qb_sc_bufs=(),
+            done_ev=StreamEventSlot(),
+        )
+        layer._run_row_shard_dma(
+            (torch.zeros((st, 4, hidden), dtype=torch.bfloat16), None),
+            pm,
+            metadata,
+            "indices",
+            ((None, None), None, None),
+            pending_attn_weights=l0_pending,
+            weight_gather=RecordingL0WeightGather(),
+            weight_channel_token=tok,
+            deferred_src_b=(
+                lambda anchor: recorded_kicks.append(anchor),
+                lambda dep: torch.zeros((st, 4, hidden), dtype=torch.bfloat16),
+            ),
+        )
+        l0_finish_calls = [deps for name, deps in recorded_deps if name == "finish_wo"]
+        assert l0_finish_calls == [[t_vals, t_srows, t_smma]]
+        assert len(recorded_kicks) == 1
+        assert recorded_kicks[0] is t_vals
+
+
 @pytest.mark.skipif(
     not _RUN_CUDA_TESTS or not torch.cuda.is_available(),
     reason="requires CUDA GPU and FLARE_RUN_CUDA_TESTS=1",

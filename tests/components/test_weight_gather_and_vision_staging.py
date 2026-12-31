@@ -1201,6 +1201,206 @@ def test_start_wob_static_wob_woa_w2_zero_orders_and_unpacks_on_main(monkeypatch
     assert any(t is fake_w2 for t in pending3.raw_woa_buffers)
 
 
+def test_weight_gather_flattens_nested_event_wait_and_order_barrier_deps_under_compile(
+    monkeypatch,
+):
+    """Verify fullgraph torch.compile + FakeTensorMode emits flat Tensor[] args for stream_event_wait and order_barrier."""
+    monkeypatch.setattr(weight_gather, "PreparedGatherShards", _CpuStubGatherShards)
+    shards, cfg, _ = _make_synthetic_ds41_shards(world=2, num_heads=2, o_groups=2, seed=53)
+    gatherer = DS41AttentionWeightGatherer(
+        [shards[0]],
+        cfg,
+        world_size=2,
+        runtime=_make_stub_dma_runtime(world=2, rank=0),
+        coordinator=None,
+        session=None,
+        name="compile_flat_deps_aux",
+        device=torch.device("cpu"),
+    )
+    gatherer.use_aux_stream = True
+    gatherer.stream_handle = 7777
+
+    gatherer_sync = DS41AttentionWeightGatherer(
+        [shards[0]],
+        cfg,
+        world_size=2,
+        runtime=_make_stub_dma_runtime(world=2, rank=0),
+        coordinator=None,
+        session=None,
+        name="compile_flat_deps_sync",
+        device=torch.device("cpu"),
+    )
+    gatherer_sync.use_aux_stream = False
+    gatherer_sync.stream_handle = 0
+
+    g = gatherer.geom
+    captured_graphs: list[torch.fx.GraphModule] = []
+
+    def _capture_backend(gm: torch.fx.GraphModule, example_inputs):
+        captured_graphs.append(gm)
+        return gm.forward
+
+    with FakeTensorMode(allow_non_fake_inputs=False):
+        # Exact fused MXFP8 WO attended 3-tuple shapes from DeepSeek-V4.1 row-sharded prefill.
+        att_vals = torch.empty((8, 2048, 4096), dtype=torch.float8_e4m3fn, device="cuda")
+        att_scale_rows = torch.empty((8, 2048, 128), dtype=torch.uint8, device="cuda")
+        att_scale_mma = torch.empty((8, 16, 32, 32, 4, 4), dtype=torch.uint8, device="cuda")
+
+        woa_vals_out = torch.empty((g.o_groups, g.o_lora_rank, g.group_width), dtype=torch.float8_e4m3fn, device="cuda")
+        woa_sc_out = torch.empty((g.o_groups, g.wo_a_m_tiles, g.wo_a_k_tiles, 32, 4, 4), dtype=torch.uint8, device="cuda")
+        wob_vals_out = torch.empty((g.hidden_size, g.full_o_cols), dtype=torch.float8_e4m3fn, device="cuda")
+        wob_sc_out = torch.empty((1, g.wo_b_m_tiles, g.full_wo_b_k_tiles, 32, 4, 4), dtype=torch.uint8, device="cuda")
+        qb_vals_out = torch.empty((g.full_q_rows, g.q_lora_rank), dtype=torch.float8_e4m3fn, device="cuda")
+        qb_sc_out = torch.empty((1, g.full_q_m_tiles, g.q_k_tiles, 32, 4, 4), dtype=torch.uint8, device="cuda")
+        raw_woa_pack = torch.empty((16,), dtype=torch.uint8, device="cuda")
+        raw_wob_pack = torch.empty((16,), dtype=torch.uint8, device="cuda")
+
+        ev_woa = gatherer._ev_woa_done[0]
+        ev_wob = gatherer._ev_wob_done[0]
+        ev_qb = gatherer._ev_qb_woa_done[0]
+
+        def _traced(v, sr, sm, woa_v, woa_s, wob_v, wob_s, qb_v, qb_s, r_woa, r_wob):
+            nested_att = (v, sr, sm)
+            pending_split = PendingDS41WobGather(
+                layer_index=0,
+                wob_vals_bufs=(),
+                wob_sc_bufs=(),
+                done_ev=ev_wob,
+                woa_vals_out=woa_v,
+                woa_sc_out=woa_s,
+                wob_vals_out=wob_v,
+                wob_sc_out=wob_s,
+                woa_packed=True,
+                wob_packed=True,
+                pack_bufs=(r_wob,),
+                woa_done_ev=ev_woa,
+                woa_pack_bufs=(r_woa,),
+            )
+            pending_single = PendingDS41WobGather(
+                layer_index=0,
+                wob_vals_bufs=(),
+                wob_sc_bufs=(),
+                done_ev=ev_wob,
+                woa_vals_out=woa_v,
+                woa_sc_out=woa_s,
+                wob_vals_out=wob_v,
+                wob_sc_out=wob_s,
+                woa_packed=True,
+                wob_packed=True,
+                pack_bufs=(r_wob,),
+                woa_done_ev=None,
+                woa_pack_bufs=(r_woa,),
+            )
+            pending_qb_woa = PendingDS41QbWoaGather(
+                layer_index=0,
+                qb_vals_bufs=(),
+                qb_sc_bufs=(),
+                woa_vals_bufs=(),
+                woa_sc_bufs=(),
+                done_ev=ev_qb,
+                qb_packed=True,
+                woa_packed=True,
+                qb_vals_out=qb_v,
+                qb_sc_out=qb_s,
+            )
+
+            # Production phased paths (wg_decouple_wob split-event + single-event + finish_wo_*).
+            gatherer.wait_wob(pending_split, [nested_att])
+            wo_only = gatherer.finish_wo_only(pending_split, [nested_att])
+            wo_a = gatherer.finish_wo_a_only(pending_split, [nested_att])
+            wo_b = gatherer.finish_wo_b_only(pending_split, [nested_att])
+            gatherer.wait_wob(pending_single, [nested_att])
+
+            # Non-aux order_barrier path and unpack_layer(order_after=...).
+            gatherer_sync.wait_wob(pending_split, [nested_att])
+            unpacked = gatherer_sync.unpack_layer(pending_qb_woa, pending_split, order_after=[nested_att])
+            return (
+                wo_only.wo_a.values,
+                wo_only.wo_b.values,
+                wo_a.values,
+                wo_b.values,
+                unpacked.q_b.weight.values,
+            )
+
+        compiled = torch.compile(_traced, fullgraph=True, backend=_capture_backend)
+        outputs = compiled(
+            att_vals,
+            att_scale_rows,
+            att_scale_mma,
+            woa_vals_out,
+            woa_sc_out,
+            wob_vals_out,
+            wob_sc_out,
+            qb_vals_out,
+            qb_sc_out,
+            raw_woa_pack,
+            raw_wob_pack,
+        )
+        assert len(outputs) == 5
+
+    assert len(captured_graphs) == 1
+    graph = captured_graphs[0].graph
+    wait_nodes = [
+        n for n in graph.nodes if n.op == "call_function" and n.target == torch.ops.flare.stream_event_wait.default
+    ]
+    barrier_nodes = [
+        n for n in graph.nodes if n.op == "call_function" and n.target == torch.ops.flare.order_barrier.default
+    ]
+    # Split wait_wob (2) + finish_wo_only->wait_wob (2) + finish_wo_a_only (1) + finish_wo_b_only (1) + single wait_wob (1) = 7.
+    assert len(wait_nodes) == 7
+    # gatherer_sync.wait_wob (4 buffers) + unpack_layer(order_after) (4 buffers) = 8.
+    assert len(barrier_nodes) == 8
+
+    for node in wait_nodes:
+        out_arg, dep_arg, _ev_h = node.args
+        assert isinstance(out_arg, list) and all(isinstance(x, torch.fx.Node) for x in out_arg)
+        assert isinstance(dep_arg, list) and all(isinstance(x, torch.fx.Node) for x in dep_arg)
+        # All 3 nested tensors plus 1 or 2 raw pack buffers.
+        assert len(dep_arg) in (4, 5)
+    # Single-event wait_wob must include all 3 nested tensors + both raw_woa_buffers and raw_wob_only_buffers.
+    assert len(wait_nodes[-1].args[1]) == 5
+
+    for node in barrier_nodes:
+        anchor_arg, dep_arg = node.args
+        assert isinstance(anchor_arg, torch.fx.Node)
+        assert isinstance(dep_arg, list) and len(dep_arg) == 3
+        assert all(isinstance(x, torch.fx.Node) for x in dep_arg)
+
+
+def test_weight_gather_dependency_flattening_rejects_non_tensors():
+    """Verify _weight_event_wait and _weight_order_after flatten nested tensor tuples and reject non-tensors."""
+    t0 = torch.zeros((2,), dtype=torch.float32)
+    t1 = torch.ones((2,), dtype=torch.float32)
+    t2 = torch.full((2,), 2.0, dtype=torch.float32)
+
+    assert weight_gather._flatten_tensor_list([(t0, t1), [t2]], arg_name="dependencies") == [t0, t1, t2]
+    assert weight_gather._flatten_tensor_list([], arg_name="dependencies") == []
+
+    # CPU _weight_event_wait and _weight_order_after must accept nested tensor tuples.
+    weight_gather._weight_event_wait([t0], [(t1, t2)], 0)
+    weight_gather._weight_order_after([t0], [(t1, t2)])
+
+    # Non-tensor elements and non-sequence containers must raise TypeError rather than being silently dropped.
+    for bad_deps in (
+        [None],
+        [t0, None],
+        [(t0, "not-a-tensor")],
+        [123],
+        None,
+        t0,
+    ):
+        with pytest.raises(TypeError, match="dependencies"):
+            weight_gather._weight_event_wait([t0], bad_deps, 0)
+        with pytest.raises(TypeError, match="dependencies"):
+            weight_gather._weight_order_after([t0], bad_deps)
+
+    for bad_targets in ([None], [(t0, 7)], "bad"):
+        with pytest.raises(TypeError, match="outputs"):
+            weight_gather._weight_event_wait(bad_targets, [t0], 0)
+        with pytest.raises(TypeError, match="targets"):
+            weight_gather._weight_order_after(bad_targets, [t0])
+
+
 @pytest.mark.parametrize(
     ("scratch_views", "decouple_wob", "woa_views3"),
     [
