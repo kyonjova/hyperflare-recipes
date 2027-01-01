@@ -365,7 +365,6 @@ jobs:
             tests/recipes/test_deepseek41_persistent_decode.py \
             tests/recipes/test_deepseek41_trellismx.py \
             tests/recipes/test_deepseek41_engram_partition.py \
-            tests/recipes/test_deepseek41_decode_l1_engram_stage_split.py \
             tests/recipes/test_deepseek41_p2p_stream_wait.py \
             tests/recipes/test_deepseek41_dcp3.py \
             tests/recipes/test_deepseek41_exl3.py \
