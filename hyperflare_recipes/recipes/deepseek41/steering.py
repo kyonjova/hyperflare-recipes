@@ -39,7 +39,7 @@ _V2_ATTN_FIELDS = (
     "clamp_negative", "mlp_strength",
 )
 _V2_SHARED_FIELDS = ("basis", "strength", "read_basis")
-_SMART_V2_KEY_SUFFIXES = (
+_V2_ONLY_KEY_SUFFIXES = (
     ".shared_basis",
     ".shared_read_basis",
     ".shared_strength",
@@ -54,8 +54,8 @@ _SMART_V2_KEY_SUFFIXES = (
     ".gate_temp",
     ".clamp_negative",
     ".mlp_strength",
-    ".attn_row_gain",
 )
+_SMART_V2_KEY_SUFFIXES = (*_V2_ONLY_KEY_SUFFIXES, ".attn_row_gain")
 
 
 def _read_bounded_safetensors_header(path: str | Path) -> tuple[dict, dict]:
@@ -94,7 +94,7 @@ def _uses_schema_v2(path: str | Path) -> bool:
         key != "__metadata__"
         and (
             _V2_FLAT_KEY_RE.match(key) is not None
-            or key.endswith(_SMART_V2_KEY_SUFFIXES)
+            or key.endswith(_V2_ONLY_KEY_SUFFIXES)
         )
         for key in header
     )
