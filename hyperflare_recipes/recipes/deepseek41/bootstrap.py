@@ -253,7 +253,7 @@ def forward_namespace_exclude_for(
     if kind in ("vision", "init", "restore", "snapshot"):
         return FORWARD_NAMESPACE_KEYS
     if kind == "resume":
-        return ("roce_ring_prefer_ring2", "steering")
+        return tuple(k for k in FORWARD_NAMESPACE_KEYS if k != "guardrails")
     if kind in ("prefill", "terminal_prefill", "scored_prefill"):
         exclude: list[str] = ["roce_ring_prefer_ring2"]
         decoder_start = (
