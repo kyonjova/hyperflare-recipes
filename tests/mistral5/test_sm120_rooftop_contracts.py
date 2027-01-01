@@ -690,10 +690,20 @@ def test_persistent_wrappers_sm_portability_and_non_cooperative_policy(
     assert m5_routed.PreparedMistral5RoutedLocal.cooperative_grid_policy is None
     assert m5_routed.PreparedMistral5CompactPrefillExperts.cooperative_grid_policy is None
 
-    assert m5_gdp.gdp_wo_ar_min_compute_sms(4, 4, 4) >= 1
-    assert m5_gdp.gdp_wo_ar_min_compute_sms(4, 4, 1) == 4  # ep_parts=4 at M<=16
-    assert m5_gdp.gdp_wo_ar_min_compute_sms(32, 32, 1) == 1  # ep_parts=1, world_size=1
-    assert m5_finish.finish_min_compute_sms(4, 4, 4, hidden_size=5632, absorb_mwr=False) >= 1
+    # Full-grid SM floors matching b12x.decode._mistral5_gdp / _mistral5_finish
+    # (n_tasks = hidden_size // 32 plus epilogue CTAs).
+    assert m5_gdp.gdp_wo_ar_min_compute_sms(4, 4, 4, hidden_size=5632) == 48  # (176 + 16) / 4
+    assert m5_gdp.gdp_wo_ar_min_compute_sms(4, 4, 1, hidden_size=4096) == 36  # (128 + 16) / 4
+    assert m5_gdp.gdp_wo_ar_min_compute_sms(8, 8, 1, hidden_size=4096) == 54  # ceil((128 + 32) / 3)
+    assert m5_gdp.gdp_wo_ar_min_compute_sms(16, 16, 1, hidden_size=4096) == 64  # (128 + 64) / 3
+    assert m5_gdp.gdp_wo_ar_min_compute_sms(32, 32, 1, hidden_size=4096) == 54  # ceil((128 + 32) / 3)
+    assert m5_gdp.gdp_wo_ar_min_compute_sms(64, 64, 1, hidden_size=4096) == 64  # (128 + 64) / 3
+    assert m5_gdp.gdp_wo_ar_min_compute_sms(128, 128, 1, hidden_size=4096) == 96  # (128 + 64) / 2
+    assert m5_finish.finish_min_compute_sms(4, 4, 4, hidden_size=5632, absorb_mwr=False) == 48
+    assert m5_finish.finish_min_compute_sms(16, 16, 1, hidden_size=4096, absorb_mwr=False) == 64
+    assert m5_finish.finish_min_compute_sms(32, 32, 1, hidden_size=4096, absorb_mwr=False) == 54
+    assert m5_finish.finish_min_compute_sms(128, 128, 1, hidden_size=4096, absorb_mwr=False) == 96
+    assert m5_finish.finish_min_compute_sms(4, 4, 4, hidden_size=5632, absorb_mwr=True) == 64
     assert m5_finish.finish_min_compute_sms(4, 4, 4, hidden_size=5632, absorb_mwr=True) > m5_finish.finish_min_compute_sms(
         4, 4, 4, hidden_size=5632, absorb_mwr=False
     )
@@ -731,8 +741,10 @@ def test_persistent_wrappers_sm_portability_and_non_cooperative_policy(
     stub_gdp = object.__new__(m5_gdp.PreparedMistral5GdpWoAr)
     stub_gdp.device = fake_cuda
     stub_gdp._runner = None
-    stub_gdp.spec = SimpleNamespace(compile_max_tokens=4, tokens=4, world_size=4)
-    assert stub_gdp._record_active_sm_requirement(4) == m5_gdp.gdp_wo_ar_min_compute_sms(4, 4, 4)
+    stub_gdp.spec = SimpleNamespace(compile_max_tokens=4, tokens=4, world_size=4, hidden_size=5632)
+    assert stub_gdp._record_active_sm_requirement(4) == m5_gdp.gdp_wo_ar_min_compute_sms(
+        4, 4, 4, hidden_size=5632
+    )
 
     stub_fin = object.__new__(m5_finish.PreparedMistral5Finish)
     stub_fin.device = fake_cuda
@@ -760,6 +772,87 @@ def test_persistent_wrappers_sm_portability_and_non_cooperative_policy(
         "PreparedMistral5RoutedLocal",
         "PreparedMistral5CompactPrefillExperts",
     ]
+
+
+@pytest.mark.parametrize("tokens", [8, 16, 32, 64, 128])
+def test_inspect_mistral5_gdp_and_finish_reject_48sm_when_full_grid_exceeds_device_sms(
+    monkeypatch: pytest.MonkeyPatch,
+    tokens: int,
+) -> None:
+    """On a 48-SM GPU (e.g. GB10), inspect_* must fail closed when full_grid_sms > 48 and accept at exact floor."""
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+        @property
+        def device(self) -> torch.device:
+            return torch.device("cuda", 0)
+
+    def _cuda_like(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+        return torch.zeros(shape, dtype=dtype).as_subclass(_FakeCudaTensor)
+
+    hidden_size = 4096
+    output_dim = 1536
+    latent_dim = 512
+    dev = torch.device("cuda", 0)
+    shard = SimpleNamespace(rank=0, world_size=1)
+    expected_min_sms = m5_gdp.gdp_wo_ar_min_compute_sms(tokens, tokens, 1, hidden_size=hidden_size)
+    assert expected_min_sms > 48
+
+    # GDP wo + AR inspection: rejected at 48 SMs (and expected_min_sms - 1), accepted at expected_min_sms.
+    wo_w = _cuda_like((hidden_size, output_dim), torch.float8_e4m3fn)
+    wo_s = _cuda_like((hidden_size, output_dim // 32), torch.uint8)
+    fake_wo = object.__new__(m5_gdp.MXFP8LinearWeight)
+    object.__setattr__(fake_wo, "weight", SimpleNamespace(values=wo_w, scale_mma=wo_s))
+    monkeypatch.setattr(m5_gdp, "_b12x_decode_is_supported", lambda _d: True)
+    monkeypatch.setattr(m5_gdp, "check_m5_channel", lambda *a, **kw: ("bypass", "bypass", "bypass", False, 1, 0))
+    monkeypatch.setattr(m5_gdp.mxfp8, "dense_scale_storage", lambda s: s)
+
+    for sms, should_accept in ((48, False), (expected_min_sms - 1, False), (expected_min_sms, True)):
+        monkeypatch.setattr(m5_gdp, "get_active_sm_count", lambda _d, _s=sms: _s)
+        res = m5_gdp.inspect_mistral5_gdp_wo_ar(
+            SimpleNamespace(wo=fake_wo),
+            tokens=tokens,
+            mode="decode",
+            shard=shard,
+            runtime=None,
+            device=dev,
+            input_is_mxfp8=False,
+        )
+        if should_accept:
+            assert res is not None, f"expected GDP accept at tokens={tokens}, sms={sms}"
+        else:
+            assert res is None, f"expected GDP reject at tokens={tokens}, sms={sms}"
+
+    # Finish combine inspection: rejected at 48 SMs (and expected_min_sms - 1), accepted at expected_min_sms.
+    norm_w = _cuda_like((latent_dim,), torch.bfloat16)
+    up_w = _cuda_like((hidden_size, latent_dim), torch.bfloat16)
+    monkeypatch.setattr(m5_finish, "_b12x_decode_is_supported", lambda _d: True)
+    monkeypatch.setattr(m5_finish, "check_m5_channel", lambda *a, **kw: ("bypass", "bypass", "bypass", False, 1, 0))
+
+    ffn_weights = SimpleNamespace(
+        routed_expert_norm=norm_w,
+        routed_expert_up_proj=up_w,
+        shared_experts=None,
+    )
+    moe_cfg = SimpleNamespace(expert_latent_rms_norm=True, shared_intermediate_dim=2048)
+
+    for sms, should_accept in ((48, False), (expected_min_sms - 1, False), (expected_min_sms, True)):
+        monkeypatch.setattr(m5_finish, "get_active_sm_count", lambda _d, _s=sms: _s)
+        res = m5_finish.inspect_mistral5_finish(
+            ffn_weights,
+            moe_cfg,
+            tokens=tokens,
+            mode="decode",
+            shard=shard,
+            runtime=None,
+            device=dev,
+        )
+        if should_accept:
+            assert res is not None, f"expected finish accept at tokens={tokens}, sms={sms}"
+        else:
+            assert res is None, f"expected finish reject at tokens={tokens}, sms={sms}"
 
 
 def test_persistent_routed_and_compact_prefill_propagate_reserve_sms_and_arena_contract(

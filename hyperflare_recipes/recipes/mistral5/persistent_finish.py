@@ -176,18 +176,18 @@ def finish_min_compute_sms(
     measured_blocks_per_sm: int | None = None,
 ) -> int:
     """Return the minimum compute SM floor required for Mistral 5 finish combine kernels."""
+    del world_size
     m = int(compile_max_tokens)
     resolved_ep_parts = (4 if m <= 16 else 1) if ep_parts is None else int(ep_parts)
     target_bpsm = 3 if absorb_mwr else (4 if m <= 4 else (3 if m <= 64 else 2))
     bpsm = max(1, target_bpsm if measured_blocks_per_sm is None else min(int(measured_blocks_per_sm), target_bpsm))
+    # Match b12x.decode._mistral5_finish: both 1-kernel (absorb_mwr=True) and 2-kernel
+    # (absorb_mwr=False) launchers enforce co-residency of n_up_tasks + n_ep_ctas.
+    n_up_tasks = int(hidden_size) // 32
     if absorb_mwr:
-        min_resident_ctas = (int(hidden_size) // 32) + max(1, int(rows)) * resolved_ep_parts
+        min_resident_ctas = n_up_tasks + max(1, int(rows)) * resolved_ep_parts
     else:
-        min_resident_ctas = (
-            min(max(1, int(rows)) * resolved_ep_parts, 64)
-            if (resolved_ep_parts > 1 or int(world_size) > 1)
-            else 1
-        )
+        min_resident_ctas = n_up_tasks + min(max(1, int(rows)) * resolved_ep_parts, 64)
     return max(1, (min_resident_ctas + bpsm - 1) // bpsm)
 
 

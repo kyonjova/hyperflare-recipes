@@ -12,6 +12,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 from b12x.attention import dense_mla
 
+from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
 from hyperflare_recipes.components.collectives import PreparedAllReduce, PreparedChunkedAllGather
 from hyperflare_recipes.components.dense_mla import PreparedDenseMLA
 from hyperflare_recipes.components.dflash2 import PreparedDraft as BlockDraft
@@ -61,9 +62,11 @@ class YarnRotary:
     def apply(self, tensor, positions):
         if tensor.ndim not in (2, 3) or tensor.shape[-1] < 64 or tensor.stride(-1) != 1:
             raise ValueError("YaRN rotary inputs require contiguous 64-channel tails")
-        torch.library.wrap_triton(_rotate_yarn)[(tensor.shape[0], tensor.shape[1] if tensor.ndim == 3 else 1)](
-            tensor, positions, self.inverse, tensor.stride(0), tensor.stride(1) if tensor.ndim == 3 else 0,
-            tensor.shape[-1] - 64, self.scale, num_warps=1, enable_fp_fusion=False)
+        target_device, first_tensor = same_operand_device(tensor, positions, self.inverse, op_name="YarnRotary.apply")
+        with cuda_device_context(target_device, tensor=first_tensor):
+            torch.library.wrap_triton(_rotate_yarn)[(tensor.shape[0], tensor.shape[1] if tensor.ndim == 3 else 1)](
+                tensor, positions, self.inverse, tensor.stride(0), tensor.stride(1) if tensor.ndim == 3 else 0,
+                tensor.shape[-1] - 64, self.scale, num_warps=1, enable_fp_fusion=False)
 
 
 def stage_latent_window(history, latent, output, metadata):

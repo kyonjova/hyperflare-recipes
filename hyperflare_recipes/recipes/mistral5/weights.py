@@ -631,8 +631,10 @@ class Mistral5Weights:
                 raise ValueError(
                     f"moe_w2_compact={moe_w2_compact!r} requires an SM120/SM121 CUDA device, got {dev!r}"
                 )
+        if k_shard_up_proj is True and steering_sidecar is not None:
+            raise ValueError("k_shard_up_proj=True is not supported with steering_sidecar")
         use_k_shard_up = (
-            (shard.world_size > 1 and steering_sidecar is None and lcm_shards is None)
+            (shard.world_size > 1 and steering_sidecar is None)
             if k_shard_up_proj is None
             else bool(k_shard_up_proj)
         )
@@ -2553,9 +2555,13 @@ def annotate_mistral5_weights(
         annotate_tree(moe_weights.routed_expert_down_proj, replicated)
         annotate_partition(moe_weights.routed_expert_norm, replicated)
         up_w = moe_weights.routed_expert_up_proj
-        up_cols = int(up_w.shape[1]) if isinstance(up_w, torch.Tensor) else int(up_w.weight.values.shape[1])
-        if up_cols < cfg.moe.expert_latent_dim:
-            lat_ok = cfg.moe.expert_latent_dim % (lcm_shards * 32) == 0 and up_cols * world == cfg.moe.expert_latent_dim
+        up_cols = (
+            int(up_w.shape[1])
+            if isinstance(up_w, torch.Tensor)
+            else int(getattr(up_w, "in_features", up_w.weight.values.shape[1]))
+        )
+        if weights.steering is None and up_cols * world == cfg.moe.expert_latent_dim:
+            lat_ok = cfg.moe.expert_latent_dim % (lcm_shards * 32) == 0
             _annotate_linear_dim1(
                 up_w,
                 lcm_shards,
@@ -2564,8 +2570,10 @@ def annotate_mistral5_weights(
                 full_k=cfg.moe.expert_latent_dim,
                 expected_k=up_cols,
             )
-        else:
+        elif up_cols == cfg.moe.expert_latent_dim:
             annotate_tree(up_w, replicated)
+        else:
+            annotate_tree(up_w, opaque)
         _annotate_ungated_mlp(moe_weights.shared_experts, full_inter=cfg.moe.shared_intermediate_dim)
         _annotate_routed_experts(
             moe_weights.experts,

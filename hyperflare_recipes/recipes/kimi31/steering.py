@@ -570,6 +570,8 @@ def steer_attnres_mixture(raw_mixed: torch.Tensor, unsteered_output: torch.Tenso
             else:
                 new_state = gate_state
             if rows > 0 and hidden > 0:
+                from hyperflare_recipes.components._cuda_device import cuda_device_context, same_operand_device
+
                 block_d = min(1024, 1 << (hidden - 1).bit_length())
                 num_warps = 8 if block_d >= 1024 else 4
                 fused_read_basis = basis_2d if read_basis is None else read_basis
@@ -587,7 +589,7 @@ def steer_attnres_mixture(raw_mixed: torch.Tensor, unsteered_output: torch.Tenso
                 new_state_ptr = new_state if write_state else token_scale
                 unsteered_ptr = out if inplace_output else unsteered_output
                 mixed_out_ptr = mixed_out if return_mixed else raw_mixed
-                torch.library.wrap_triton(_STEER_ATTNRES_MIXTURE_KERNEL)[(rows,)](
+                target_device, first_tensor = same_operand_device(
                     raw_mixed,
                     unsteered_ptr,
                     norm,
@@ -596,39 +598,55 @@ def steer_attnres_mixture(raw_mixed: torch.Tensor, unsteered_output: torch.Tenso
                     basis_2d,
                     fused_read_basis,
                     strength_ptr,
-                    strength_scalar,
                     probe_ptr,
-                    0.0 if not has_probe else float(steering.gate_tau),
-                    1.0 if not has_probe else float(steering.gate_temp),
                     token_scale,
                     gate_in_ptr,
                     new_state_ptr,
-                    raw_mixed.stride(0),
-                    0 if inplace_output else unsteered_output.stride(0),
-                    out.stride(0),
-                    0 if not return_mixed else mixed_out.stride(0),
-                    basis_2d.stride(0),
-                    fused_read_basis.stride(0),
-                    token_scale.stride(0),
-                    0 if gate_state is None else gate_state.stride(0),
-                    0 if not write_state else new_state.stride(0),
-                    strength_stride,
-                    float(eps),
-                    float(output_eps),
-                    HIDDEN=hidden,
-                    RANK=rank,
-                    HAS_STRENGTH=has_strength,
-                    STRENGTH_IS_TENSOR=tensor_strength,
-                    HAS_GATE_PROBE=has_probe,
-                    HAS_GATE_IN=gate_state is not None,
-                    LATCH=bool(latch),
-                    HARD_GATE=(gate_mode == "hard"),
-                    WRITE_STATE=write_state,
-                    INPLACE_OUT=bool(inplace_output),
-                    WRITE_MIXED=bool(return_mixed),
-                    BLOCK_D=block_d,
-                    num_warps=num_warps,
+                    op_name="steer_attnres_mixture",
                 )
+                with cuda_device_context(target_device, tensor=first_tensor):
+                    torch.library.wrap_triton(_STEER_ATTNRES_MIXTURE_KERNEL)[(rows,)](
+                        raw_mixed,
+                        unsteered_ptr,
+                        norm,
+                        out,
+                        mixed_out_ptr,
+                        basis_2d,
+                        fused_read_basis,
+                        strength_ptr,
+                        strength_scalar,
+                        probe_ptr,
+                        0.0 if not has_probe else float(steering.gate_tau),
+                        1.0 if not has_probe else float(steering.gate_temp),
+                        token_scale,
+                        gate_in_ptr,
+                        new_state_ptr,
+                        raw_mixed.stride(0),
+                        0 if inplace_output else unsteered_output.stride(0),
+                        out.stride(0),
+                        0 if not return_mixed else mixed_out.stride(0),
+                        basis_2d.stride(0),
+                        fused_read_basis.stride(0),
+                        token_scale.stride(0),
+                        0 if gate_state is None else gate_state.stride(0),
+                        0 if not write_state else new_state.stride(0),
+                        strength_stride,
+                        float(eps),
+                        float(output_eps),
+                        HIDDEN=hidden,
+                        RANK=rank,
+                        HAS_STRENGTH=has_strength,
+                        STRENGTH_IS_TENSOR=tensor_strength,
+                        HAS_GATE_PROBE=has_probe,
+                        HAS_GATE_IN=gate_state is not None,
+                        LATCH=bool(latch),
+                        HARD_GATE=(gate_mode == "hard"),
+                        WRITE_STATE=write_state,
+                        INPLACE_OUT=bool(inplace_output),
+                        WRITE_MIXED=bool(return_mixed),
+                        BLOCK_D=block_d,
+                        num_warps=num_warps,
+                    )
             return out, mixed_out, new_state
 
     mixed, scale, state = _project(raw_mixed, steering, token_scale, gate_state, latch=latch, gate_mode=gate_mode,

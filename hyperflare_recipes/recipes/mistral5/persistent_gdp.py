@@ -322,17 +322,19 @@ def gdp_wo_ar_min_compute_sms(
     rows: int,
     world_size: int,
     *,
+    hidden_size: int,
     ep_parts: int | None = None,
     measured_blocks_per_sm: int | None = None,
 ) -> int:
-    """Return the minimum compute SM floor required for co-resident consumer epilogue CTAs."""
+    """Return the minimum compute SM floor required for the full GDP wo + AR grid."""
+    del world_size
     m = int(compile_max_tokens)
     resolved_ep_parts = (4 if m <= 16 else 1) if ep_parts is None else int(ep_parts)
     target_bpsm = 4 if m <= 4 else (3 if m <= 64 else 2)
     bpsm = max(1, target_bpsm if measured_blocks_per_sm is None else min(int(measured_blocks_per_sm), target_bpsm))
-    # Producer CTAs (0..n_wo_tasks-1) never spin-wait and drain in waves; consumer epilogue CTAs
-    # spin across ep_parts per row (when ep_parts > 1) and peer Lamport signals (when world_size > 1).
-    min_resident_ctas = min(max(1, int(rows)) * resolved_ep_parts, 64) if (resolved_ep_parts > 1 or int(world_size) > 1) else 1
+    # Match b12x.decode._mistral5_gdp: grid_ctas = n_wo_tasks + min(rows * ep_parts, 64).
+    n_wo_tasks = int(hidden_size) // 32
+    min_resident_ctas = n_wo_tasks + min(max(1, int(rows)) * resolved_ep_parts, 64)
     return max(1, (min_resident_ctas + bpsm - 1) // bpsm)
 
 
@@ -406,7 +408,7 @@ def inspect_mistral5_gdp_wo_ar(
         active_sms = int(get_active_sm_count(dev))
     except Exception:
         return None
-    if active_sms < gdp_wo_ar_min_compute_sms(compile_m, tokens, world_size):
+    if active_sms < gdp_wo_ar_min_compute_sms(compile_m, tokens, world_size, hidden_size=hidden_size):
         return None
     spec = Mistral5GdpWoArSpec(
         device=dev,
@@ -670,6 +672,7 @@ class PreparedMistral5GdpWoAr:
             self.spec.compile_max_tokens,
             self.spec.tokens if rows is None else int(rows),
             self.spec.world_size,
+            hidden_size=self.spec.hidden_size,
             ep_parts=ep_parts,
             measured_blocks_per_sm=bpsm,
         )

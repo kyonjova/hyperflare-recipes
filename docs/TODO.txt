@@ -128,6 +128,16 @@
     PackedProjectionQuery.mode chooses quantized activations from output width.
     Trace affected recipes and validate on SM103 before changing the shared path.
 
+[ ] Complete remaining multi-ordinal CUDA device scoping across Kimi K3/K3.1
+    and shared steering call sites not covered by `recipes#929`:
+    `recipes/kimi3/decoder.py` (`wrap_triton(_commit_convolution)`),
+    `recipes/kimi3/row_reductions.py` (`graph_pool_handle()`, `empty_cache()`,
+    and raw `_reduced_mix`/`_reduced_norm`/`_reduced_residual_norm` grid
+    launches), and `components/steering.py` (`project_subspace_steering`
+    launches). Close once those paths validate single-ordinal operand parity,
+    scope launches under `_cuda_device.cuda_device_context`, and pass CPU
+    dual-ordinal and live CUDA tests.
+
 [ ] Complete remaining multi-ordinal CUDA device scoping across SM103 callers,
     sibling extension loaders, and C++ launches: forward target devices from
     `components/megamoe.py`, `components/sm103_expert_mover.py`,
