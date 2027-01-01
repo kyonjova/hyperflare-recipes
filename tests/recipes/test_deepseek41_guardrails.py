@@ -321,3 +321,49 @@ def test_prepared_resume_guardrail_preserves_gathered_hidden_and_dtype_sig(tmp_p
     )
 
 
+def test_guardrails_fail_closed_cache_invariant_and_rebuild_views_and_nan_scale(tmp_path: Path, monkeypatch) -> None:
+    from hyperflare_recipes.components import guardrails as gmod
+    from hyperflare_recipes.recipes.deepseek41.prepared_weights import (
+        _load_guardrails_from_views,
+        _load_steering_from_views,
+    )
+    from hyperflare_recipes.recipes.deepseek41.steering import SmartLayerSteering
+
+    # 1. bind_guardrail_contract MUST fail closed when cache_invariant=True is unsupported by ignition
+    monkeypatch.setattr(gmod, "_core_parameter_supports_cache_invariant", lambda: False)
+    with pytest.raises(RuntimeError, match="cache_invariant"):
+        gmod.bind_guardrail_contract({"decode": {}}, enabled=True, cache_invariant=True)
+    monkeypatch.undo()
+
+    # 2. NaN scale safely triggers 0-ULP early exit
+    p = _write_guardrail_sidecar(tmp_path / "g_nan.safetensors", num_tools=2, with_suppress=True, with_gate=False)
+    sc = GuardrailSidecar.load(p, torch.device("cpu"), hidden_size=HIDDEN)
+    x = torch.randn((2, HIDDEN), dtype=torch.bfloat16)
+    x_orig = x.clone()
+    out = apply_guardrail_early_exit(
+        x, sc, torch.tensor([float("nan"), 0.0], dtype=torch.float32), torch.tensor([1.0, 1.0], dtype=torch.float32), inplace=False
+    )
+    assert torch.equal(out.view(torch.uint16), x_orig.view(torch.uint16))
+
+    # 3. _load_guardrails_from_views and _load_steering_from_views (Schema v2) preserve sidecars on rebuild
+    g_views = {
+        "weights.guardrails.directions": sc.directions,
+        "weights.guardrails.alphas": sc.alphas,
+        "weights.guardrails.suppress_dirs": sc.suppress_dirs,
+        "weights.guardrails.suppress_alphas": sc.suppress_alphas,
+    }
+    restored_g = _load_guardrails_from_views(g_views)
+    assert restored_g is not None and restored_g.num_tools == 2 and restored_g.suppress_dirs is not None
+
+    s_views = {
+        "weights.steering.layers[14].attention.basis": _unit_rows(2, HIDDEN, seed=11),
+        "weights.steering.layers[14].attention.strength": torch.tensor([0.5, 0.25], dtype=torch.float32),
+        "weights.steering.layers[14].shared.basis": _unit_rows(2, HIDDEN, seed=12),
+        "weights.steering.layers[14].shared.strength": torch.tensor([0.3, 0.0], dtype=torch.float32),
+    }
+    restored_s = _load_steering_from_views(s_views)
+    assert restored_s is not None and restored_s.schema_version == "2"
+    assert isinstance(restored_s.layers[14], SmartLayerSteering)
+    assert restored_s.layers[14].attention is not None and restored_s.layers[14].shared is not None
+
+

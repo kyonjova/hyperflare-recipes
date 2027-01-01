@@ -86,6 +86,11 @@ def bind_guardrail_contract(
             kind_inputs[ATLAS_STIR_SCALE_BUF] = scale_binding
             kind_inputs[ATLAS_STIR_TOOL_BUF] = tool_binding
 
+    if cache_invariant and not _core_parameter_supports_cache_invariant():
+        raise RuntimeError(
+            "guardrail contract requested cache_invariant=True, but ignition.preparation.contract.core_parameter "
+            "does not support cache_invariant (refusing silent 0% KV prefix-cache regression)"
+        )
     extra = {"cache_invariant": bool(cache_invariant)} if _core_parameter_supports_cache_invariant() else {}
     return (
         c.core_parameter(ATLAS_STIR_SCALE_PARAM, 0.0, minimum=0.0, maximum=float(max_scale), **extra),
@@ -279,7 +284,8 @@ def _apply_guardrail_early_exit_kernel(
     o_base = h_base if INPLACE else (OutPtr + row * out_row_stride)
 
     # FAST EARLY EXIT: zero writes in-place (or bit-exact copy out-of-place) -> 0-ULP!
-    if scale <= 0.0 or tool_idx <= 0 or tool_idx > NUM_TOOLS:
+    # Use `not (scale > 0.0)` so NaN scales also early-exit cleanly (matching torch path).
+    if not (scale > 0.0) or tool_idx <= 0 or tool_idx > NUM_TOOLS:
         if not INPLACE:
             bits: tl.constexpr = tl.uint32 if OutPtr.dtype.element_ty == tl.float32 else tl.uint16
             src = h_base.to(tl.pointer_type(bits))
