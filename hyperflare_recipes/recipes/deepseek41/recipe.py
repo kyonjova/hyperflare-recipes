@@ -950,10 +950,10 @@ class DeepSeek41Parameters(RecipeParameters):
             and not (context.gpus and any(getattr(gpu, "integrated", False) for gpu in context.gpus))
             and self.resolve_policy(context).memory.tight_vram_export
         ):
-            # TP=3 all-resident (HOT=384) CSF MXFP4 with tight_vram_export (96 GiB SM120
-            # PCIe and 128 GiB SM121 RoCE) reserves physical headroom via tight tuning
-            # growth + VMM scratch splitting (plus integrated host headroom on SM121);
-            # drop base planning headroom so large chunks preserve KV capacity.
+            # TP=3 all-resident (HOT=384) CSF MXFP4 with tight_vram_export on 96 GiB discrete
+            # SM120 PCIe GPUs reserves physical headroom via tight tuning growth + VMM scratch
+            # splitting; drop base planning headroom so large chunks preserve KV capacity.
+            # Integrated GPUs (such as 128 GiB SM121 GB10) retain base planning headroom.
             return 0
         if (
             not self.tiered_moe_offload.enabled

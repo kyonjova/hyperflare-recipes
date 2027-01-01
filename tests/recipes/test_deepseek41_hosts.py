@@ -1095,3 +1095,88 @@ def test_release_core_storage_preparation_caches_uses_trim_unused_on_entered_sto
         SimpleNamespace(_retention_scope=False, _retained_storage_depth=0, _nested_pool_depth=1, trim_unused=lambda: 0),
     ):
         assert bootstrap._can_trim_core_storage(blocked) is False
+
+
+def test_make_tight_tp3_before_run_ratchet_backoff_and_device_memory_info(monkeypatch):
+    import gc as _gc
+    import torch
+    from ignition.preparation import host_memory
+
+    state = {"avail_mib": 2200, "reserved_mib": 2500}
+    events: list[str] = []
+
+    monkeypatch.setattr(
+        host_memory,
+        "device_memory_info",
+        lambda _dev: (state["avail_mib"] << 20, 120 << 30),
+    )
+    monkeypatch.setattr(
+        host_memory,
+        "release_unused",
+        lambda *a, **kw: events.append(f"release:{kw.get('generation')}"),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_reserved",
+        lambda _dev: state["reserved_mib"] << 20,
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "empty_cache",
+        lambda: events.append("empty_cache"),
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(_gc, "collect", lambda *a, **kw: events.append("gc") or 0)
+
+    storage = SimpleNamespace(
+        _retention_scope=False,
+        _retained_storage_depth=0,
+        _nested_pool_depth=0,
+        trim_unused=lambda: events.append("trim_unused") or 0,
+    )
+    dcp_resets: list[bool] = []
+    dcp = SimpleNamespace(reset_slots=lambda: dcp_resets.append(True))
+
+    hook = bootstrap._make_tight_tp3_before_run(
+        torch.device("cpu"), core_storage=storage, dcp_context=dcp, tight_tp3_resident=True
+    )
+
+    # Steady-state 2.2 GiB available with stable reserved -> no trim/empty_cache overhead.
+    hook("graph_1")
+    assert events == []
+    assert len(dcp_resets) == 1
+
+    # External reserved drop ratchets baseline down so a subsequent +100 MiB spike still fires.
+    state["reserved_mib"] = 1400
+    hook("graph_2")
+    assert events == []
+    state["reserved_mib"] = 1500
+    hook("graph_3")
+    assert events == ["empty_cache"]
+    events.clear()
+
+    # Sub-1024 MiB emergency with no reclamation progress fires ONCE then backs off.
+    state["avail_mib"] = 900
+    hook("graph_4")
+    assert events == ["release:1", "empty_cache", "trim_unused"]
+    events.clear()
+
+    hook("graph_5")
+    assert events == []  # Backed off while stuck at 900 MiB.
+
+    # Further >=128 MiB drop (900 -> 700 MiB) triggers emergency + <768 full GC once, then backs off.
+    state["avail_mib"] = 700
+    hook("graph_6")
+    assert events == ["release:1", "empty_cache", "trim_unused", "gc", "empty_cache"]
+    events.clear()
+
+    hook("graph_7")
+    assert events == []
+
+    # Recovery above 1024 MiB clears backoff so a later drop triggers again.
+    state["avail_mib"] = 1500
+    hook("graph_8")
+    assert events == []
+    state["avail_mib"] = 950
+    hook("graph_9")
+    assert events == ["release:1", "empty_cache", "trim_unused"]
