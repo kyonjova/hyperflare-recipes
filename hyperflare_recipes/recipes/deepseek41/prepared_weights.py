@@ -324,15 +324,12 @@ def _repack_canonical_w4a8_inplace(
     synchronize: bool = True,
 ) -> None:
     """Repack canonical LCM MXFP4 expert weights in-place to b12x W4A8 layout."""
-    from pathlib import Path
-    import tempfile
-    from hyperflare_recipes.components.tiered_moe_kernel import initialize as init_tiered_kernel
-
-    cache_dir = (
-        Path(kernel_cache)
-        if kernel_cache is not None
-        else Path(tempfile.gettempdir()) / "flare-tiered-moe-kernel"
+    from hyperflare_recipes.components.tiered_moe_kernel import (
+        default_cache_dir,
+        initialize as init_tiered_kernel,
     )
+
+    cache_dir = default_cache_dir(kernel_cache)
     mod_key = ("mod", str(cache_dir))
     if repack_scratch is not None and mod_key in repack_scratch:
         mod = repack_scratch[mod_key]
@@ -831,6 +828,14 @@ def load_prepared_model_weights(
                 "DeepSeek V4.1 rebuild requested DSpark speculation, but source core has no DSpark draft views "
                 "(pass `--no-mtp` to rebuild a target-only core)"
             )
+        has_canonical_repack = "w4a8_resident_repack" in catalog.tuning_graphs
+        if has_canonical_repack and device.type == "cuda":
+            from hyperflare_recipes.components.tiered_moe_kernel import (
+                default_cache_dir,
+                initialize as init_tiered_kernel,
+            )
+
+            init_tiered_kernel(default_cache_dir(kernel_cache))
         raw_views = importer.load_views(
             rank=shard.rank,
             device=device,

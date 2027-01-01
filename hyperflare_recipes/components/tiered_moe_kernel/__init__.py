@@ -11,8 +11,10 @@ import hashlib
 import os
 from pathlib import Path
 import tempfile
+import threading
 
 _LOADED: dict[str, object] = {}
+_BUILD_LOCK = threading.Lock()
 
 _LOW_MEM_SINGLE_JOB_BYTES = 8 << 30
 _LOW_MEM_DUAL_JOB_BYTES = 16 << 30
@@ -26,7 +28,7 @@ def default_cache_dir(kernel_cache: Path | str | None) -> Path:
     return Path(tempfile.gettempdir()) / "flare-tiered-moe-kernel"
 
 
-def _host_available_bytes() -> int:
+def _host_available_bytes() -> int | None:
     try:
         from ignition.preparation.host_memory import available_bytes
 
@@ -39,16 +41,21 @@ def _host_available_bytes() -> int:
                 if line.startswith("MemAvailable:"):
                     return int(line.split()[1]) * 1024
         except (OSError, ValueError, IndexError):
-            return 0
-    return 0
+            return None
+    return None
+
+
+def _has_explicit_max_jobs() -> bool:
+    raw = os.environ.get("MAX_JOBS")
+    return raw is not None and raw.strip() != ""
 
 
 def _build_max_jobs(*, available_bytes: int | None = None) -> int | None:
     """Bound concurrent nvcc/g++ jobs when host RAM is tight so ninja does not force swap."""
-    if os.environ.get("MAX_JOBS"):
+    if _has_explicit_max_jobs():
         return None
     avail = _host_available_bytes() if available_bytes is None else int(available_bytes)
-    if avail <= 0:
+    if avail is None or avail < 0:
         return None
     if avail < _LOW_MEM_SINGLE_JOB_BYTES:
         return 1
@@ -61,14 +68,18 @@ def _build_max_jobs(*, available_bytes: int | None = None) -> int | None:
 
 @contextmanager
 def _scoped_ninja_max_jobs(max_jobs: int | None):
-    if max_jobs is None or "MAX_JOBS" in os.environ:
+    prev = os.environ.get("MAX_JOBS")
+    if max_jobs is None or (prev is not None and prev.strip() != ""):
         yield
         return
     os.environ["MAX_JOBS"] = str(max_jobs)
     try:
         yield
     finally:
-        os.environ.pop("MAX_JOBS", None)
+        if prev is None:
+            os.environ.pop("MAX_JOBS", None)
+        else:
+            os.environ["MAX_JOBS"] = prev
 
 
 def initialize(kernel_cache: Path | str | None):
@@ -120,7 +131,7 @@ def _build(kernel_cache: Path, major: int, minor: int):
         str(csrc_dir / "unpack_trellismx.cu"),
         str(csrc_dir / "bindings.cpp"),
     ]
-    with _scoped_ninja_max_jobs(_build_max_jobs()):
+    with _BUILD_LOCK, _scoped_ninja_max_jobs(_build_max_jobs()):
         return load(
             name="flare_tiered_moe_offload",
             sources=sources,
