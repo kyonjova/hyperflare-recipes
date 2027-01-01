@@ -761,7 +761,10 @@ class _SegmentWriterState:
             self.recs_in_seg += take
             self.total_recs += take
             written += take
-            if self._bytes_written - self._bytes_evicted >= _SEGMENT_EVICT_INTERVAL_BYTES:
+            if (
+                self.recs_in_seg < recs_per_seg
+                and self._bytes_written - self._bytes_evicted >= _SEGMENT_EVICT_INTERVAL_BYTES
+            ):
                 self._evict_written_pages(final=False)
 
     def close(self) -> None:
@@ -2319,7 +2322,7 @@ class TieredExpertExtentPacker:
                     raw_logical = logical_loader()
                 w3_cpu, w1_cpu, w2_cpu = self._validate_logical_tensors(raw_logical, num_experts=E)
                 del raw_logical
-                chunk_e = min(E, 32)
+                chunk_e = max(1, min(E, 32))
                 chunk_buf = torch.empty((chunk_e, atom_bytes), dtype=torch.uint8)
                 for e0 in range(0, E, chunk_e):
                     e1 = min(E, e0 + chunk_e)
@@ -2337,7 +2340,7 @@ class TieredExpertExtentPacker:
                         and w2.is_cuda
                         and torch.cuda.mem_get_info(w1.device)[0] >= (512 << 20)
                     )
-                    chunk_e = min(E, 8 if use_gpu_chunk else 32)
+                    chunk_e = max(1, min(E, 8 if use_gpu_chunk else 32))
                     chunk_buf = torch.empty((chunk_e, atom_bytes), dtype=torch.uint8)
                     for e0 in range(0, E, chunk_e):
                         e1 = min(E, e0 + chunk_e)
@@ -2358,8 +2361,9 @@ class TieredExpertExtentPacker:
                         w3_cpu_c = w3_c.to(device="cpu") if w3_c.is_cuda else w3_c
                         w1_cpu_c = w1_c.to(device="cpu") if w1_c.is_cuda else w1_c
                         w2_cpu_c = w2_c.to(device="cpu") if w2_c.is_cuda else w2_c
+                        del w1_slice, w2_slice, w3_c, w1_c, w2_c
                         _emit_logical_chunk(w3_cpu_c, w1_cpu_c, w2_cpu_c, chunk_buf)
-                        del w1_slice, w2_slice, w3_c, w1_c, w2_c, w3_cpu_c, w1_cpu_c, w2_cpu_c
+                        del w3_cpu_c, w1_cpu_c, w2_cpu_c
                     del chunk_buf
                     if use_gpu_chunk:
                         torch.cuda.empty_cache()
