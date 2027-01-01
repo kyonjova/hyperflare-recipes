@@ -341,7 +341,7 @@ class ModelWeights:
         if not language_model_only:
             from .vision import VisionWeights
 
-            with DirectWeightLoader(
+            with _Glm54DirectWeightLoader(
                 manifest,
                 device,
                 prefixes=("model.visual.",),
@@ -369,24 +369,8 @@ class ModelWeights:
         )
 
 
-class Glm54WeightLoader(DirectWeightLoader):
-    """Direct checkpoint transfers and load-time MXFP8/NVFP4-CSF conversion for GLM-5.4.
-
-    Head-sharded MLA projections (``q_b_proj``, absorbed ``kv_b_proj``,
-    ``o_proj``), intermediate-sharded dense and shared MLPs, intermediate-sharded
-    routed experts, and row-sharded ``lm_head`` partition cleanly across TP1,
-    TP2, TP4, and TP8. Replicated components (low-rank attention inputs,
-    full-layer indexers, routers, norms, and loop damping gates) remain whole on
-    each rank.
-    """
-
-    @property
-    def _bvt_source(self):
-        if not hasattr(self, "_bvt_source_cache"):
-            from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
-
-            self._bvt_source_cache = detect_bvt_checkpoint(self.manifest.metadata_path)
-        return self._bvt_source_cache
+class _Glm54DirectWeightLoader(DirectWeightLoader):
+    """DirectWeightLoader with GLM-5.4 MXFP8/BVT ``weight_scale_inv`` quantization metadata."""
 
     @property
     def quantization(self):
@@ -414,6 +398,37 @@ class Glm54WeightLoader(DirectWeightLoader):
             if f"{prefix}.weight_scale_inv" in self._sources
             else "weight_scale"
         )
+
+    def load_linear(self, prefix, *, rows=None, columns=None, temporary=False):
+        """Load one projection using checkpoint quantization and ``weight_scale_inv`` when present."""
+        self._require_open()
+        return self.load_linear_group(
+            (prefix,),
+            row_ranges=(rows,),
+            column_range=columns,
+            scale_name=self._scale_name_for(prefix),
+            **({"temporary": True} if temporary else {}),
+        )
+
+
+class Glm54WeightLoader(_Glm54DirectWeightLoader):
+    """Direct checkpoint transfers and load-time MXFP8/NVFP4-CSF conversion for GLM-5.4.
+
+    Head-sharded MLA projections (``q_b_proj``, absorbed ``kv_b_proj``,
+    ``o_proj``), intermediate-sharded dense and shared MLPs, intermediate-sharded
+    routed experts, and row-sharded ``lm_head`` partition cleanly across TP1,
+    TP2, TP4, and TP8. Replicated components (low-rank attention inputs,
+    full-layer indexers, routers, norms, and loop damping gates) remain whole on
+    each rank.
+    """
+
+    @property
+    def _bvt_source(self):
+        if not hasattr(self, "_bvt_source_cache"):
+            from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+
+            self._bvt_source_cache = detect_bvt_checkpoint(self.manifest.metadata_path)
+        return self._bvt_source_cache
 
     def _load_bf16_or_dequant_mxfp8(self, prefix: str, *, extent=None):
         if self.linear_format(prefix) == "bfloat16":
