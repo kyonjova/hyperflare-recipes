@@ -219,6 +219,14 @@ def build_forward_namespace(
     guardrails = getattr(weights, "guardrails", None)
     if guardrails is not None:
         ns["guardrails"] = guardrails.structural_signature()
+    try:
+        from b12x.norm import mhc as _mhc_pkg
+
+        _fp32_addend_enabled = getattr(_mhc_pkg, "pcie_fp32_addend_enabled", None)
+    except ImportError:
+        _fp32_addend_enabled = None
+    if callable(_fp32_addend_enabled) and not _fp32_addend_enabled():
+        ns["pcie_fp32_addend"] = False
     return ns
 
 
@@ -251,9 +259,26 @@ def forward_namespace_exclude_for(
 ) -> tuple[str, ...]:
     """Return ``compilation_namespace_exclude`` keys for a DS41 forward of ``kind``."""
     if kind in ("vision", "init", "restore", "snapshot"):
+        try:
+            from b12x.norm import mhc as _mhc_pkg
+
+            _fp32_addend_enabled = getattr(_mhc_pkg, "pcie_fp32_addend_enabled", None)
+        except ImportError:
+            _fp32_addend_enabled = None
+        if callable(_fp32_addend_enabled) and not _fp32_addend_enabled():
+            return (*FORWARD_NAMESPACE_KEYS, "pcie_fp32_addend")
         return FORWARD_NAMESPACE_KEYS
     if kind == "resume":
-        return tuple(k for k in FORWARD_NAMESPACE_KEYS if k != "guardrails")
+        base = tuple(k for k in FORWARD_NAMESPACE_KEYS if k != "guardrails")
+        try:
+            from b12x.norm import mhc as _mhc_pkg
+
+            _fp32_addend_enabled = getattr(_mhc_pkg, "pcie_fp32_addend_enabled", None)
+        except ImportError:
+            _fp32_addend_enabled = None
+        if callable(_fp32_addend_enabled) and not _fp32_addend_enabled():
+            return (*base, "pcie_fp32_addend")
+        return base
     if kind in ("prefill", "terminal_prefill", "scored_prefill"):
         exclude: list[str] = ["roce_ring_prefer_ring2"]
         decoder_start = (
