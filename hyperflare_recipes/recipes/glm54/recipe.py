@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -127,6 +127,7 @@ _VISION_TOTAL_BYTES = 1_311_815_680
 
 # Exact MTP layer-78 BF16 checkpoint bytes (19,905,841,664 B total).
 _MTP_EXPERT_BF16_BYTES = _NUM_EXPERTS * 3 * _HIDDEN_SIZE * _MOE_INTERMEDIATE_SIZE * 2  # 19,327,352,832
+_MTP_EH_PROJ_BF16_BYTES = _HIDDEN_SIZE * (2 * _HIDDEN_SIZE) * 2  # 150,994,944
 _MTP_REPLICATED_PROJ_BF16_BYTES = (
     _HIDDEN_SIZE * (2 * _HIDDEN_SIZE) + (_Q_LORA_RANK + _KV_LORA_RANK + _QK_ROPE_HEAD_DIM) * _HIDDEN_SIZE
 ) * 2  # 183,238,656
@@ -165,6 +166,62 @@ def _nvfp4_draft_head_bytes(world_size: int) -> int:
     local_rows = _padded_local_vocab_rows(world_size)
     padded_rows = (local_rows + 127) // 128 * 128
     return local_rows * (_HIDDEN_SIZE // 2) + padded_rows * (_HIDDEN_SIZE // 16) + 4
+
+
+@dataclass(frozen=True)
+class Glm54Checkpoint(Checkpoint):
+    """GLM-5.4 checkpoint carrying optional standalone BVT metadata."""
+
+    bvt_source: Any | None = None
+    on_disk_mxfp8_non_experts: bool = False
+
+
+def _detect_bvt_source(context: ParameterContext):
+    ckpt = getattr(context, "checkpoint", None)
+    if ckpt is not None:
+        return getattr(ckpt, "bvt_source", None)
+    return None
+
+
+def _checkpoint_has_mxfp8_non_experts(snapshot: Path | str | None) -> bool:
+    """Return True when config.json declares on-disk MXFP8 (E4M3 + UE8M0) non-expert linear weights."""
+    if snapshot is None:
+        return False
+    cfg_path = Path(snapshot) / "config.json"
+    if not cfg_path.is_file():
+        return False
+    import json
+
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    qcfg = raw.get("quantization_config")
+    if not isinstance(qcfg, dict):
+        return False
+    return str(qcfg.get("fmt") or "").lower() == "e4m3" and str(qcfg.get("scale_fmt") or "").lower() == "ue8m0"
+
+
+def _inspect_glm54_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    """Attach standalone BVT manifest and on-disk MXFP8 metadata to replacement checkpoints."""
+    cfg_path = Path(metadata) / "config.json"
+    if not cfg_path.is_file():
+        return None
+    import json
+
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    qcfg = raw.get("quantization_config")
+    if not isinstance(qcfg, dict) or qcfg.get("quant_method") != "bvt":
+        return None
+
+    from hyperflare_recipes.components.bvt_moe import detect_bvt_checkpoint
+
+    bvt_src = detect_bvt_checkpoint(metadata)
+    if bvt_src is None:
+        return None
+    base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
+    return Glm54Checkpoint(
+        **base_fields,
+        bvt_source=bvt_src,
+        on_disk_mxfp8_non_experts=_checkpoint_has_mxfp8_non_experts(metadata),
+    )
 
 
 def _expert_scale_scratch_bytes(world_size: int) -> int:
@@ -394,6 +451,9 @@ class Glm54Parameters(RecipeParameters):
         sizes = super().filter_world_sizes(sizes, context)
         if self.dcp:
             sizes = tuple(size for size in sizes if size == _DCP_DEGREE)
+        bvt_src = _detect_bvt_source(context)
+        if bvt_src is not None:
+            sizes = tuple(size for size in sizes if bvt_src.supports_world_size(size))
         return sizes
 
     def without_speculation(self) -> Glm54Parameters:
@@ -429,6 +489,10 @@ class Glm54Parameters(RecipeParameters):
             )
             if error is not None:
                 raise UsageError(error)
+        if self.tiered_moe_offload.enabled and _detect_bvt_source(context) is not None:
+            raise UsageError(
+                "tiered MoE offload (--enable-offload) is not supported for standalone BVT checkpoints"
+            )
 
     def adjust_page_tokens(self, page_tokens: int, context: ParameterContext) -> int:
         base = super().adjust_page_tokens(page_tokens, context)
@@ -476,6 +540,84 @@ class Glm54Parameters(RecipeParameters):
         return costs
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        bvt_src = _detect_bvt_source(context)
+        if bvt_src is not None and context.world_size is not None and context.world_size >= 1:
+            from hyperflare_recipes.components.bvt_moe import estimate_bvt_rank_bytes
+
+            ws = context.world_size
+            speculating = self.speculation is not None
+            draft_active = speculating and self.speculation.draft_tokens > 0
+            online_mxfp8 = self.online_mxfp8.enabled
+            on_disk_mxfp8 = bool(
+                getattr(context.checkpoint, "on_disk_mxfp8_non_experts", False)
+            )
+            dense_mxfp8 = online_mxfp8 or on_disk_mxfp8
+            language_model_only = bool(
+                self.vision is not None
+                and self.vision.effective_image_concurrency(self.max_concurrency) == 0
+            )
+            exp_bytes_per_rank = estimate_bvt_rank_bytes(bvt_src, rank=0, world_size=ws)
+            dense_per_rank = 0
+            if not self.host_embedding:
+                dense_per_rank += _EMBED_BYTES
+            dense_per_rank += _TARGET_REPLICATED_FIXED_BYTES
+            dense_per_rank += (
+                _mxfp8_bytes(_TARGET_REPLICATED_MXFP8_BF16_BYTES)
+                if dense_mxfp8
+                else _TARGET_REPLICATED_MXFP8_BF16_BYTES
+            )
+            sharded_bf16 = _TARGET_SHARDED_MXFP8_BF16_BYTES // ws
+            dense_per_rank += _mxfp8_bytes(sharded_bf16) if dense_mxfp8 else sharded_bf16
+            dense_per_rank += (
+                _NUM_LAYERS
+                * _NUM_ATTENTION_HEADS
+                * (_QK_NOPE_HEAD_DIM + _V_HEAD_DIM)
+                * _KV_LORA_RANK
+                * 2
+            ) // ws
+            lm_bf16 = _padded_local_vocab_rows(ws) * _HIDDEN_SIZE * 2
+            dense_per_rank += _mxfp8_bytes(lm_bf16) if online_mxfp8 else lm_bf16
+            if not language_model_only:
+                dense_per_rank += _VISION_TOTAL_BYTES
+            if speculating:
+                draft_proj = self.draft_projection_quantization
+                draft_exp = self.draft_expert_quantization
+                draft_head = self.draft_quantization.draft_head_quantization
+                dense_per_rank += _MTP_REPLICATED_FIXED_BYTES
+                if on_disk_mxfp8:
+                    dense_per_rank += _converted_bf16_bytes(_MTP_EH_PROJ_BF16_BYTES, draft_proj)
+                    dense_per_rank += _mxfp8_bytes(
+                        _MTP_REPLICATED_PROJ_BF16_BYTES - _MTP_EH_PROJ_BF16_BYTES
+                    )
+                    dense_per_rank += _mxfp8_bytes(_MTP_SHARDED_PROJ_BF16_BYTES // ws)
+                else:
+                    dense_per_rank += _converted_bf16_bytes(
+                        _MTP_REPLICATED_PROJ_BF16_BYTES, draft_proj
+                    )
+                    dense_per_rank += _converted_bf16_bytes(
+                        _MTP_SHARDED_PROJ_BF16_BYTES // ws, draft_proj
+                    )
+                dense_per_rank += _MTP_KV_B_BYTES // ws
+                if _NUM_LAYERS not in bvt_src.layers:
+                    if draft_exp == "nvfp4_w4a16":
+                        nvfp4_w = _MTP_EXPERT_BF16_BYTES // 4
+                        nvfp4_s = _MTP_EXPERT_BF16_BYTES // 32
+                        is_sm103 = bool(context.gpus) and any(
+                            gpu.capability == (10, 3) for gpu in context.gpus
+                        )
+                        if self.compress_expert_scales and not is_sm103:
+                            nvfp4_s -= nvfp4_s * _CSF_SCALE_SAVING_NUM // _CSF_SCALE_SAVING_DEN
+                            dense_per_rank += _expert_scale_scratch_bytes(ws)
+                        dense_per_rank += (nvfp4_w + nvfp4_s) // ws
+                    else:
+                        dense_per_rank += _MTP_EXPERT_BF16_BYTES // ws
+                if draft_active:
+                    if draft_head == "nvfp4":
+                        dense_per_rank += _nvfp4_draft_head_bytes(ws)
+                    elif draft_head == "mxfp8" and not online_mxfp8:
+                        dense_per_rank += _mxfp8_bytes(lm_bf16)
+            return max(1, int(exp_bytes_per_rank + dense_per_rank))
+
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         world_size = context.world_size
         if world_size is None or world_size < 1:
@@ -571,6 +713,7 @@ class Glm54Parameters(RecipeParameters):
             options.append("--host-embedding")
         if (
             not self.tiered_moe_offload.enabled
+            and _detect_bvt_source(context) is None
             and TieredMoeOffloadParameters.supports_gpus(context.gpus)
         ):
             offload_candidate = replace(
@@ -717,6 +860,7 @@ RECIPE = Recipe(
     served_model_name="GLM-5.4",
     prepare=prepare,
     usage=usage,
+    inspect_replacement=_inspect_glm54_replacement,
     # Model-card defaults from RadixArk/GLM-5.4-NVFP4 (zai-org/GLM-5.4).
     sampling_defaults=SamplingDefaults(temperature=1.0, top_p=0.95, top_k=-1),
     checkpoints=(
