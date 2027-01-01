@@ -148,7 +148,7 @@ def test_concurrent_attention_aux_indexed_tune_and_cudagraph_replay():
         )
         index_weight = UnquantizedProjection(
             source, iw_weight, torch.empty((rows, iq_heads), dtype=torch.bfloat16, device=device),
-            session=session, name="index_weight",
+            session=session, name="index_weight", alpha=iw_scale,
         )
         main = UnquantizedProjection(
             source, main_weight, torch.empty((rows, 128), dtype=torch.bfloat16, device=device),
@@ -219,7 +219,6 @@ def test_concurrent_attention_aux_indexed_tune_and_cudagraph_replay():
                     aux.iq_scale_kind, ref_iq, ref_ws, aux.iq_handle, index_angles, iq_head_dim, rope_dim, stream,
                 )
                 bf16_out(source, aux.iw_weight, ref_iw, aux.iw_handle)
-                ref_iw.mul_(iw_scale)
                 ref_sel = selector(ref_iq.view(rows, iq_heads, iq_head_dim), ref_iw, page_table, lengths, active_width)
                 _run_mxfp8_with_rope(
                     query_low, aux.q_weights[0], aux.q_weights[1], aux.q_gain, aux.q_act_scale,
@@ -244,6 +243,8 @@ def test_concurrent_attention_aux_indexed_tune_and_cudagraph_replay():
                 assert torch.equal(out_q.view(torch.uint16), ref_q.view(torch.uint16))
                 assert torch.equal(out_iq.view(torch.uint16), ref_iq.view(torch.uint16))
                 assert torch.equal(out_iw.view(torch.uint16), ref_iw.view(torch.uint16))
+                expected_iw = (source.float() @ iw_weight.float().T) * iw_scale
+                torch.testing.assert_close(out_iw.float(), expected_iw, rtol=2e-2, atol=1e-3)
                 assert torch.equal(out_sel, ref_sel)
                 assert torch.equal(out_main.view(torch.uint16), ref_main.view(torch.uint16))
         finally:
