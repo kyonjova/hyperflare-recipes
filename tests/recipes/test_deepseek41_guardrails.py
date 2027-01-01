@@ -251,8 +251,12 @@ def test_forward_namespace_structural_only_and_resume_includes_guardrails(tmp_pa
         SimpleNamespace(steering=None, guardrails=sc3), None
     )
 
-    # PreparedResume executes guardrails so resume MUST NOT exclude "guardrails"!
+    # PreparedResume executes guardrails so resume MUST NOT exclude "guardrails",
+    # while excluding every other non-resume key in FORWARD_NAMESPACE_KEYS.
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import FORWARD_NAMESPACE_KEYS
+
     resume_exclude = forward_namespace_exclude_for("resume")
+    assert resume_exclude == tuple(k for k in FORWARD_NAMESPACE_KEYS if k != "guardrails")
     assert "steering" in resume_exclude
     assert "guardrails" not in resume_exclude
     assert "guardrails" in forward_namespace_exclude_for("vision")
