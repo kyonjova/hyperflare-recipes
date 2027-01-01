@@ -198,6 +198,14 @@ def build_forward_namespace(
         ns["engram_chunk_rows"] = int(policy.prefill.engram_chunk_rows)
     if engram_quantization != "fp8":
         ns["engram_quantization"] = engram_quantization
+    try:
+        from b12x.norm import mhc as _mhc_pkg
+
+        _fp32_addend_enabled = getattr(_mhc_pkg, "pcie_fp32_addend_enabled", None)
+    except ImportError:
+        _fp32_addend_enabled = None
+    if callable(_fp32_addend_enabled) and not _fp32_addend_enabled():
+        ns["pcie_fp32_addend"] = False
     return ns
 
 
@@ -230,6 +238,14 @@ def forward_namespace_exclude_for(
 ) -> tuple[str, ...]:
     """Return ``compilation_namespace_exclude`` keys for a DS41 forward of ``kind``."""
     if kind in ("vision", "resume", "init", "restore", "snapshot"):
+        try:
+            from b12x.norm import mhc as _mhc_pkg
+
+            _fp32_addend_enabled = getattr(_mhc_pkg, "pcie_fp32_addend_enabled", None)
+        except ImportError:
+            _fp32_addend_enabled = None
+        if callable(_fp32_addend_enabled) and not _fp32_addend_enabled():
+            return (*FORWARD_NAMESPACE_KEYS, "pcie_fp32_addend")
         return FORWARD_NAMESPACE_KEYS
     if kind in ("prefill", "terminal_prefill", "scored_prefill"):
         exclude: list[str] = []

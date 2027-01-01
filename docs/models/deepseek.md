@@ -2,7 +2,8 @@
 
 Both recipes use native programmatic Rust prompt encoders (`deepseek-recipe` in
 Helios, tokenizer asset only, atomic `<｜deepseek_image｜>` token ID `129264`),
-defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
+defaulting to thinking enabled with `high` effort (V4: `low`, `high`, `xhigh`,
+`max`; V4.1: `low`, `high`, `max` with protocol advisory `xhigh` resolving to
 `max`; rejecting `drop_thinking`, assistant continuation, and
 `add_generation_prompt=false`). DeepSeek V4.1 also accepts integer scores
 `1..=100` in `reasoning_effort` (prompt hint, not a token budget).

@@ -2089,25 +2089,70 @@ class PreparedFusedMhcAllReducePostYNorm:
     def functional(self, *, session=None):
         return self
 
-    def _transport(self) -> str:
+    def _fp32_addend_wire(self) -> bool:
+        if not getattr(self, "has_addend", False) or getattr(self, "_is_roce", False):
+            return False
+        from b12x.norm import mhc as _mhc_pkg
+
+        enabled_fn = getattr(_mhc_pkg, "pcie_fp32_addend_enabled", None)
+        if not callable(enabled_fn) or not enabled_fn():
+            return False
+        channel = _resolve_oneshot_channel(self.runtime)
+        sentinel_cap = _channel_sentinel_capacity_bytes(channel)
+        if sentinel_cap is None:
+            return False
+        return self.tokens * self.hidden * 4 <= sentinel_cap
+
+    def _transport(self, *, fp32_addend_wire: bool | None = None) -> str:
         from b12x.norm import mhc as _split_lagged
 
         selector = getattr(_split_lagged, "cluster_allreduce_transport", None)
-        return "auto" if selector is None else str(selector(self.tokens, self.world_size))
+        if selector is None:
+            return "auto"
+        kwargs: dict[str, object] = {}
+        try:
+            params = inspect.signature(selector).parameters
+        except (TypeError, ValueError):
+            params = ()
+        if "fp32_addend_wire" in params:
+            kwargs["fp32_addend_wire"] = (
+                self._fp32_addend_wire()
+                if fp32_addend_wire is None
+                else bool(fp32_addend_wire)
+            )
+        return str(selector(self.tokens, self.world_size, **kwargs))
 
-    def _compile_variant(self, device_slot_selection: bool, slot_bias: int):
+    def _compile_variant(
+        self,
+        device_slot_selection: bool,
+        slot_bias: int,
+        *,
+        transport: str | None = None,
+        fp32_addend_wire: bool | None = None,
+    ):
         from b12x.norm.mhc import compile_cluster_allreduce_post_y_norm
 
         ordinal = int(self.device.index or 0)
         cluster_size = _allreduce_cluster_size_for_tokens(self.tokens)
         bias = int(slot_bias) & 1 if device_slot_selection else 0
+        fp32_wire = (
+            self._fp32_addend_wire()
+            if fp32_addend_wire is None
+            else bool(fp32_addend_wire)
+        )
         extra_kwargs: dict[str, object] = {}
         try:
             params = inspect.signature(compile_cluster_allreduce_post_y_norm).parameters
         except (TypeError, ValueError):
             params = ()
         if "transport" in params:
-            extra_kwargs["transport"] = self._transport()
+            extra_kwargs["transport"] = (
+                self._transport(fp32_addend_wire=fp32_wire)
+                if transport is None
+                else transport
+            )
+        if "fp32_addend_wire" in params:
+            extra_kwargs["fp32_addend_wire"] = fp32_wire
         return compile_cluster_allreduce_post_y_norm(
             ordinal,
             self.hidden,
@@ -2151,9 +2196,26 @@ class PreparedFusedMhcAllReducePostYNorm:
             return
         ordinal = int(self.device.index or 0)
         cluster_size = _allreduce_cluster_size_for_tokens(self.tokens)
-        transport = self._transport()
+        fp32_wire = self._fp32_addend_wire()
+        transport = self._transport(fp32_addend_wire=fp32_wire)
+        from b12x.norm.mhc import compile_cluster_allreduce_post_y_norm
+
+        try:
+            supports_fp32_param = (
+                "fp32_addend_wire"
+                in inspect.signature(compile_cluster_allreduce_post_y_norm).parameters
+            )
+        except (TypeError, ValueError):
+            supports_fp32_param = False
+        effective_fp32_wire = bool(fp32_wire and supports_fp32_param)
+        self._compiled_fp32_addend_wire = effective_fp32_wire
         for dev_sel, bias in ((False, 0), (True, 0), (True, 1)):
-            runner = self._compile_variant(dev_sel, bias)
+            runner = self._compile_variant(
+                dev_sel,
+                bias,
+                transport=transport,
+                fp32_addend_wire=effective_fp32_wire,
+            )
             load_programs(runner)
             self._runners[(dev_sel, bias)] = runner
             _SPLIT_MHC_RUNNERS[
@@ -2168,6 +2230,7 @@ class PreparedFusedMhcAllReducePostYNorm:
                     cluster_size,
                     self.emit_mxfp8,
                     self.has_addend,
+                    effective_fp32_wire,
                     dev_sel,
                     bias,
                     self.release_dependents,
@@ -2325,9 +2388,12 @@ class PreparedFusedMhcAllReducePostYNorm:
             raise ValueError(
                 "PreparedFusedMhcAllReducePostYNorm requires live Lamport sentinel storage"
             )
-        if payload_bytes > sentinel_cap:
+        required_sentinel_bytes = tokens * hidden * (
+            4 if getattr(self, "_compiled_fp32_addend_wire", False) else 2
+        )
+        if required_sentinel_bytes > sentinel_cap:
             raise ValueError(
-                f"PreparedFusedMhcAllReducePostYNorm payload ({payload_bytes} bytes) "
+                f"PreparedFusedMhcAllReducePostYNorm payload ({required_sentinel_bytes} bytes) "
                 f"exceeds live sentinel shard capacity ({sentinel_cap} bytes)"
             )
 
