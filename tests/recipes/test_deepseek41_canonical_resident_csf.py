@@ -984,8 +984,14 @@ def test_tiered_moe_kernel_build_max_jobs_caps_under_low_ram(monkeypatch):
     assert tmk._build_max_jobs(available_bytes=16 << 30) == 4
     assert tmk._build_max_jobs(available_bytes=31 << 30) == 4
     assert tmk._build_max_jobs(available_bytes=32 << 30) is None
-    assert tmk._build_max_jobs(available_bytes=0) is None
+    # 0 bytes available (e.g. cgroup-v2 at memory.max) must serialize to 1 job, not unbounded.
+    assert tmk._build_max_jobs(available_bytes=0) == 1
+    # Unknown availability (None) leaves ninja parallelism unbounded.
+    monkeypatch.setattr(tmk, "_host_available_bytes", lambda: None)
+    assert tmk._build_max_jobs() is None
 
+    monkeypatch.setenv("MAX_JOBS", "")
+    assert tmk._build_max_jobs(available_bytes=1 << 30) == 1
     monkeypatch.setenv("MAX_JOBS", "6")
     assert tmk._build_max_jobs(available_bytes=1 << 30) is None
 
@@ -997,6 +1003,13 @@ def test_tiered_moe_kernel_scoped_ninja_max_jobs_restores_env(monkeypatch):
     with tmk._scoped_ninja_max_jobs(1):
         assert os.environ.get("MAX_JOBS") == "1"
     assert "MAX_JOBS" not in os.environ
+
+    # Empty MAX_JOBS="" is treated as unset during build and restored to "" afterward.
+    monkeypatch.setenv("MAX_JOBS", "")
+    with tmk._scoped_ninja_max_jobs(1):
+        assert os.environ.get("MAX_JOBS") == "1"
+    assert os.environ.get("MAX_JOBS") == ""
+    monkeypatch.delenv("MAX_JOBS", raising=False)
 
     with pytest.raises(RuntimeError, match="boom"):
         with tmk._scoped_ninja_max_jobs(2):
@@ -1035,6 +1048,15 @@ def test_prebuild_tiered_moe_kernels_triggers_before_weight_load(tmp_path, monke
     )
     assert calls == [tmp_path]
 
+    # Resident TrellisMX LCM sharing does not use W4A8 repack kernels -> skip prebuild.
+    bootstrap._prebuild_tiered_moe_kernels(
+        SimpleNamespace(shares_resident_slabs=True, uses_canonical_w4a8_atoms=False),
+        kernel_cache=tmp_path,
+        offload_enabled=False,
+        is_trellismx=True,
+    )
+    assert calls == [tmp_path]
+
     # Canonical W4A8 atoms enabled -> prebuilds into kernel_cache.
     bootstrap._prebuild_tiered_moe_kernels(
         SimpleNamespace(shares_resident_slabs=False, uses_canonical_w4a8_atoms=True),
@@ -1051,8 +1073,39 @@ def test_prebuild_tiered_moe_kernels_triggers_before_weight_load(tmp_path, monke
     )
     assert calls[-1] == tmk.default_cache_dir(None)
 
-    # Confirm bootstrap._prepare_rank_impl() calls _prebuild_tiered_moe_kernels before ModelWeights.load().
-    src = inspect.getsource(bootstrap._prepare_rank_impl)
-    prebuild_pos = src.index("_prebuild_tiered_moe_kernels(")
-    load_pos = src.index("ModelWeights.load(")
-    assert prebuild_pos < load_pos
+
+def test_load_prepared_model_weights_prebuilds_tiered_kernel_before_load_views(tmp_path, monkeypatch):
+    import torch
+    from hyperflare_recipes.components import tiered_moe_kernel as tmk
+    from hyperflare_recipes.recipes.deepseek41 import prepared_weights as pw
+
+    order: list[str] = []
+
+    class _Sentinel(Exception):
+        pass
+
+    class _StubImporter:
+        def rank_catalog(self, _rank):
+            return SimpleNamespace(
+                views={"weights.embedding": SimpleNamespace(memory="device")},
+                tuning_graphs={"w4a8_resident_repack"},
+            )
+
+        def load_views(self, **_kw):
+            order.append("load_views")
+            raise _Sentinel()
+
+    monkeypatch.setattr(pw, "_validate_supported_source_catalog", lambda _c: None)
+    monkeypatch.setattr(pw, "allocated_tensor_bytes", lambda _d: 0)
+    monkeypatch.setattr(tmk, "initialize", lambda path: order.append(f"prebuild:{path}"))
+
+    with pytest.raises(_Sentinel):
+        pw.load_prepared_model_weights(
+            _StubImporter(),
+            SimpleNamespace(),
+            torch.device("cuda", 0),
+            shard=SimpleNamespace(rank=0, world_size=3),
+            kernel_cache=tmp_path,
+            dspark=False,
+        )
+    assert order == [f"prebuild:{tmp_path}", "load_views"]

@@ -2957,11 +2957,17 @@ def _preparation_identity_payload(
     return payload
 
 
-def _prebuild_tiered_moe_kernels(tiered, *, kernel_cache, offload_enabled: bool) -> None:
+def _prebuild_tiered_moe_kernels(
+    tiered,
+    *,
+    kernel_cache,
+    offload_enabled: bool,
+    is_trellismx: bool = False,
+) -> None:
     """Compile or load the tiered MoE CUDA extension before resident weights occupy host RAM."""
     if not (
         offload_enabled
-        or getattr(tiered, "shares_resident_slabs", False)
+        or (getattr(tiered, "shares_resident_slabs", False) and not is_trellismx)
         or getattr(tiered, "uses_canonical_w4a8_atoms", False)
     ):
         return
@@ -3676,6 +3682,7 @@ def _prepare_rank_impl(
             tiered,
             kernel_cache=config.kernel_cache,
             offload_enabled=bool(config.tiered_moe_offload.enabled),
+            is_trellismx=tmx_source is not None,
         )
         dfly_shard_paths = ()
         with core_storage.transient():
