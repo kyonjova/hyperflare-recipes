@@ -1970,6 +1970,58 @@ def _flush_examples_declaration_pools(
             examples[("declaration_tensor.pool",)] = next_pool_factory()
 
 
+def _make_tight_tp3_before_run(
+    device,
+    *,
+    core_storage,
+    dcp_context=None,
+    tight_tp3_resident: bool = True,
+):
+    """Build per-graph pre-run hook with downward reservation tracking and emergency backoff."""
+    import gc as _gc
+    from ignition.preparation.host_memory import device_memory_info, release_unused
+
+    last_reserved_mib = [torch.cuda.memory_reserved(device) >> 20]
+    emergency_floor_mib: list[int | None] = [None]
+
+    def _before_run(_name):
+        if dcp_context is not None:
+            dcp_context.reset_slots()
+        if not tight_tp3_resident:
+            return
+        avail_mib = device_memory_info(device)[0] >> 20
+        reserved_mib = torch.cuda.memory_reserved(device) >> 20
+        if reserved_mib < last_reserved_mib[0]:
+            last_reserved_mib[0] = reserved_mib
+        if avail_mib >= 1024:
+            emergency_floor_mib[0] = None
+        reserved_grew = reserved_mib > last_reserved_mib[0] + 64
+        emergency_due = avail_mib < 1024 and (
+            emergency_floor_mib[0] is None or avail_mib <= emergency_floor_mib[0] - 128
+        )
+        if not (reserved_grew or emergency_due):
+            return
+        if emergency_due:
+            release_unused(generation=1)
+        torch.cuda.empty_cache()
+        if emergency_due and _can_trim_core_storage(core_storage):
+            core_storage.trim_unused()
+        last_reserved_mib[0] = torch.cuda.memory_reserved(device) >> 20
+        if emergency_due:
+            avail_after_mib = device_memory_info(device)[0] >> 20
+            if avail_after_mib < 768:
+                _gc.collect()
+                torch.cuda.empty_cache()
+                last_reserved_mib[0] = torch.cuda.memory_reserved(device) >> 20
+                avail_after_mib = device_memory_info(device)[0] >> 20
+            if avail_after_mib < 1024 and (avail_after_mib - avail_mib) < 32:
+                emergency_floor_mib[0] = avail_after_mib
+            else:
+                emergency_floor_mib[0] = None
+
+    return _before_run
+
+
 def _can_trim_core_storage(core_storage) -> bool:
     """Whether ``core_storage.trim_unused()`` is safe to invoke outside nested scopes."""
     return (
@@ -4751,6 +4803,7 @@ def _prepare_rank_impl(
             return
         torch.cuda.synchronize(device)
         _release_dynamic_regions(core_storage, unbacked_dynamic)
+        release_unused()
 
     def materialize():
         if hibernation is not None:
@@ -4876,23 +4929,22 @@ def _prepare_rank_impl(
         torch.cuda.empty_cache()
         if core_storage is not None and hasattr(core_storage, "seal_low_window"):
             core_storage.seal_low_window()
+        if tight_tp3_resident:
+            # Flush host arenas and PyTorch cache once before capture; capture_forwards()
+            # already invokes CoreStorage.trim_unused() before warmup and before graph #1.
+            release_unused()
+            torch.cuda.empty_cache()
         _register_cublas_auxiliary_streams(session, device, policy=policy)
-        _before_run = None
-        if tight_tp3_resident or dcp_context is not None:
-            def _before_run(_name):
-                if dcp_context is not None:
-                    dcp_context.reset_slots()
-                if tight_tp3_resident:
-                    free_mib = torch.cuda.mem_get_info(device)[0] >> 20
-                    if free_mib < 3072:
-                        if free_mib < 2560:
-                            release_unused(generation=1)
-                        torch.cuda.empty_cache()
-                        if _can_trim_core_storage(core_storage):
-                            core_storage.trim_unused()
-                    if free_mib < 768:
-                        _gc.collect()
-                        torch.cuda.empty_cache()
+        _before_run = (
+            _make_tight_tp3_before_run(
+                device,
+                core_storage=core_storage,
+                dcp_context=dcp_context,
+                tight_tp3_resident=tight_tp3_resident,
+            )
+            if (tight_tp3_resident or dcp_context is not None)
+            else None
+        )
         capture_collectives = _capture_collective_target(
             collective,
             prefill_collective,
