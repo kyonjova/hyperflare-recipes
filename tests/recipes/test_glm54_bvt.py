@@ -298,3 +298,29 @@ def test_glm54_weight_loader_bvt_selected_names_quant_and_mxfp8_dequant(
         compress_expert_scales=True,
     )
     assert full_loader.needs_expert_scale_scratch(mtp=True) is False
+
+
+def test_glm54_vision_direct_weight_loader_handles_bvt_quant_method(tmp_path: Path) -> None:
+    from hyperflare_recipes.recipes.glm54.weights import _Glm54DirectWeightLoader
+
+    snap = _make_glm54_bvt_snapshot(tmp_path, layers=(3,), tp_degree=4)
+    manifest = SimpleNamespace(
+        metadata_path=snap,
+        snapshot=snap,
+        tensors={
+            "model.visual.blocks.0.attn.qkv.weight": SimpleNamespace(shard="model-00282.safetensors"),
+            "model.visual.blocks.0.attn.qkv.bias": SimpleNamespace(shard="model-00282.safetensors"),
+        },
+    )
+    vision_loader = _Glm54DirectWeightLoader(
+        manifest,
+        torch.device("cpu"),
+        prefixes=("model.visual.",),
+    )
+    vision_loader._sources = {
+        "model.visual.blocks.0.attn.qkv.weight": torch.zeros((3072, 1024), dtype=torch.bfloat16),
+        "model.visual.blocks.0.attn.qkv.bias": torch.zeros((3072,), dtype=torch.bfloat16),
+    }
+    # Must not invoke modelopt quantized_layers() on quant_method="bvt" checkpoints.
+    assert vision_loader.quantization == {}
+    assert vision_loader.linear_format("model.visual.blocks.0.attn.qkv") == "bfloat16"
