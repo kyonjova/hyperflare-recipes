@@ -2375,7 +2375,9 @@ def test_segment_writer_evicts_page_cache_periodically_and_on_finish(tmp_path: P
     fdatasync_calls: list[int] = []
     fsync_calls: list[int] = []
 
-    monkeypatch.setattr(packer_mod, "_SEGMENT_EVICT_INTERVAL_BYTES", 8192)
+    page_size = os.sysconf("SC_PAGESIZE") if hasattr(os, "sysconf") else 4096
+    rec_bytes = max(8192, page_size)
+    monkeypatch.setattr(packer_mod, "_SEGMENT_EVICT_INTERVAL_BYTES", rec_bytes)
     monkeypatch.setattr(
         os,
         "posix_fadvise",
@@ -2387,18 +2389,20 @@ def test_segment_writer_evicts_page_cache_periodically_and_on_finish(tmp_path: P
     monkeypatch.setattr(os, "fsync", lambda fd: fsync_calls.append(fd))
 
     writer = packer_mod._SegmentWriterState(staging_dir=tmp_path / "stage")
-    # Write 3 records of 8192 bytes each (24 KiB) across a 2-record segment boundary.
-    records = torch.arange(3 * 8192, dtype=torch.int64).remainder(251).to(torch.uint8).reshape(3, 8192)
+    # Write 3 page-aligned records across a 2-record segment boundary:
+    # record 0 triggers periodic eviction inside seg 0; record 1 hits rollover (final fsync only,
+    # no redundant fdatasync); record 2 triggers periodic eviction inside seg 1 before close.
+    records = torch.arange(3 * rec_bytes, dtype=torch.int64).remainder(251).to(torch.uint8).reshape(3, rec_bytes)
     writer.write_records(records[:1], recs_per_seg=2, seg_name_fn=lambda k: f"atom_00_seg_{k:03d}.bin")
     writer.write_records(records[1:], recs_per_seg=2, seg_name_fn=lambda k: f"atom_00_seg_{k:03d}.bin")
     writer.close()
 
     assert len(writer.segment_paths) == 2
     assert writer.total_recs == 3
-    # Periodic fdatasync + aligned partial-range eviction ran during writes.
-    assert len(fdatasync_calls) >= 2
+    # Periodic fdatasync + aligned partial-range eviction ran during writes (skipping rollover record 1).
+    assert len(fdatasync_calls) == 2
     partial_evicts = [call for call in fadvise_calls if call[2] > 0]
-    assert partial_evicts and all(call[3] == 4 for call in partial_evicts)
+    assert len(partial_evicts) == 2 and all(call[3] == 4 for call in partial_evicts)
     # Final fsync + whole-file eviction (offset=0, length=0) ran for both closed segments.
     assert len(fsync_calls) == 2
     final_evicts = [call for call in fadvise_calls if call[1] == 0 and call[2] == 0]
