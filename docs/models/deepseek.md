@@ -165,9 +165,13 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     deployment (for example `--max-concurrency 16 --resident-max-concurrency 32`
     on unified TrellisMX 3.00 bpw TP1/2/3 exports; cannot accompany
     `--offload-max-concurrency`).
-  - `--steering-sidecar PATH`: removes a layer direction from attention and
-    shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
-    (unsupported on reference SM103 preparation).
+  - `--steering-sidecar PATH`: removes a rank-1 direction or schema-v2 subspace
+    (`basis`, optional oblique `read_basis`, and per-direction `strength`)
+    scaled per request by `core_parameters.steering_scale` in `[0, 1]`. SM120
+    and SM121 deployments steer attention and shared-expert outputs
+    (`steer_shared_expert`); SM103 reference deployments steer attention and
+    combined routed-and-shared FFN outputs (`steer_ffn`) and fuse eligible
+    schema-v2 decode sites into the SM103 PDL shifted-mHC seam.
   - `--engram-presharded PATH`: JSON manifest (`{"layers": {"1": [...], "14": [...]}}`)
     mapping each Engram layer and canonical LCM bucket to pre-sharded
     `{"weights": {"path", "offset", "nbytes"}, "scales": {"path", "offset", "nbytes"}}`
@@ -226,6 +230,14 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     DMA (`rs_only_dma=True`, `non_ar_packed_prefill_max_tokens=1024`) on TP2
     and TP3 resident profiles, and apply per-half resident Engram projection
     (`engram.projection_half`) and in-place prefill Engram residual mixing.
+- **SM103 GB300 reference preparation:** `SM103Config` (built programmatically
+  by `plan_deepseek41_sm103_config` with per-layer `min_slots_by_layer` floors
+  or loaded from JSON) supports lossless inline 1-bit CSF scale packing across
+  `legacy_csf`, `csf_32x2_v1`, and native UE8M0 checkpoints (`inline_csf=True`),
+  contiguous 8 KiB (`128x128`) TMA weight tiling (`tiled_weights=True`), and
+  zero-trimmed host-backed dynamic HBM expert cache slabs
+  (`zero_trim_hbm_cache=True`) that warm-fill from `host_tier` at boot while
+  retaining persistent HBM `csf_scales`.
 - **Integrated GPU preparation memory (`SM121` / unified memory):** On
   integrated CUDA GPUs, `deepseek41` releases clean file-backed OS page cache
   (`ignition.preparation.host_memory.release_page_cache`) for base and DFly2

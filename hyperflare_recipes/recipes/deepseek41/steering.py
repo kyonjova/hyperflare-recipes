@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepared directional and Schema-v2 Smart Steering constants for DeepSeek V4.1 decoder layers."""
+"""Prepared directional and Schema-v2 Smart/subspace steering constants for DeepSeek V4.1 decoder layers."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import json
 import math
 from pathlib import Path
 import re
@@ -17,7 +18,9 @@ from safetensors.torch import load as load_safetensors
 import torch
 
 from hyperflare_recipes.components.steering import (
+    MAX_HEADER_BYTES,
     LayerSteeringV2,
+    SteeringSidecarV2,
     load_sidecar_layers,
     load_sidecar_metadata,
     project_subspace_steering,
@@ -77,7 +80,7 @@ def _branch_structural_signature(branch: LayerSteeringV2 | None) -> tuple | None
     )
 
 
-def steering_structural_signature(steering: LayerSteering | SmartLayerSteering | None):
+def steering_structural_signature(steering: LayerSteering | LayerSteeringV2 | SmartLayerSteering | None):
     """Hashable structural key for staged compilation template sharing across layers."""
     if steering is None:
         return None
@@ -87,6 +90,8 @@ def steering_structural_signature(steering: LayerSteering | SmartLayerSteering |
             _branch_structural_signature(steering.attention),
             _branch_structural_signature(steering.shared),
         )
+    if isinstance(steering, LayerSteeringV2):
+        return ("v2_linear", _branch_structural_signature(steering))
     return "v1"
 
 
@@ -316,7 +321,7 @@ class SteeringSidecar:
 
 def steer_attention(
     output: torch.Tensor,
-    steering: LayerSteering | SmartLayerSteering,
+    steering: LayerSteering | LayerSteeringV2 | SmartLayerSteering,
     token_scale: torch.Tensor,
     *,
     inplace: bool = False,
@@ -341,6 +346,16 @@ def steer_attention(
             clamp_negative=branch.clamp_negative,
             inplace=inplace,
         )
+    if isinstance(steering, LayerSteeringV2):
+        return project_subspace_steering(
+            output,
+            steering.basis,
+            steering.strength,
+            token_scale,
+            read_input=output if steering.read_basis is not None else None,
+            read_basis=steering.read_basis,
+            inplace=inplace,
+        )
     return project_subspace_steering(
         output,
         steering.direction,
@@ -353,7 +368,7 @@ def steer_attention(
 
 def steer_shared_expert(
     output: torch.Tensor,
-    steering: LayerSteering | SmartLayerSteering,
+    steering: LayerSteering | LayerSteeringV2 | SmartLayerSteering,
     token_scale: torch.Tensor,
     *,
     addend: torch.Tensor | None = None,
@@ -376,6 +391,17 @@ def steer_shared_expert(
             addend=addend,
             inplace=inplace,
         )
+    if isinstance(steering, LayerSteeringV2):
+        return project_subspace_steering(
+            output,
+            steering.basis,
+            steering.strength,
+            token_scale,
+            read_input=output if steering.read_basis is not None else None,
+            read_basis=steering.read_basis,
+            addend=addend,
+            inplace=inplace,
+        )
     return project_subspace_steering(
         output,
         steering.direction,
@@ -386,9 +412,20 @@ def steer_shared_expert(
     )
 
 
+def steer_ffn(
+    output: torch.Tensor,
+    steering: LayerSteering | LayerSteeringV2 | SmartLayerSteering,
+    token_scale: torch.Tensor,
+    *,
+    inplace: bool = False,
+) -> torch.Tensor:
+    """Apply scaled directional or subspace removal to a combined routed-and-shared FFN output."""
+    return steer_shared_expert(output, steering, token_scale, inplace=inplace)
+
+
 def steer_shared_expert_(
     output: torch.Tensor,
-    steering: LayerSteering | SmartLayerSteering,
+    steering: LayerSteering | LayerSteeringV2 | SmartLayerSteering,
     token_scale: torch.Tensor,
     *,
     addend: torch.Tensor | None = None,

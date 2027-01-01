@@ -62,17 +62,6 @@ def test_recurrent_candidates_share_inputs_with_active_resource_eviction(backend
         session.close()
 
 
-def gather_from_matching_ranks(ranks):
-    """Every rank of a fake coordinator reports the same planning metadata as this one."""
-    return lambda produce: [produce()] * len(ranks)
-
-
-def detect_gpu(session):
-    """Give a fake device the hardware identity that sharding compares across ranks."""
-    session.device.identity = SimpleNamespace(vendor="nvidia", compute_capability="12.1", sm_count=20,
-                                              product_name="NVIDIA GB10")
-
-
 @pytest.fixture
 def backend(monkeypatch):
     events = []
@@ -492,9 +481,9 @@ def test_worker_budget_accounts_for_all_preparing_ranks(backend, monkeypatch):
 
     monkeypatch.setattr(PreparationSession, "configure_compile_workers", configure)
     coordinator = SimpleNamespace(ranks=(0, 1, 2, 3), barrier=lambda: None, local_ranks=4, spans_hosts=False,
-                                  # The GPUs differ. The ranks agree on scratch and job splits.
                                   same_on_every_rank=lambda value: isinstance(value, bool),
-                                  gather_tuning_metadata=gather_from_matching_ranks((0, 1, 2, 3)))
+                                  gather_tuning_metadata=lambda fn: [fn()] * 4,
+                                  reconcile_selections=lambda requests: ({}, False))
     monkeypatch.setattr(torch.cuda, "get_device_properties",
                         lambda device: SimpleNamespace(is_integrated=False, name="NVIDIA GB10"))
     session = make_session(device=0, checkpoint="revision", coordinator=coordinator)
@@ -514,20 +503,12 @@ def test_explicit_cpu_budget_reaches_b12x_without_environment_switch(backend):
 
 
 def test_rank_reconciliation_preserves_job_bounds_and_precedes_finalizers(backend, monkeypatch):
-    import torch.distributed as dist
+    from b12x.preparation import DeviceIdentity
+    from ignition.preparation.tuning import _TuningHardwareKey
 
-    order, prepared, shards, split_checks = [], [], [], []
+    order, prepared = [], []
     monkeypatch.setattr(torch.cuda, "get_device_properties",
                         lambda device: SimpleNamespace(is_integrated=False, name="NVIDIA GB10"))
-    monkeypatch.setattr(dist, "get_rank", lambda: 1)
-    monkeypatch.setattr(PreparationSession, "configure_tuning_shard",
-                        lambda self, rank, ranks: shards.append((rank, ranks)), raising=False)
-
-    def split_tuning_jobs(session):
-        split_checks.append(session)
-        return False
-
-    monkeypatch.setattr(RecordedPreparationSession, "_split_tuning_jobs", property(split_tuning_jobs))
 
     class Plan:
         pass
@@ -543,16 +524,13 @@ def test_rank_reconciliation_preserves_job_bounds_and_precedes_finalizers(backen
         order.append("reconcile")
         return {requests[0].plan: {"tile": 64}}, True
 
-    def jobs(actual, *, split):
+    def jobs(actual, *, split=True):
         # The ranks disagree on job boundaries, so both must use split jobs.
         assert split is True
         return tuple((request,) for request in actual)
 
-    def prepare(session, actual, *, autotune, selected_configs=None, **kwargs):
+    def prepare(session, actual, *, selected_configs, autotune, **kwargs):
         assert autotune is True
-        if selected_configs is None:
-            order.append(tuple(request.name for request in actual))
-            return PreparationSession.prepare(session, actual, autotune=autotune)
         prepared.append((tuple(request.name for request in actual), selected_configs))
         for plan, config in selected_configs.items():
             plan.selection = SimpleNamespace(source="override", config=config)
@@ -560,22 +538,31 @@ def test_rank_reconciliation_preserves_job_bounds_and_precedes_finalizers(backen
             rejected_candidates=0, elapsed_seconds=0., parent_cute_compilations=0,
             parent_triton_compilations=0, close=lambda: None)
 
+    def same_on_every_rank(value):
+        if isinstance(value, _TuningHardwareKey):
+            return True
+        # Ranks agree on scratch budget (True) while disagreeing on job splitting (False)
+        # and keeping distinct local tuning catalogs so tuning stays unsharded.
+        return value is True
+
+    def gather_tuning_metadata(fn):
+        local = fn()
+        if isinstance(local, tuple) and len(local) == 3 and isinstance(local[0], dict):
+            return [local, ({}, local[1], local[2])]
+        return [local, local]
+
     coordinator = SimpleNamespace(ranks=(0, 1), local_ranks=2, spans_hosts=False,
-        barrier=lambda *args: None,
-        # The ranks match until this one reports that it doesn't split its jobs.
-        same_on_every_rank=lambda value: not split_checks,
-        gather_tuning_metadata=gather_from_matching_ranks((0, 1)),
-        reconcile_selections=reconcile, agree_selections=lambda selections: None, prepare=prepare)
+        barrier=lambda *args: None, same_on_every_rank=same_on_every_rank,
+        gather_tuning_metadata=gather_tuning_metadata,
+        reconcile_selections=reconcile, prepare=prepare)
     session = make_session(device=0, checkpoint="revision", coordinator=coordinator)
-    detect_gpu(session)
+    session.device.identity = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
     session.declare(requests)
     monkeypatch.setattr(session, "_jobs", jobs)
     session.register_finalizer(lambda: order.append(tuple(request.plan.selection.config["tile"]
                                                           for request in requests)))
     session.tune()
-    assert order == [("first",), ("second",), "reconcile", (64, 32)]
-    # Replaying the agreed selections must not race a shard of the candidates.
-    assert shards == [(1, (0, 1)), (0, (0,)), (1, (0, 1))]
+    assert order == ["reconcile", (64, 32)]
     assert prepared == [(("first",), {requests[0].plan: {"tile": 64}}), (("second",), {})]
 
 
@@ -587,6 +574,8 @@ def test_rank_reconciliation_preserves_job_bounds_and_precedes_finalizers(backen
 @pytest.mark.parametrize("spans_hosts", [False, True])
 def test_tp_ranks_shard_tuning_across_identical_gpus(backend, monkeypatch, identical, matching_catalog, workers, spans_hosts):
     import torch.distributed as dist
+    from b12x.preparation import DeviceIdentity
+    from ignition.preparation.tuning import _TuningHardwareKey
 
     monkeypatch.setattr(torch.cuda, "get_device_properties",
                         lambda device: SimpleNamespace(is_integrated=False, name="NVIDIA GB10"))
@@ -594,40 +583,42 @@ def test_tp_ranks_shard_tuning_across_identical_gpus(backend, monkeypatch, ident
     shards, shared, coordinated = [], [], []
     monkeypatch.setattr(PreparationSession, "configure_tuning_shard",
                         lambda self, rank, ranks: shards.append((rank, ranks)), raising=False)
+    monkeypatch.setattr(PreparationSession, "selection_cache", lambda self: "rank cache", raising=False)
     monkeypatch.setattr(PreparationSession, "_selection_cache", lambda self: "rank cache", raising=False)
 
     def prepare(session, requests, *, progress, autotune):
         coordinated.append(tuple(request.name for request in requests))
         return PreparationSession.prepare(session, requests, autotune=autotune)
 
-    def same_on_every_rank(value):
-        if isinstance(value, bool):  # scratch and job splits
-            return True
-        if value == _local_tuning_catalog((declaration("op"),)):
-            assert identical
-            return matching_catalog
-        assert "NVIDIA GB10" in value.power
-        return identical
+    expected_catalog = _local_tuning_catalog((declaration("op"),))
 
-    def gather_tuning_metadata(produce):
-        value = produce()
-        if isinstance(value, tuple) and not matching_catalog:
-            return [({}, False, 0), value]  # the other rank has no operation in common
-        return [value, value]
+    def same_on_every_rank(value):
+        if isinstance(value, _TuningHardwareKey):
+            return identical
+        if isinstance(value, bool):
+            return True
+        return identical and matching_catalog and value == expected_catalog
+
+    def gather_tuning_metadata(fn):
+        local = fn()
+        if isinstance(local, tuple) and len(local) == 3 and isinstance(local[0], dict):
+            return [local, local if matching_catalog else ({}, local[1], local[2])]
+        return [local, local]
 
     coordinator = SimpleNamespace(ranks=(0, 1), barrier=lambda: None,
         local_ranks=1 if spans_hosts else 2, spans_hosts=spans_hosts,
-        same_on_every_rank=same_on_every_rank, gather_tuning_metadata=gather_tuning_metadata,
+        same_on_every_rank=same_on_every_rank,
+        gather_tuning_metadata=gather_tuning_metadata,
         share_selections=lambda cache, **_: shared.append(cache), agree_selections=lambda selections: None,
         reconcile_selections=lambda requests: ({}, False), prepare=prepare)
     session = make_session(device=0, checkpoint="revision", coordinator=coordinator, compile_workers=workers)
-    detect_gpu(session)
+    session.device.identity = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
     session.declare((declaration("op"),))
     report = session.tune()
     assert session.autotune
     assert report["compile_workers"] == (8 if workers is None else workers // coordinator.local_ranks)
     # Sharded races exchange results through the coordinator even in jobs without collectives.
-    # Cached selections only seed other hosts when their GPUs match.
+    # Multi-host cache seeding requires matching hardware across ranks.
     expected_shared = ["rank cache"] if spans_hosts and identical else []
     expected = ([(1, (0, 1))], expected_shared, [("op",)]) if identical and matching_catalog else (
         [], expected_shared, [])
@@ -1567,26 +1558,30 @@ def test_bootstrap_effort_scope_captures_real_contract_and_restores():
 
 
 def test_off_multihost_keeps_coordinator_warmup_without_tuning_cache(backend, monkeypatch):
+    from b12x.preparation import DeviceIdentity
+    from ignition.preparation.tuning import _TuningHardwareKey
+
     events, _ = backend
     agreed = []
 
     def agree_without_sharding(value):
-        # The ranks compare their GPUs, scratch and job splits even when tuning is off.
-        # A shard negotiation would send a catalog tuple here.
-        assert value is False or "NVIDIA GB10" in value.power
+        # OFF synchronizes hardware/arena/job-split checks across ranks,
+        # without negotiating a local tuning catalog for sharding.
+        assert value is False or isinstance(value, _TuningHardwareKey)
         return True
 
     coordinator = SimpleNamespace(spans_hosts=True, ranks=(0,), local_ranks=1, group=None,
         barrier=lambda *args: None,
         same_on_every_rank=agree_without_sharding,
-        gather_tuning_metadata=gather_from_matching_ranks((0,)),
-        share_selections=lambda *args: pytest.fail("OFF shared tuning cache"),
+        gather_tuning_metadata=lambda fn: [fn()],
+        share_selections=lambda *args, **kwargs: pytest.fail("OFF shared tuning cache"),
         agree_selections=lambda selections: agreed.append(selections),
         prepare=lambda session, requests, **kwargs: PreparationSession.prepare(session, requests, **kwargs))
     session = make_session(device=0, checkpoint="revision", autotune_effort="off", coordinator=coordinator)
-    detect_gpu(session)
+    session.device.identity = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
     monkeypatch.setattr(session, "configure_tuning_shard", lambda *args: pytest.fail("OFF configured tuning shards"))
-    monkeypatch.setattr(session, "_selection_cache", lambda: pytest.fail("OFF accessed tuning cache"))
+    monkeypatch.setattr(session, "selection_cache", lambda: pytest.fail("OFF accessed tuning cache"), raising=False)
+    monkeypatch.setattr(session, "_selection_cache", lambda: pytest.fail("OFF accessed tuning cache"), raising=False)
     request = declaration("collective")
     request.collective = object()
     calls = []
@@ -1606,7 +1601,7 @@ def test_clock_lock_scopes_tuning_without_changing_cache(backend, monkeypatch, e
 
     @contextmanager
     def lock(uuid, *, clock_mhz=None):
-        assert clock_mhz is None  # Only a group of ranks agrees on a common clock.
+        assert clock_mhz is None
         events.append(("lock", uuid))
         try:
             yield
@@ -1639,7 +1634,7 @@ def test_clock_lock_released_on_tuning_failure(backend, monkeypatch):
 
     @contextmanager
     def lock(uuid, *, clock_mhz=None):
-        assert clock_mhz is None  # Only a group of ranks agrees on a common clock.
+        assert clock_mhz is None
         events.append("lock")
         try:
             yield

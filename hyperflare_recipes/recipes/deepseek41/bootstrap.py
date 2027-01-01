@@ -995,8 +995,6 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 preparation does not support vocabulary-parallel sampling on one GPU")
             if self.is_dfly2:
                 raise ValueError("reference SM103 preparation does not support --speculative-method dfly2")
-            if self.steering_sidecar is not None:
-                raise ValueError("reference SM103 preparation does not support --steering-sidecar")
             if self.engram_presharded is not None:
                 raise ValueError("reference SM103 preparation does not support --engram-presharded")
             if self.guardrail_sidecar is not None:
@@ -1225,6 +1223,9 @@ class PreparationConfig(BasePreparationConfig):
             supported_world_sizes=self.parameters.row_shard_prefill_world_sizes,
         )
         ladder = aligned_prefill_capacities(self.prefill_chunk_size, alignment=alignment)
+        if self.sm103 is not None and alignment is None and self.prefill_chunk_size == 8192:
+            # Include 128 for small terminal prompt tails and 1024-step mid buckets up to 8192.
+            ladder = (128, 256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192)
         policy = getattr(self, "policy", None)
         kept = None if policy is None else policy.prefill.prefill_graphs
         if kept is None:
@@ -2169,6 +2170,8 @@ def _seed_reference_deepgemm_workspaces(
                     _dg.get_sparse_mqa_logits_metadata(
                         _ks, _ke, 0, _sblk, torch.float8_e4m3fn, 16,
                     )
+                if hasattr(_dg, "get_mqa_logits_metadata"):
+                    _dg.get_mqa_logits_metadata(_ks, _ke, 128, 32)
         _seed_stream.synchronize()
     for _seed_stream in cublaslt_streams:
         with torch.cuda.stream(_seed_stream):
@@ -2260,10 +2263,20 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
     target_rows = tuple(sorted(target_row_set))
     draft_rows = tuple(sorted({batch * (width - 1) for batch, width, _ in config.packed_speculative_depth_shapes}))
 
-    identity = hashlib.sha256(json.dumps({"config": json.loads((metadata_path / "config.json").read_text()),
+    steering_sha256 = (
+        None
+        if config.steering_sidecar is None
+        else hashlib.sha256(Path(config.steering_sidecar).expanduser().read_bytes()).hexdigest()
+    )
+    identity_payload = {
+        "config": json.loads((metadata_path / "config.json").read_text()),
         "headers": [s.header_sha256 for s in checkpoint.source.shards], "world_size": 1,
         "contract": "deepseek41.reference-sm103.v2",
-        "sm103": config.sm103.to_dict()}, sort_keys=True).encode()).hexdigest()
+        "sm103": config.sm103.to_dict(),
+    }
+    if steering_sha256 is not None:
+        identity_payload["steering_sidecar_sha256"] = steering_sha256
+    identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
     session = RecordedPreparationSession(
         compile_workers=config.compile_workers, autotune_effort=config.autotune_effort,
         tuning_replica=config.tuning_replica, native_dense_activations=config.native_dense_activations,
@@ -2319,8 +2332,17 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
                 kernel_cache=config.kernel_cache, session=session,
                 host_lane_clusters=config.sm103.host_lane_clusters, dspark=dspark_loaded,
                 dynamic_mover=config.sm103.dynamic_mover, compute_sm_count=compute_sm_count,
-                inline_csf=config.sm103.inline_csf)
+                inline_csf=config.sm103.inline_csf, tiled_weights=config.sm103.tiled_weights)
             model.attach_experts(experts)
+        if config.steering_sidecar is not None:
+            from .steering import SteeringSidecar
+
+            model.steering = SteeringSidecar.load(
+                config.steering_sidecar,
+                device,
+                hidden_size=model.cfg.hidden_size,
+                layer_count=model.cfg.num_hidden_layers,
+            )
         gc.collect()
         release_unused()
         torch.cuda.empty_cache()
@@ -2370,6 +2392,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
 
     target_small_rows = sorted({
         *(r for r in config.batch_capacities if r <= LOW_LATENCY_FP8_MAX_ROWS),
+        *(r for r in getattr(config, "prefill_capacities", ()) if r <= LOW_LATENCY_FP8_MAX_ROWS),
         *(b for b, _ in config.speculative_shapes if b <= LOW_LATENCY_FP8_MAX_ROWS),
         *(t for _, _, t in config.packed_speculative_depth_shapes if t <= LOW_LATENCY_FP8_MAX_ROWS),
     })
@@ -2384,7 +2407,11 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     sm103_decode_resources = model.bind_sm103_decode_optimizations(
         target_rows=target_small_rows, draft_rows=draft_small_rows,
         kernel_cache=config.kernel_cache, session=session,
-        stream_overlap=config.stream_overlap, compute_sm_count=compute_sm_count)
+        stream_overlap=config.stream_overlap, compute_sm_count=compute_sm_count,
+        dynamic_mover=None if config.sm103 is None else config.sm103.dynamic_mover)
+    has_steering = getattr(model, "steering", None) is not None
+    if has_steering:
+        model.bind_steering(model.steering)
     with phase(progress, "Allocate reference model state"):
         verification_width = max(config.speculative_widths) if dspark_loaded else 1
         geometry = ReferenceCacheLayout.from_config(model.cfg, verification_width=verification_width,
@@ -2412,7 +2439,9 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         session.register_scratch(arena)
         history = ReferenceEngramHistory.from_config(pool.reserved_region("engram_history"), model.cfg)
         requests = DeviceRequestState.allocate(device, vocab_size=model.cfg.vocab_size, capacity=slots)
-        inputs = BatchInputs.allocate(max(config.prefill_chunk_size, slots), blocks, device, capacity=slots)
+        inputs = BatchInputs.allocate(
+            max(config.prefill_chunk_size, slots), blocks, device, capacity=slots, steering=has_steering
+        )
         admission = AdmissionBuffers.allocate(device, vocab_size=model.cfg.vocab_size, capacity=slots)
         commands = StateCommands.allocate(device, capacity=slots)
         completion = CompletionOutputs.allocate(
@@ -2536,7 +2565,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                     for graph_kind, terminal in variants:
                         rows = 1 if mode == "prefill" else capacity
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
-                        batch_op = PreparedBatch(inputs, requests, Metadata.allocate(capacity, rows, blocks, device),
+                        batch_op = PreparedBatch(
+                            inputs, requests, Metadata.allocate(capacity, rows, blocks, device, steering=has_steering),
                             mode=mode, shard=shard, pool=pool,
                             input_vocabulary=INPUT_VOCABULARY if vision_state is not None else None,
                             validate_prefill=vision_state.validate_prefill
@@ -2570,7 +2600,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                 packed_inputs += ("speculative_prefix_limits",)
             for batch, _ in reversed(config.speculative_shapes):
                 name = f"speculative{batch}x1"
-                batch_op = PreparedBatch(inputs, requests, Metadata.allocate(batch, batch, blocks, device),
+                batch_op = PreparedBatch(
+                    inputs, requests, Metadata.allocate(batch, batch, blocks, device, steering=has_steering),
                     mode="decode", shard=shard, pool=pool, verification_width=1)
                 forward = ReferenceSpeculation(model, batch_op, history, completion, frame, sequence,
                     rng=rng, proposal_generation=proposal_generation, proposal_offset=proposal_offset,
@@ -2580,7 +2611,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
                     key=lambda shape: (shape[2], shape[0], shape[1]), reverse=True):
                 depth = logical_width - 1
                 name = f"packed-speculative{batch}x{logical_width}-drafts{depth}-tokens{packed_tokens}"
-                batch_op = PreparedBatch(inputs, requests, Metadata.allocate(batch, batch, blocks, device),
+                batch_op = PreparedBatch(
+                    inputs, requests, Metadata.allocate(batch, batch, blocks, device, steering=has_steering),
                     mode="decode", shard=shard, pool=pool, verification_width=logical_width)
                 forward = ReferenceSpeculation(model, batch_op, history, completion, frame, sequence,
                     rng=rng, proposal_generation=proposal_generation, proposal_offset=proposal_offset,
@@ -2602,13 +2634,14 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         draft_excluded = (tuple(f"layer{model.cfg.num_hidden_layers + i}.window"
                                 for i in range(len(model.draft.layers)))
                           if model.draft is not None else ())
+        resume_inputs = (*row_inputs, *(("steering_scales",) if has_steering else ()), "sampling_grammar_mask")
         for enabled in modes:
             suffix = "-no-mtp" if config.dspark and not enabled else ""
             for capacity in config.batch_capacities:
                 name = f"resume{capacity}" + suffix
                 forward = ReferenceResume(model, requests, pool, inputs, completion, frame, sequence,
                     rows=capacity, session=session, speculation_enabled=enabled, workspace=arena, name=name)
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
+                add(name, forward, "resume", capacity, 1, resume_inputs, enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
@@ -2710,6 +2743,27 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     torch.cuda.synchronize(device)
     for stager in expert_stagers.values():
         stager.decision.zero_()
+    zero_trim_layers = []
+    zero_trimmed_hbm_tensors = []
+    if (
+        config.sm103 is not None
+        and config.sm103.zero_trim_hbm_cache
+        and experts.mover is not None
+    ):
+        for name, w in experts.weights.items():
+            if not name.startswith("layers.") or w.host_tier is None:
+                continue
+            tier = w.host_tier
+            # Only zero-trim dynamic layers where every canonical expert is backed in Grace host RAM.
+            if int(tier.rows) != int(tier.experts):
+                continue
+            tier.live_slot_map.fill_(-1)
+            tier.slot_owner.fill_(-1)
+            tier.control[16 : 16 + int(tier.experts)].fill_(-1)
+            zero_trim_layers.append(name)
+            for plane in (*w.routed.gate_up, *w.routed.down):
+                if plane.numel() > 0:
+                    zero_trimmed_hbm_tensors.append(plane)
     if experts.mover is not None:
         experts.mover.reset_runtime_state()
     torch.cuda.synchronize(device)
@@ -2727,7 +2781,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "model_contract": prepare_contract(signatures, buffers, pool,
             image_slots=config.image_concurrency if vision_state is not None else 0,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None, rows=1,
-            embedding_tables=range(delivery.num_tables))}
+            embedding_tables=range(delivery.num_tables), steering=has_steering)}
     staging_estimate = 0
     if config.sm103 is not None and config.sm103.prefill_staging is not None:
         from types import SimpleNamespace
@@ -2746,6 +2800,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "catalog_operand_bytes": catalog_bytes,
         "weights_bytes": weights_bytes, "mapped_host_bytes": expert_host_bytes,
         "expert_tier_bytes": tier_bytes,
+        "zero_trimmed_hbm_layers": len(zero_trim_layers),
+        "zero_trimmed_hbm_bytes": sum(t.nbytes for t in zero_trimmed_hbm_tensors),
         "expert_staging_scratch_estimate": staging_estimate,
         "megamoe_workspace_bytes": workspace_bytes,
         "expert_scale_compression": None,
@@ -2767,7 +2823,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "free_device_bytes": free, "total_device_bytes": total, "headroom_bytes": config.headroom_bytes,
         "allocated_bytes": torch.cuda.memory_allocated(device), "reserved_bytes": torch.cuda.memory_reserved(device),
         "tuning": tuning, "compiled_decoder": config.compile_decoder,
-        "draft_prefix_selection": config.draft_prefix_selection}
+        "draft_prefix_selection": config.draft_prefix_selection,
+        "steering_sidecar_sha256": None if not has_steering else model.steering.sha256.hex()}
     if config.dspark:
         server_config.update(speculative_widths=config.speculative_widths,
             speculative_token_capacity=speculative_token_capacity(
@@ -2778,11 +2835,11 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
             packed_speculative_depth_shapes=config.packed_speculative_depth_shapes,
             speculative_graph_budget=config.speculative_graph_budget,
             packed_speculative_graphs=len(config.packed_speculative_depth_shapes))
-    disposable = [delivery.buffers()]
+    disposable = [delivery.buffers(), *zero_trimmed_hbm_tensors]
     if vision_state is not None:
         disposable.append(vision_state.arena)
     worker_kwargs = {"persistent_workers": (persistent_worker,)} if persistent_worker is not None else {}
-    prepared = PreparedModel(rebuild_weights=declare_reference_weights(model),
+    prepared = PreparedModel(rebuild_weights=declare_reference_weights(model, zero_trim_layers=zero_trim_layers),
         device=config.devices[0], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
         export_zero_ranges=(*storage_ranges(disposable), *completion.zero_ranges(),

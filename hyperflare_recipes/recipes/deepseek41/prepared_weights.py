@@ -9,10 +9,12 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 import re
+from types import MappingProxyType
 
 import torch
 
 from hyperflare_recipes.components.markov_sampling import RowScaledFP8MarkovWeight
+from hyperflare_recipes.components.steering import LayerSteeringV2, SteeringSidecarV2
 from hyperflare_recipes.components.weights import (
     MLPWeights,
     W4A8_WEIGHT_PACK_CANONICAL_PRESPLIT,
@@ -758,23 +760,22 @@ def _load_layer_from_views(
     return LayerWeights(attention, routed, residual, engram)
 
 
-def _load_steering_from_views(views: dict[str, torch.Tensor]) -> SteeringSidecar | None:
-    from hyperflare_recipes.components.steering import LayerSteeringV2
+def _load_steering_from_views(views: dict[str, torch.Tensor]) -> SteeringSidecar | SteeringSidecarV2 | None:
     from .steering import SmartLayerSteering
 
-    v2_pattern = re.compile(
+    smart_v2_pattern = re.compile(
         r"^weights\.steering\.layers\[(\d+)\]\.(attention|shared)\."
         r"(basis|strength|read_basis|attention_gain_delta|gate_dir|gate_params|gate_tau|gate_temp)$"
     )
-    v2_grouped: dict[int, dict[str, dict[str, torch.Tensor]]] = {}
+    smart_v2_grouped: dict[int, dict[str, dict[str, torch.Tensor]]] = {}
     for name, tensor in views.items():
-        match = v2_pattern.match(name)
+        match = smart_v2_pattern.match(name)
         if match:
-            v2_grouped.setdefault(int(match.group(1)), {}).setdefault(match.group(2), {})[match.group(3)] = tensor
-    if v2_grouped:
+            smart_v2_grouped.setdefault(int(match.group(1)), {}).setdefault(match.group(2), {})[match.group(3)] = tensor
+    if smart_v2_grouped:
         layers_v2: dict[int, SmartLayerSteering] = {}
         digest = hashlib.sha256()
-        for idx, branches in sorted(v2_grouped.items()):
+        for idx, branches in sorted(smart_v2_grouped.items()):
             digest.update(f"v2:{idx}".encode())
             built: dict[str, LayerSteeringV2 | None] = {"attention": None, "shared": None}
             for bname in ("attention", "shared"):
@@ -806,19 +807,52 @@ def _load_steering_from_views(views: dict[str, torch.Tensor]) -> SteeringSidecar
             layers_v2[idx] = SmartLayerSteering(attention=built["attention"], shared=built["shared"])
         return SteeringSidecar(layers=layers_v2, sha256=digest.digest(), schema_version="2")
 
-    pattern = re.compile(
+    v1_pattern = re.compile(
         r"^weights\.steering\.layers\[(\d+)\]\.(alpha_tensor|direction|attention_gain_delta)$"
     )
-    grouped: dict[int, dict[str, torch.Tensor]] = {}
+    v2_pattern = re.compile(
+        r"^weights\.steering\.layers\[(\d+)\]\.(basis|read_basis|strength)$"
+    )
+    v1_grouped: dict[int, dict[str, torch.Tensor]] = {}
+    v2_grouped: dict[int, dict[str, torch.Tensor]] = {}
     for name, tensor in views.items():
-        match = pattern.match(name)
+        match = v1_pattern.match(name)
         if match:
-            grouped.setdefault(int(match.group(1)), {})[match.group(2)] = tensor
-    if not grouped:
+            v1_grouped.setdefault(int(match.group(1)), {})[match.group(2)] = tensor
+            continue
+        match = v2_pattern.match(name)
+        if match:
+            v2_grouped.setdefault(int(match.group(1)), {})[match.group(2)] = tensor
+    if v1_grouped and v2_grouped:
+        raise ValueError("prepared weight catalog mixes schema-v1 and schema-v2 steering views")
+    if v2_grouped:
+        v2_layers: dict[int, LayerSteeringV2] = {}
+        for idx, parts in sorted(v2_grouped.items()):
+            missing = [field for field in ("basis", "strength") if field not in parts]
+            if missing:
+                raise ValueError(
+                    f"prepared weight catalog schema-v2 steering layer {idx} is missing required view(s): "
+                    f"{', '.join(missing)} (pass --steering-sidecar explicitly to rebuild)"
+                )
+            v2_layers[idx] = LayerSteeringV2(
+                basis=parts["basis"],
+                strength=parts["strength"],
+                read_basis=parts.get("read_basis"),
+            )
+        digest = hashlib.sha256()
+        for idx, entry in v2_layers.items():
+            digest.update(b"v2:" + str(idx).encode())
+            for t in (entry.basis, entry.strength, entry.read_basis):
+                if t is None:
+                    digest.update(b"none")
+                else:
+                    digest.update(t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+        return SteeringSidecarV2(layers=MappingProxyType(v2_layers), sha256=digest.digest())
+    if not v1_grouped:
         return None
     required = ("alpha_tensor", "direction", "attention_gain_delta")
     layers: dict[int, LayerSteering] = {}
-    for idx, parts in sorted(grouped.items()):
+    for idx, parts in sorted(v1_grouped.items()):
         missing = [field for field in required if field not in parts]
         if missing:
             raise ValueError(
