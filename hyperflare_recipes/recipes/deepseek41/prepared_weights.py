@@ -759,6 +759,53 @@ def _load_layer_from_views(
 
 
 def _load_steering_from_views(views: dict[str, torch.Tensor]) -> SteeringSidecar | None:
+    from hyperflare_recipes.components.steering import LayerSteeringV2
+    from .steering import SmartLayerSteering
+
+    v2_pattern = re.compile(
+        r"^weights\.steering\.layers\[(\d+)\]\.(attention|shared)\."
+        r"(basis|strength|read_basis|attention_gain_delta|gate_dir|gate_params|gate_tau|gate_temp)$"
+    )
+    v2_grouped: dict[int, dict[str, dict[str, torch.Tensor]]] = {}
+    for name, tensor in views.items():
+        match = v2_pattern.match(name)
+        if match:
+            v2_grouped.setdefault(int(match.group(1)), {}).setdefault(match.group(2), {})[match.group(3)] = tensor
+    if v2_grouped:
+        layers_v2: dict[int, SmartLayerSteering] = {}
+        digest = hashlib.sha256()
+        for idx, branches in sorted(v2_grouped.items()):
+            digest.update(f"v2:{idx}".encode())
+            built: dict[str, LayerSteeringV2 | None] = {"attention": None, "shared": None}
+            for bname in ("attention", "shared"):
+                parts = branches.get(bname)
+                if not parts:
+                    continue
+                missing = [f for f in ("basis", "strength") if f not in parts]
+                if missing:
+                    raise ValueError(
+                        f"prepared weight catalog v2 steering layer {idx}.{bname} is missing required view(s): {', '.join(missing)}"
+                    )
+                clamp_neg = False
+                if "gate_params" in parts and parts["gate_params"].numel() >= 3:
+                    clamp_neg = float(parts["gate_params"][2].item()) > 0.5
+                built[bname] = LayerSteeringV2(
+                    basis=parts["basis"],
+                    strength=parts["strength"],
+                    read_basis=parts.get("read_basis"),
+                    gate_dir=parts.get("gate_dir"),
+                    gate_params=parts.get("gate_params"),
+                    gate_tau=parts.get("gate_tau"),
+                    gate_temp=parts.get("gate_temp"),
+                    clamp_negative=clamp_neg,
+                    attention_gain_delta=parts.get("attention_gain_delta"),
+                )
+                for fname, t in sorted(parts.items()):
+                    digest.update(f"{bname}.{fname}".encode())
+                    digest.update(t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+            layers_v2[idx] = SmartLayerSteering(attention=built["attention"], shared=built["shared"])
+        return SteeringSidecar(layers=layers_v2, sha256=digest.digest(), schema_version="2")
+
     pattern = re.compile(
         r"^weights\.steering\.layers\[(\d+)\]\.(alpha_tensor|direction|attention_gain_delta)$"
     )
@@ -788,6 +835,39 @@ def _load_steering_from_views(views: dict[str, torch.Tensor]) -> SteeringSidecar
         for t in (entry.alpha_tensor, entry.direction, entry.attention_gain_delta):
             digest.update(t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
     return SteeringSidecar(layers=layers, sha256=digest.digest())
+
+
+def _load_guardrails_from_views(views: dict[str, torch.Tensor]):
+    from hyperflare_recipes.components.guardrails import GuardrailSidecar
+
+    prefix = "weights.guardrails."
+    parts = {name[len(prefix):]: tensor for name, tensor in views.items() if name.startswith(prefix)}
+    if not parts:
+        return None
+    missing = [f for f in ("directions", "alphas") if f not in parts]
+    if missing:
+        raise ValueError(
+            f"prepared weight catalog guardrails is missing required view(s): {', '.join(missing)}"
+        )
+    if ("suppress_dirs" in parts) != ("suppress_alphas" in parts):
+        raise ValueError("prepared weight catalog guardrails requires suppress_dirs and suppress_alphas together")
+    if ("gate_dirs" in parts) != ("gate_taus" in parts):
+        raise ValueError("prepared weight catalog guardrails requires gate_dirs and gate_taus together")
+    digest = hashlib.sha256()
+    for fname, t in sorted(parts.items()):
+        digest.update(fname.encode())
+        digest.update(t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+    return GuardrailSidecar(
+        directions=parts["directions"],
+        alphas=parts["alphas"],
+        suppress_dirs=parts.get("suppress_dirs"),
+        suppress_alphas=parts.get("suppress_alphas"),
+        gate_dirs=parts.get("gate_dirs"),
+        gate_taus=parts.get("gate_taus"),
+        sha256=digest.digest(),
+        num_tools=int(parts["directions"].shape[0]),
+        norm_preserve=True,
+    )
 
 
 def load_prepared_model_weights(
@@ -1063,6 +1143,8 @@ def load_prepared_model_weights(
             device,
             hidden_size=int(config.text["hidden_size"]),
         )
+    else:
+        guardrails = _load_guardrails_from_views(views)
 
     result = ModelWeights(
         config=config,
